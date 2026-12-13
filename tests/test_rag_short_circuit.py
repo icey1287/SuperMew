@@ -317,6 +317,10 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual(ErrorCode.RUN_STATE_CONFLICT, raised.exception.code)
         self.assertEqual("answerable", resumed["retrieval_status"])
         self.assertEqual(["tenant-a", "tenant-a"], seen_tenants)
+        trace = resumed["rag_trace"]
+        self.assertEqual("hitl_targeted_retrieval", trace["retrieval_stage"])
+        self.assertEqual(resumed["docs"], trace["hitl_targeted_retrieved_chunks"])
+        self.assertTrue(trace["hitl_resumed"])
 
     def test_simple_no_retrieval_short_circuits_without_rewrite(self):
         calls = {"retrieve": 0, "step_back": 0}
@@ -780,7 +784,10 @@ class RagShortCircuitTests(unittest.TestCase):
             ctx.close()
 
         trace = result.get("rag_trace", {})
-        self.assertGreater(len(result.get("context", "")), 8000)
+        self.assertNotIn("context", result)
+        self.assertEqual(documents, result["docs"])
+        self.assertEqual(documents, trace["retrieved_chunks"])
+        self.assertGreater(sum(len(doc["text"]) for doc in result["docs"]), 8000)
         self.assertLessEqual(trace["grader_evidence_characters"], 1600)
         self.assertGreater(trace["grader_evidence_omitted_count"], 0)
         self.assertGreater(trace["grader_evidence_truncated_count"], 0)
@@ -836,6 +843,10 @@ class RagShortCircuitTests(unittest.TestCase):
             ["weak question", "rewritten weak question"], calls["retrieve"]
         )
         self.assertEqual(1, calls["step_back"])
+        trace = result["rag_trace"]
+        self.assertEqual("weak question", trace["query"])
+        self.assertEqual("chunk-1", trace["initial_retrieved_chunks"][0]["chunk_id"])
+        self.assertEqual("chunk-2", trace["rewrite_retrieved_chunks"][0]["chunk_id"])
         self.assertEqual("needs_clarification", result.get("retrieval_status"))
         self.assertEqual([], result.get("docs"))
 

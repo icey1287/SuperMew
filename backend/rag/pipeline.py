@@ -37,7 +37,6 @@ from backend.rag.evidence import (
     grader_evidence_character_budget,
     grader_max_document_character_budget,
     pack_evidence,
-    rag_evidence_character_budget,
 )
 from backend.providers import (
     ProviderCallContext,
@@ -164,7 +163,6 @@ class RAGState(TypedDict):
     original_question: str
     question: str
     query: str
-    context: str
     docs: List[dict]
     route: Optional[str]
     retrieval_status: Optional[str]
@@ -193,13 +191,6 @@ class RAGState(TypedDict):
     model_snapshot: dict
     rag_step_group: Optional[str]
     rag_step_group_label: Optional[str]
-
-
-def _format_docs(docs: List[dict]) -> str:
-    return pack_evidence(
-        docs,
-        maximum_characters=rag_evidence_character_budget(),
-    ).text
 
 
 def _pack_grader_docs(docs: List[dict]) -> EvidencePack:
@@ -307,7 +298,7 @@ def _required_tenant_id(value: object) -> str:
     return tenant_id
 
 
-def _retrieve_for_state(state: RAGState, query: str) -> dict:
+def _retrieve_for_state(state: RAGState, query: str) -> tuple[list[dict], dict]:
     deadline, cancellation = _provider_runtime()
     tenant_id = _required_tenant_id(state.get("tenant_id"))
     ctx = get_rag_runtime_context()
@@ -320,7 +311,7 @@ def _retrieve_for_state(state: RAGState, query: str) -> dict:
                 cancellation=cancellation,
             )
         )
-    return retrieve_documents(
+    retrieved = retrieve_documents(
         query,
         top_k=RETRIEVAL_TOP_K,
         tenant_id=tenant_id,
@@ -328,6 +319,9 @@ def _retrieve_for_state(state: RAGState, query: str) -> dict:
         deadline=deadline,
         cancellation=cancellation,
     )
+    meta = retrieved.get("meta", {})
+    _emit_retrieval_warnings(state, meta)
+    return retrieved.get("docs", []), meta
 
 
 def _invoke_structured_model(
@@ -380,7 +374,6 @@ def _initial_state(
         "original_question": question,
         "question": question,
         "query": question,
-        "context": "",
         "docs": [],
         "route": None,
         "retrieval_status": None,
@@ -411,58 +404,61 @@ def _initial_state(
     }
 
 
-def retrieve_initial(state: RAGState) -> RAGState:
+def retrieve_question(state: RAGState, *, after_hitl: bool = False) -> RAGState:
+    """初次提问和补充问题共用召回流程，各轮原文保留在独立的 trace 字段中。"""
     query = state["question"]
-    _emit(state, "🔍", "正在检索知识库...", "初始检索")
-    retrieved = _retrieve_for_state(state, query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
+    if after_hitl:
+        _emit(state, "🔎", "使用 HITL 补充进行针对性检索", "跳过复杂度判断与子问题分解")
+    else:
+        _emit(state, "🔍", "正在检索知识库...", "初始检索")
+    docs, meta = _retrieve_for_state(state, query)
     _emit(
         state,
         "🧱",
-        "三级分块检索",
-        (
-            f"叶子层 L{retrieve_meta.get('leaf_retrieve_level', 3)} 召回，"
-            f"候选 {retrieve_meta.get('candidate_k', 0)}"
-        ),
+        "HITL 三级分块检索" if after_hitl else "三级分块检索",
+        f"叶子层 L{meta.get('leaf_retrieve_level', 3)} 召回，候选 {meta.get('candidate_k', 0)}",
     )
     _emit(
         state,
         "🧩",
         "Auto-merging 合并",
         (
-            f"启用: {bool(retrieve_meta.get('auto_merge_enabled'))}，"
-            f"应用: {bool(retrieve_meta.get('auto_merge_applied'))}，"
-            f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
+            f"启用: {bool(meta.get('auto_merge_enabled'))}，"
+            f"应用: {bool(meta.get('auto_merge_applied'))}，"
+            f"替换片段: {meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
     _emit(
         state,
         "✅",
-        f"检索完成，找到 {len(results)} 个片段",
-        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}",
+        f"{'HITL 针对性' if after_hitl else ''}检索完成，找到 {len(docs)} 个片段",
+        f"模式: {meta.get('retrieval_mode', 'hybrid')}",
     )
-    if not results:
+    if not docs and not after_hitl:
         _emit(state, "⚠️", "无可用片段，将进入证据评分短路判断")
-    rag_trace = {
+
+    trace = {
+        **(state.get("rag_trace") or {}),
         "tool_used": True,
         "tool_name": "search_knowledge_base",
         "query": query,
-        "retrieved_chunks": results,
-        "initial_retrieved_chunks": results,
-        "retrieval_stage": "initial",
-        "complexity": state.get("complexity"),
-        "complexity_reason": state.get("complexity_reason"),
-        **retrieval_trace_fields(retrieve_meta),
+        "retrieved_chunks": docs,
+        **retrieval_trace_fields(meta),
     }
-    return {
-        "query": query,
-        "docs": results,
-        "context": context,
-        "rag_trace": rag_trace,
-    }
+    if after_hitl:
+        trace.update(
+            retrieval_stage="hitl_targeted_retrieval",
+            hitl_targeted_retrieved_chunks=docs,
+            hitl_resume_strategy="targeted_retrieval",
+        )
+    else:
+        trace.update(
+            retrieval_stage="initial",
+            initial_retrieved_chunks=docs,
+            complexity=state.get("complexity"),
+            complexity_reason=state.get("complexity_reason"),
+        )
+    return {"query": query, "docs": docs, "rag_trace": trace}
 
 
 def _route_after_grade(
@@ -569,7 +565,6 @@ def _grade_update(grade: EvidenceGrade, route: str) -> dict:
         "evidence_answerability": grade.answerability,
         "evidence_ambiguity": grade.ambiguity,
         "evidence_confidence": grade.confidence,
-        "evidence_reason": grade.reason,
         "missing_slots": grade.missing_slots,
         "hitl_prompt": hitl_prompt,
         "hitl_options": grade.hitl_options,
@@ -677,21 +672,20 @@ def grade_documents_node(state: RAGState) -> RAGState:
 
     route = _resolve_route(grade, state)
     grade_update = _grade_update(grade, route)
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update(grade_update)
-    rag_trace.update(
-        {
-            "grader_evidence_characters": (
-                grader_evidence.characters if grader_evidence is not None else 0
-            ),
-            "grader_evidence_omitted_count": (
-                grader_evidence.omitted_count if grader_evidence is not None else 0
-            ),
-            "grader_evidence_truncated_count": (
-                grader_evidence.truncated_count if grader_evidence is not None else 0
-            ),
-        }
-    )
+    rag_trace = {
+        **(state.get("rag_trace") or {}),
+        **grade_update,
+        "evidence_reason": grade.reason,
+        "grader_evidence_characters": (
+            grader_evidence.characters if grader_evidence is not None else 0
+        ),
+        "grader_evidence_omitted_count": (
+            grader_evidence.omitted_count if grader_evidence is not None else 0
+        ),
+        "grader_evidence_truncated_count": (
+            grader_evidence.truncated_count if grader_evidence is not None else 0
+        ),
+    }
 
     if route == "answer":
         if grade.answerability == "partial":
@@ -707,24 +701,11 @@ def grade_documents_node(state: RAGState) -> RAGState:
     else:
         _emit(state, "⛔", "知识库中未找到可用证据", grade.reason or "no_knowledge")
 
-    update = {
-        "route": route,
-        "retrieval_status": grade_update["retrieval_status"],
-        "retrieval_outcome": grade_update["retrieval_outcome"],
-        "evidence_relevance": grade.relevance,
-        "evidence_answerability": grade.answerability,
-        "evidence_ambiguity": grade.ambiguity,
-        "evidence_confidence": grade.confidence,
-        "missing_slots": grade.missing_slots,
-        "hitl_prompt": grade_update["hitl_prompt"],
-        "hitl_options": grade.hitl_options,
-        "rag_trace": rag_trace,
-    }
-
+    update = {**grade_update, "rag_trace": rag_trace}
     if route in ("no_knowledge", "clarify", "scope_select"):
         if route in ("clarify", "scope_select") and docs:
             rag_trace["retrieved_chunks"] = []
-        update.update({"docs": [], "context": ""})
+        update["docs"] = []
 
     return update
 
@@ -735,7 +716,7 @@ def rewrite_question_node(state: RAGState) -> RAGState:
 
     rewrite_count = int(state.get("rewrite_count") or 0)
     if rewrite_count >= 1:
-        rag_trace = state.get("rag_trace", {}) or {}
+        rag_trace = dict(state.get("rag_trace") or {})
         rag_trace.update(
             {
                 "retrieval_status": "no_knowledge",
@@ -748,7 +729,6 @@ def rewrite_question_node(state: RAGState) -> RAGState:
             "route": "no_knowledge",
             "retrieval_status": "no_knowledge",
             "docs": [],
-            "context": "",
             "rag_trace": rag_trace,
         }
 
@@ -774,7 +754,7 @@ def rewrite_question_node(state: RAGState) -> RAGState:
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
     _emit(state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索")
 
-    rag_trace = state.get("rag_trace", {}) or {}
+    rag_trace = dict(state.get("rag_trace") or {})
     rag_trace.update(
         {
             "rewrite_method": rewrite_method,
@@ -806,11 +786,7 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
         raise ValueError("rewritten_query is required for rewritten retrieval")
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
     _emit(state, "🔄", f"使用 {method_label} 查询重新检索...")
-    retrieved = _retrieve_for_state(state, rewritten_query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
+    results, retrieve_meta = _retrieve_for_state(state, rewritten_query)
     _emit(
         state,
         "🧱",
@@ -822,22 +798,14 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
         ),
     )
     _emit(state, "✅", f"重写检索完成，共 {len(results)} 个片段")
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update(
-        {
-            "rewrite_method": rewrite_method,
-            "rewritten_query": rewritten_query,
-            "retrieved_chunks": results,
-            "rewrite_retrieved_chunks": results,
-            "retrieval_stage": "rewritten",
-            **retrieval_trace_fields(retrieve_meta),
-        }
-    )
-    if state.get("step_back_question"):
-        rag_trace["step_back_question"] = state["step_back_question"]
-    if state.get("hyde_document"):
-        rag_trace["hyde_document"] = state["hyde_document"]
-    return {"docs": results, "context": context, "rag_trace": rag_trace}
+    trace = {
+        **(state.get("rag_trace") or {}),
+        "retrieved_chunks": results,
+        "rewrite_retrieved_chunks": results,
+        "retrieval_stage": "rewritten",
+        **retrieval_trace_fields(retrieve_meta),
+    }
+    return {"docs": results, "rag_trace": trace}
 
 
 # ---------------------------------------------------------------------------
@@ -1038,7 +1006,6 @@ def synthesis(state: RAGState) -> RAGState:
     if provider_failures and len(provider_failures) == len(sub_results):
         raise ProviderError.from_snapshot(provider_failures[0])
 
-    context = _format_docs(deduped)
     if deduped:
         _emit(state, "✅", f"合成完成，共 {len(deduped)} 个去重片段")
     else:
@@ -1153,7 +1120,6 @@ def synthesis(state: RAGState) -> RAGState:
 
     return {
         "docs": deduped,
-        "context": context,
         "route": route,
         "retrieval_status": retrieval_status,
         "retrieval_outcome": outcome_for_status(retrieval_status).value,
@@ -1168,7 +1134,7 @@ def rag_sub_agent(state: RAGState) -> RAGState:
     question = state.get("question", "")
     result = dict(state)
     try:
-        result.update(retrieve_initial(result))
+        result.update(retrieve_question(result))
         result.update(grade_documents_node(result))
     except ProviderError as exc:
         snapshot = exc.to_snapshot()
@@ -1262,7 +1228,8 @@ def resume_rag_state(state: dict, user_answer: str) -> dict:
             "rag_trace": rag_trace,
         }
     )
-    resumed.update(_retrieve_resume_query(resumed))
+    resumed.update(retrieve_question(resumed, after_hitl=True))
+    resumed.update(grade_documents_node(resumed))
     if resumed.get("route") == "rewrite":
         resumed.update(rewrite_question_node(resumed))
         resumed.update(retrieve_rewritten(resumed))
@@ -1280,7 +1247,7 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
 
     # 节点注册
     graph.add_node("classify_complexity", classify_complexity)
-    graph.add_node("retrieve_initial", retrieve_initial)
+    graph.add_node("retrieve_initial", retrieve_question)
     graph.add_node("grade_documents", grade_documents_node)
     graph.add_node("rewrite_question", rewrite_question_node)
     graph.add_node("retrieve_rewritten", retrieve_rewritten)
@@ -1334,65 +1301,6 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
 
 
 checkpointless_rag_graph = build_rag_graph(interrupt_on_hitl=False)
-
-
-def _retrieve_resume_query(state: dict) -> dict:
-    _emit(state, "🔎", "使用 HITL 补充进行针对性检索", "跳过复杂度判断与子问题分解")
-    query = state["question"]
-    retrieved = _retrieve_for_state(state, query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
-    _emit(
-        state,
-        "🧱",
-        "HITL 三级分块检索",
-        (
-            f"叶子层 L{retrieve_meta.get('leaf_retrieve_level', 3)} 召回，"
-            f"候选 {retrieve_meta.get('candidate_k', 0)}"
-        ),
-    )
-    _emit(
-        state,
-        "🧩",
-        "Auto-merging 合并",
-        (
-            f"启用: {bool(retrieve_meta.get('auto_merge_enabled'))}，"
-            f"应用: {bool(retrieve_meta.get('auto_merge_applied'))}，"
-            f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
-        ),
-    )
-    _emit(
-        state,
-        "✅",
-        f"HITL 针对性检索完成，找到 {len(results)} 个片段",
-        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}",
-    )
-    rag_trace = state.get("rag_trace") or {}
-    rag_trace.update(
-        {
-            "tool_used": True,
-            "tool_name": "search_knowledge_base",
-            "query": query,
-            "retrieved_chunks": results,
-            "hitl_targeted_retrieved_chunks": results,
-            "hitl_resumed": True,
-            "hitl_resume_strategy": "targeted_retrieval",
-            "retrieval_stage": "hitl_targeted_retrieval",
-            **retrieval_trace_fields(retrieve_meta),
-        }
-    )
-    state.update(
-        {
-            "query": query,
-            "docs": results,
-            "context": context,
-            "rag_trace": rag_trace,
-        }
-    )
-    state.update(grade_documents_node(state))
-    return state
 
 
 def _invoke_graph(
