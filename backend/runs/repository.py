@@ -1224,14 +1224,13 @@ class RunRepository:
                     run=run,
                     thread_id=thread.thread_id,
                     event_type=RunEventType.MESSAGE_COMPLETED,
-                    data={
+                    completed_message=assistant,
+                    data=None
+                    if assistant
+                    else {
                         "message_id": run.assistant_message_id,
                         "content": content,
-                        "status": (
-                            assistant.status
-                            if assistant
-                            else self._message_status(target, partial)
-                        ),
+                        "status": self._message_status(target, partial),
                         "rag_trace": rag_trace,
                     },
                 )

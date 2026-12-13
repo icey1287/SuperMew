@@ -8,6 +8,7 @@ from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
     Base,
     Message,
+    ParentChunk,
     Run,
     RunEvent,
     User,
@@ -128,6 +129,71 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                 len(events),
                 db.query(RunEvent).filter(RunEvent.published_at.is_(None)).count(),
             )
+
+    async def test_completed_message_replays_original_evidence_after_reindex(self):
+        reservation = self.create_run()
+        run = self.service.claim_run(run_id=reservation.run.id, worker_id="worker-1")
+        chunk = {
+            "filename": "说明.pdf",
+            "chunk_id": "v1::chunk",
+            "text": "旧版的原文",
+            "document_id": "doc",
+            "document_version_id": "v1",
+            "index_version": "index",
+            "section_id": "section",
+            "content_hash": "a" * 64,
+        }
+        trace = {"retrieved_chunks": [chunk], "initial_retrieved_chunks": [chunk]}
+        self.service.complete_run(
+            run_id=run.id,
+            content="有依据的回答",
+            fencing_token=run.fencing_token,
+            rag_trace=trace,
+        )
+        with self.Session.begin() as db:
+            db.add(
+                ParentChunk(
+                    chunk_id="v2::chunk",
+                    document_id="doc",
+                    document_version_id="v2",
+                    filename="说明.pdf",
+                    text="新版本的内容",
+                )
+            )
+            event = db.query(RunEvent).filter_by(event_type="message.completed").one()
+            self.assertEqual(
+                {"message_ref": run.assistant_message_id}, event.payload_json
+            )
+        expected = {
+            "message_id": run.assistant_message_id,
+            "status": "completed",
+            "content": "有依据的回答",
+            "rag_trace": trace,
+        }
+        replay = self.journal.read_after(username="alice", run_id=run.id, after=2)
+        self.assertEqual(expected, replay[0].data)
+        history = self.threads.list_messages_before(
+            "alice", "thread-1", before=None, limit=2
+        )
+        self.assertEqual(trace, history[0].rag_trace)
+        transport = FakeTransport()
+        await OutboxPublisher(transport, self.Session).publish_pending()
+        self.assertEqual(replay, transport.events[-2:])
+
+        # 旧版内联事件按原样回放，不改写历史。
+        with self.Session.begin() as db:
+            event = db.query(RunEvent).filter_by(event_type="message.completed").one()
+            event.payload_json = {**expected, "content": "旧版内联回答"}
+        self.assertEqual(
+            "旧版内联回答",
+            self.journal.read_after(run_id=run.id, after=2)[0].data["content"],
+        )
+
+        with self.Session.begin() as db:
+            event = db.query(RunEvent).filter_by(event_type="message.completed").one()
+            event.payload_json = {"message_ref": run.user_message_id}
+        with self.assertRaises(AppError):
+            self.journal.read_after(username="alice", run_id=run.id, after=2)
 
     async def test_replay_after_sequence_and_sse_projection(self):
         reservation = self.create_run()

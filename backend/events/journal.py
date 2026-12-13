@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
+    Message,
     Thread,
     Run,
     RunEvent,
@@ -28,6 +29,15 @@ class JournalAppend:
     outbox_id: int
 
 
+def _message_data(message: Message) -> dict:
+    return {
+        "message_id": message.id,
+        "content": message.content,
+        "status": message.status,
+        "rag_trace": message.rag_trace,
+    }
+
+
 def append_event_in_session(
     db: Session,
     *,
@@ -35,6 +45,7 @@ def append_event_in_session(
     thread_id: str,
     event_type: RunEventType | str,
     data: dict | None = None,
+    completed_message: Message | None = None,
 ) -> JournalAppend:
     run.last_event_sequence += 1
     event = new_run_event(
@@ -42,7 +53,7 @@ def append_event_in_session(
         run_id=run.id,
         thread_id=thread_id,
         event_type=event_type,
-        data=data,
+        data=_message_data(completed_message) if completed_message else data,
     )
     created_at = event.timestamp.astimezone(UTC).replace(tzinfo=None)
     row = RunEvent(
@@ -51,7 +62,10 @@ def append_event_in_session(
         sequence=event.sequence,
         schema_version=event.schema_version,
         event_type=event.type.value,
-        payload_json=event.data,
+        # 已终结的助手消息不可修改。只保存同一事务中的引用，历史事件仍可内联。
+        payload_json={"message_ref": completed_message.id}
+        if completed_message
+        else event.data,
         created_at=created_at,
     )
     db.add(row)
@@ -107,7 +121,16 @@ class RunEventJournal:
             db.close()
 
     @staticmethod
-    def _to_event(row: RunEvent, thread_id: str) -> RunEventV1:
+    def _to_event(row: RunEvent, thread_id: str, message: Message | None) -> RunEventV1:
+        data = row.payload_json or {}
+        if row.event_type == RunEventType.MESSAGE_COMPLETED and "message_ref" in data:
+            if message is None or data["message_ref"] != message.id:
+                raise AppError(
+                    ErrorCode.RUN_STATE_CONFLICT,
+                    "完成事件缺少所属的助手消息",
+                    status_code=500,
+                )
+            data = _message_data(message)
         return RunEventV1(
             schema_version=row.schema_version,
             event_id=row.event_id,
@@ -116,7 +139,7 @@ class RunEventJournal:
             thread_id=thread_id,
             type=row.event_type,
             timestamp=row.created_at.replace(tzinfo=UTC),
-            data=row.payload_json or {},
+            data=data,
         )
 
     def assert_access(self, *, username: str, run_id: str) -> str:
@@ -138,9 +161,18 @@ class RunEventJournal:
     @staticmethod
     def _events(db: Session):
         return (
-            db.query(RunEvent, Thread.thread_id)
+            db.query(RunEvent, Thread.thread_id, Message)
+            .select_from(RunEvent)
             .join(Run, Run.id == RunEvent.run_id)
             .join(Thread, Thread.id == Run.thread_ref_id)
+            .outerjoin(
+                Message,
+                (RunEvent.event_type == RunEventType.MESSAGE_COMPLETED)
+                & (Message.id == Run.assistant_message_id)
+                & (Message.thread_ref_id == Thread.id)
+                & (Message.run_id == Run.id)
+                & (Message.message_type == "ai"),
+            )
         )
 
     def pending(self, limit: int) -> list[JournalAppend]:
@@ -155,8 +187,10 @@ class RunEventJournal:
                 .limit(limit)
             )
             return [
-                JournalAppend(event=self._to_event(row, thread_id), outbox_id=row.id)
-                for row, thread_id in rows
+                JournalAppend(
+                    event=self._to_event(row, thread_id, message), outbox_id=row.id
+                )
+                for row, thread_id, message in rows
             ]
 
     def read_after(
@@ -183,7 +217,10 @@ class RunEventJournal:
             )
             if username is not None and not rows:
                 self.assert_access(username=username, run_id=run_id)
-            return [self._to_event(row, thread_id) for row, thread_id in rows]
+            return [
+                self._to_event(row, thread_id, message)
+                for row, thread_id, message in rows
+            ]
         finally:
             db.close()
 
