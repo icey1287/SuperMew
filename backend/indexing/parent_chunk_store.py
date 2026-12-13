@@ -4,8 +4,9 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import List
+from itertools import batched
+
+from sqlalchemy.dialects.postgresql import insert
 
 from backend.db.models import ParentChunk
 from backend.infra.cache import cache
@@ -134,69 +135,58 @@ class ParentChunkStore:
             )
         return query
 
-    def upsert_documents(self, docs: List[dict]) -> int:
-        """写入/更新父级分块，返回写入条数。"""
-
-        if not docs:
+    def upsert_documents(self, docs: list[dict]) -> int:
+        """一次事务写入候选版本，提交成功后才批量预热缓存。"""
+        rows = []
+        for doc in docs:
+            chunk_id = (doc.get("chunk_id") or "").strip()
+            if chunk_id:
+                rows.append(
+                    {
+                        **_artifact_identity(doc),
+                        "chunk_id": chunk_id,
+                        "acl_tags": _acl_tags(doc.get("acl_tags")),
+                        "text": doc.get("text", ""),
+                        "filename": doc.get("filename", ""),
+                        "file_type": doc.get("file_type", ""),
+                        "file_path": doc.get("file_path", ""),
+                        "page_number": int(doc.get("page_number", 0) or 0),
+                        "parent_chunk_id": doc.get("parent_chunk_id", ""),
+                        "root_chunk_id": doc.get("root_chunk_id", ""),
+                        "chunk_level": int(doc.get("chunk_level", 0) or 0),
+                        "chunk_idx": int(doc.get("chunk_idx", 0) or 0),
+                    }
+                )
+        if not rows:
             return 0
 
-        db = SessionLocal()
-        upserted = 0
-        cache_payloads = {}
-        try:
-            for doc in docs:
-                chunk_id = (doc.get("chunk_id") or "").strip()
-                if not chunk_id:
-                    continue
-                identity = _artifact_identity(doc)
-
-                record = (
-                    db.query(ParentChunk)
-                    .filter(ParentChunk.chunk_id == chunk_id)
-                    .first()
+        # chunk_id 已包含文档版本。冲突时只允许同一作用域的幂等更新。
+        with SessionLocal.begin() as db:
+            for batch in batched(rows, 256):
+                stmt = insert(ParentChunk).values(list(batch))
+                incoming = stmt.excluded
+                upsert = stmt.on_conflict_do_update(
+                    index_elements=[ParentChunk.chunk_id],
+                    set_={col.name: col for col in incoming if col.name != "chunk_id"},
+                    where=(
+                        (ParentChunk.tenant_id == incoming.tenant_id)
+                        & (ParentChunk.knowledge_base_id == incoming.knowledge_base_id)
+                        & (ParentChunk.document_id == incoming.document_id)
+                        & (
+                            ParentChunk.document_version_id
+                            == incoming.document_version_id
+                        )
+                        & (ParentChunk.index_version == incoming.index_version)
+                    ),
                 )
-                payload = {
-                    "text": doc.get("text", ""),
-                    "filename": doc.get("filename", ""),
-                    "file_type": doc.get("file_type", ""),
-                    "file_path": doc.get("file_path", ""),
-                    "page_number": int(doc.get("page_number", 0) or 0),
-                    "parent_chunk_id": doc.get("parent_chunk_id", ""),
-                    "root_chunk_id": doc.get("root_chunk_id", ""),
-                    "chunk_level": int(doc.get("chunk_level", 0) or 0),
-                    "chunk_idx": int(doc.get("chunk_idx", 0) or 0),
-                    "tenant_id": identity["tenant_id"],
-                    "knowledge_base_id": identity["knowledge_base_id"],
-                    "document_id": identity["document_id"],
-                    "document_version_id": identity["document_version_id"],
-                    "section_id": identity["section_id"],
-                    "index_version": identity["index_version"],
-                    "acl_tags": _acl_tags(doc.get("acl_tags")),
-                    "content_hash": identity["content_hash"],
-                    "updated_at": datetime.now(UTC).replace(tzinfo=None),
-                }
-                cache_payload = {"chunk_id": chunk_id, **payload}
-                cache_payload.pop("updated_at")
-                if record:
-                    for key, value in payload.items():
-                        setattr(record, key, value)
-                else:
-                    db.add(ParentChunk(chunk_id=chunk_id, **payload))
+                written = db.scalars(upsert.returning(ParentChunk.chunk_id)).all()
+                if len(written) != len(batch):
+                    raise ValueError("父块 ID 已被其他租户或文档版本使用")
 
-                cache_payloads[self._cache_key(chunk_id)] = cache_payload
-                upserted += 1
+        cache.set_many_json({self._cache_key(row["chunk_id"]): row for row in rows})
+        return len(rows)
 
-            db.commit()
-            cache.set_many_json(cache_payloads)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
-        return upserted
-
-    def get_documents_by_ids(self, chunk_ids: List[str]) -> List[dict]:
+    def get_documents_by_ids(self, chunk_ids: list[str]) -> list[dict]:
         """每个 ID 只查一次，按调用方给定的原始顺序返回，保留重复项。"""
         ordered_ids = [key for item in chunk_ids if (key := (item or "").strip())]
         if not ordered_ids:

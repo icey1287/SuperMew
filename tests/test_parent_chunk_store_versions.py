@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -116,6 +116,48 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         cached = self.cache.values[f"parent_chunk:{document['chunk_id']}"]
         self.assertEqual("version-1", cached["document_version_id"])
         self.assertEqual("b" * 64, cached["content_hash"])
+
+    def test_batch_upsert_inserts_and_updates_without_a_read_per_chunk(self):
+        docs = [self.store._to_dict(parent_chunk(str(i))) for i in range(10)]
+        self.store.upsert_documents(docs[:5])
+        for doc in docs:
+            doc["text"] += " updated"
+
+        queries = []
+        event.listen(
+            self.engine,
+            "before_cursor_execute",
+            lambda _c, _u, sql, *_: queries.append(sql),
+        )
+        self.assertEqual(10, self.store.upsert_documents(docs))
+        self.assertEqual(1, len(queries))
+        self.assertEqual(2, len(self.cache.writes))
+        self.assertEqual(10, len(self.cache.writes[1]))
+        self.cache.values.clear()
+        self.assertEqual(
+            docs, self.store.get_documents_by_ids([str(i) for i in range(10)])
+        )
+
+    def test_batch_upsert_does_not_overwrite_another_version_or_warm_on_rollback(self):
+        original = self.store._to_dict(parent_chunk("same"))
+        self.store.upsert_documents([original])
+        for key in (
+            "tenant_id",
+            "knowledge_base_id",
+            "document_id",
+            "document_version_id",
+            "index_version",
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.store.upsert_documents(
+                    [
+                        self.store._to_dict(parent_chunk("new")),
+                        {**original, key: "different"},
+                    ]
+                )
+        self.assertEqual(1, len(self.cache.writes))
+        self.cache.values.clear()
+        self.assertEqual([original], self.store.get_documents_by_ids(["same", "new"]))
 
     def test_get_by_ids_discards_cache_payload_without_document_version_identity(self):
         with self.session_factory() as db:
