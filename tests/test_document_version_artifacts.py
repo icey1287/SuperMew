@@ -98,6 +98,41 @@ def test_html_heading_is_context_for_sections_not_a_separate_hit(tmp_path):
             assert "分钟" in doc["text"]
 
 
+def test_long_html_keeps_heading_with_the_first_passage_at_every_level(tmp_path):
+    path = _write_html(
+        tmp_path,
+        "<h1>蓝松图书馆</h1><h2>北馆借阅规则</h2>"
+        "<p>青叶阅览室周六开放时间为09:30至17:20。</p>"
+        + "<p>借阅须知。请在阅读结束后将书籍归还到服务台。</p>"
+        * 130,
+    )
+    chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    for level in (1, 2, 3):
+        first = next(chunk for chunk in chunks if chunk["chunk_level"] == level)
+        assert "蓝松图书馆" in first["text"]
+        assert "北馆借阅规则" in first["text"]
+        assert "09:30至17:20" in first["text"]
+
+
+def test_unbroken_html_paragraph_does_not_leave_an_empty_heading(tmp_path):
+    path = _write_html(
+        tmp_path,
+        "<h1>Library</h1><h2>Opening hours</h2><p>"
+        + "Open from 09:30 to 17:20 on Saturday. " * 100
+        + "</p>",
+    )
+    chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    leaves = [chunk["text"] for chunk in chunks if chunk["chunk_level"] == 3]
+    assert "Opening hours" in leaves[0]
+    assert "09:30" in leaves[0]
+    assert sum("Opening hours" in text for text in leaves) == 1
+    assert max(map(len, leaves)) <= 600
+    for chunk in chunks:
+        assert (
+            chunk["content_hash"] == hashlib.sha256(chunk["text"].encode()).hexdigest()
+        )
+
+
 def test_short_html_does_not_lose_text_outside_paragraph_tags(tmp_path):
     path = _write_html(tmp_path, "<h1>库存</h1><div>0</div>")
     chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))

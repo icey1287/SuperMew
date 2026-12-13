@@ -124,19 +124,11 @@ class DocumentLoader:
             max_page_characters or storage_settings.max_page_characters
         )
         # 大段保留上下文，中段供自动合并，叶子参与向量与全文检索。
-        levels = (
+        self._levels = (
             (max(2000, chunk_size * 3), max(400, chunk_overlap * 3)),
             (max(1000, chunk_size * 2), max(200, chunk_overlap * 2)),
             (max(600, chunk_size), max(100, chunk_overlap)),
         )
-        self.splitters = [
-            RecursiveCharacterTextSplitter(
-                chunk_size=size,
-                chunk_overlap=overlap,
-                separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
-            )
-            for size, overlap in levels
-        ]
 
     @staticmethod
     def _build_chunk_id(
@@ -186,15 +178,30 @@ class DocumentLoader:
         }
 
     def _split_page_to_three_levels(
-        self, text: str, base_doc: dict, start_index: int
+        self, text: str, base_doc: dict, start_index: int, *, heading: str = ""
     ) -> list[dict]:
         """按先父后子的顺序输出，ID 的序号逐页逐层计数，chunk_idx 在整份文件内连续。"""
+        # 标题和正文分开切，避免长章节切出只含标题的检索结果。
+        # 每层首块还原标题，确保正文步长至少有一个重叠区。超长标题按普通文本切分。
+        prefix = f"{heading}\n" if heading else ""
+        if not text.startswith(prefix) or any(
+            len(prefix) + 2 * overlap > size for size, overlap in self._levels
+        ):
+            prefix = ""
+        splitters = [
+            RecursiveCharacterTextSplitter(
+                chunk_size=size - len(prefix),
+                chunk_overlap=overlap,
+                separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
+            )
+            for size, overlap in self._levels
+        ]
         chunks = []
-        counters = [0] * len(self.splitters)
+        counters = [0] * len(splitters)
 
         def visit(source: str, depth: int, parent_id: str, root_id: str) -> None:
             level = depth + 1
-            for part in self.splitters[depth].split_text(source):
+            for part in splitters[depth].split_text(source):
                 part = part.strip()
                 if not part:
                     continue
@@ -205,23 +212,24 @@ class DocumentLoader:
                     counters[depth],
                     base_doc["document_version_id"],
                 )
+                chunk_text = prefix + part if counters[depth] == 0 else part
                 counters[depth] += 1
                 chunks.append(
                     {
                         **base_doc,
-                        "text": part,
+                        "text": chunk_text,
                         "chunk_id": chunk_id,
                         "parent_chunk_id": parent_id,
                         "root_chunk_id": root_id or chunk_id,
                         "chunk_level": level,
                         "chunk_idx": start_index + len(chunks),
-                        "content_hash": self._content_hash(part),
+                        "content_hash": self._content_hash(chunk_text),
                     }
                 )
-                if level < len(self.splitters):
+                if level < len(splitters):
                     visit(part, depth + 1, chunk_id, root_id or chunk_id)
 
-        visit(text, 0, "", "")
+        visit(text.removeprefix(prefix), 0, "", "")
         return chunks
 
     def load_document(
@@ -249,7 +257,12 @@ class DocumentLoader:
                 **self._artifact_metadata_for_page(page.metadata, metadata, number),
             }
             documents.extend(
-                self._split_page_to_three_levels(content, base_doc, len(documents))
+                self._split_page_to_three_levels(
+                    content,
+                    base_doc,
+                    len(documents),
+                    heading=sanitize_text(page.metadata.get("heading", "")),
+                )
             )
         return documents
 

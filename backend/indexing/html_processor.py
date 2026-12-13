@@ -134,12 +134,12 @@ def _split_into_sections(linear: str, page_title: str) -> list[dict[str, Any]]:
     for i, block in enumerate(pieces, start=1):
         first, _, body = block.partition("\n")
         title = page_title
+        prefix = ""
         if first.startswith(("# ", "## ")):
             title = first.partition(" ")[2].strip()
-            block = f"{title}\n{body}".strip()
-        if heading and heading != title:
-            block = f"{heading}\n\n{block}"
-        sections.append({"page": i, "title": title, "text": block})
+            prefix = f"{heading}\n{title}" if heading and heading != title else title
+            block = f"{prefix}\n{body.strip()}".strip()
+        sections.append({"page": i, "title": title, "text": block, "heading": prefix})
     return sections
 
 
@@ -167,7 +167,8 @@ def load_html_for_document_loader(file_path: str, filename: str) -> list[Documen
                 metadata={
                     "page": sec["page"],
                     "source": filename,
-                    "section_title": sec.get("title") or "",
+                    "section_title": sec["title"],
+                    "heading": sec["heading"],
                 },
             )
         )

@@ -95,8 +95,8 @@ class DocumentPublicationConfig:
                 os.getenv("DOCUMENT_PARSER_VERSION", "").strip() or "document-loader-v3"
             ),
             chunker_version=(
-                os.getenv("DOCUMENT_CHUNKER_VERSION", "three-level-800-100-v2").strip()
-                or "three-level-800-100-v2"
+                os.getenv("DOCUMENT_CHUNKER_VERSION", "").strip()
+                or "three-level-800-100-v3"
             ),
             embedding_model=embedding_identity,
             index_version=(
