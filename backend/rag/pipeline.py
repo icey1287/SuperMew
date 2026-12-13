@@ -2,6 +2,7 @@ from typing import Annotated, Literal, TypedDict, List, Optional
 from collections.abc import Callable
 import logging
 import operator
+from itertools import zip_longest
 import re
 import time
 from uuid import uuid4
@@ -986,19 +987,20 @@ def synthesis(state: RAGState) -> RAGState:
     sub_results = state.get("sub_results", [])
     _emit(state, "🔬", f"正在合成 {len(sub_results)} 个子问题的检索结果...")
 
-    all_docs: List[dict] = []
     provider_failures = [
         result["provider_error"]
         for result in sub_results
         if isinstance(result.get("provider_error"), dict)
     ]
-    for result in sub_results:
-        status = result.get("retrieval_status")
-        if status not in ("answerable", "partial"):
-            continue
-        docs = result.get("docs", [])
-        all_docs.extend(docs)
-
+    # 先取各分支的第一名，再取第二名。只改合并后的排名，保留子问题的检索原貌。
+    branches = [
+        result.get("docs") or []
+        for result in sub_results
+        if result.get("retrieval_status") in ("answerable", "partial")
+    ]
+    all_docs = [
+        dict(doc) for tier in zip_longest(*branches) for doc in tier if doc is not None
+    ]
     deduped = dedupe_documents(all_docs)
     for idx, item in enumerate(deduped, 1):
         item["rrf_rank"] = idx

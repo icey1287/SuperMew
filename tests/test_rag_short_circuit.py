@@ -1105,6 +1105,35 @@ class RagShortCircuitTests(unittest.TestCase):
                 self.assertEqual([slot], result["missing_slots"])
                 self.assertIn(slot, result["hitl_prompt"])
 
+    def test_synthesis_shares_context_across_branches_without_changing_source_ranks(
+        self,
+    ):
+        from backend.rag.evidence import pack_evidence
+
+        pipeline = load_pipeline(retrieve_documents=Mock())
+        branches = []
+        for topic in ("A", "B", "C"):
+            docs = [
+                {**_doc(topic * 100, f"{topic}{i}"), "rrf_rank": i} for i in (1, 2, 3)
+            ]
+            branches.append(
+                {
+                    "question": topic,
+                    "retrieval_status": "answerable",
+                    "docs": docs,
+                    "rag_trace": {"query": topic, "retrieved_chunks": docs},
+                }
+            )
+
+        result = pipeline.synthesis({"question": "compare", "sub_results": branches})
+        pack = pack_evidence(result["docs"], maximum_characters=410)
+        self.assertEqual(["A1", "B1", "C1"], [d["chunk_id"] for d in pack.documents])
+        self.assertEqual(list(range(1, 10)), [d["rrf_rank"] for d in result["docs"]])
+        for trace in result["rag_trace"]["sub_traces"]:
+            self.assertEqual(
+                [1, 2, 3], [d["rrf_rank"] for d in trace["retrieved_chunks"]]
+            )
+
     def test_complex_sub_agents_keep_partial_docs_without_rewrite(self):
         calls = {"retrieve": [], "step_back": 0}
         snapshot = object()
