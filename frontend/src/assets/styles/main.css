@@ -168,7 +168,8 @@ textarea:disabled {
     radial-gradient(circle at 7% 2%, rgba(122, 85, 255, 0.24), transparent 30%),
     radial-gradient(circle at 94% 8%, rgba(51, 218, 178, 0.19), transparent 29%),
     radial-gradient(circle at 70% 96%, rgba(241, 112, 180, 0.12), transparent 31%), var(--page-bg);
-  overflow: hidden;
+  /* 引用卡片滚入视口时，背景光斑不应带动整个桌面横向滚动。 */
+  overflow: clip;
   transition: background 320ms ease;
 }
 

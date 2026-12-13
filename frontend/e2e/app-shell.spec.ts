@@ -270,8 +270,15 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(await focused.last().locator('.source-excerpt').innerText()).toContain(
     '原段落\n\n型号\t功率\nMini\t45 W'
   );
+  const sources = page.locator('.context-source-card');
+  await sources.first().click();
+  await sources.last().evaluate((card) => card.scrollIntoView({ inline: 'center' }));
+  await sources.last().click();
+  await expect(page.locator('.sidebar')).toBeInViewport({ ratio: 1 });
+  expect(await focused.count()).toBe(1);
+  await expect(focused).toContainText('第6份文件的原段落');
   await page.locator('.references-title').click();
-  await page.locator('.context-source-card').last().click();
+  await sources.last().click();
   await expect(page.locator('.references-details[open] .source-item').last()).toContainText(
     '手册6.html'
   );
