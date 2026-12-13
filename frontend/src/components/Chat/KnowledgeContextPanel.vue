@@ -61,7 +61,7 @@
         >
           <span class="context-file-icon"><i class="fa-regular fa-file-lines"></i></span>
           <span class="context-source-copy">
-            <strong>{{ source.filename }}</strong>
+            <strong :title="source.filename">{{ source.filename }}</strong>
             <small>{{ sourceLocation(source, index) }}</small>
           </span>
           <span class="context-source-score">{{ formatScore(source.rerank_score) }}</span>
@@ -82,6 +82,7 @@ import { useChatStore } from '@/stores/chat';
 import ExecutionTimeline from '@/components/Run/ExecutionTimeline.vue';
 import ArtifactShelf from '@/components/Artifacts/ArtifactShelf.vue';
 import type { RetrievedChunk } from '@/types/chat';
+import { chunkLocation } from '@/utils/chunkLocation';
 import { runActiveDurationMs } from '@/utils/runDuration';
 import emptyEvidence from '@/assets/images/empty-evidence.webp';
 
@@ -166,10 +167,9 @@ const formatMilliseconds = (milliseconds: number) => {
 };
 
 const sourceLocation = (source: RetrievedChunk, index: number) => {
-  const parts: string[] = [];
-  if (source.page_number) parts.push('第 ' + source.page_number + ' 页');
-  parts.push('RRF #' + (source.rrf_rank || index + 1));
-  return parts.join(' · ');
+  return [chunkLocation(source), 'RRF #' + (source.rrf_rank || index + 1)]
+    .filter(Boolean)
+    .join(' · ');
 };
 
 const formatScore = (score?: number | null) => {

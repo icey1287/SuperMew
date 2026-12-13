@@ -50,6 +50,19 @@ def grader_max_document_character_budget(
     return max(int(effective.rag.grader_max_document_characters), 1)
 
 
+def _source_location(document: Mapping[str, Any]) -> str:
+    kind = str(document.get("file_type") or "").upper()
+    page = str(document.get("page_number") or "")[:40]
+    section = str(document.get("section_id") or "").strip()[:120]
+    if section == f"page:{page}":
+        section = ""
+    if kind == "HTML":
+        return f"章节 {section}" if section else (f"第 {page} 节" if page else "")
+    if kind == "EXCEL":
+        return f"工作表 {section or page}" if section or page else ""
+    return f"Page {page}" if page else ""
+
+
 def _document_parts(
     document: Mapping[str, Any],
     *,
@@ -57,7 +70,8 @@ def _document_parts(
 ) -> tuple[dict[str, Any], str, bool]:
     projected = dict(document)
     source = str(document.get("filename") or "Unknown")[:240]
-    page = str(document.get("page_number") or "N/A")[:40]
+    if location := _source_location(document):
+        source += f" ({location})"
     text = str(document.get("text") or "")
     truncated = False
     if max_document_characters is not None and len(text) > max_document_characters:
@@ -65,7 +79,7 @@ def _document_parts(
         text += _TRUNCATION_MARKER
         projected["text"] = text
         truncated = True
-    rendered = f"{source} (Page {page}):\n{text}"
+    rendered = f"{source}:\n{text}"
     return projected, rendered, truncated
 
 

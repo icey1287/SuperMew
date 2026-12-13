@@ -4,9 +4,9 @@
     <ul class="sources-list">
       <li v-for="(chunk, sIndex) in chunks" :key="sIndex" class="source-item">
         <div class="source-title-line">
-          <span class="source-file">{{ chunk.filename }}</span>
-          <span v-if="chunk.page_number" class="source-page"
-            >（第 {{ chunk.page_number }} 页）</span
+          <span class="source-file" :title="chunk.filename">{{ chunk.filename }}</span>
+          <span v-if="chunkLocation(chunk)" class="source-page"
+            >（{{ chunkLocation(chunk) }}）</span
           >
         </div>
         <div class="source-meta-line">
@@ -26,6 +26,7 @@
 
 <script setup lang="ts">
 import type { RetrievedChunk } from '@/types/chat';
+import { chunkLocation } from '@/utils/chunkLocation';
 
 defineProps<{
   chunks?: RetrievedChunk[];

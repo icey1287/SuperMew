@@ -41,6 +41,25 @@ def test_pack_evidence_keeps_complete_ranked_chunks_and_original_citations():
     assert packed.truncated_count == 0
 
 
+def test_evidence_distinguishes_section_and_sheet_from_pdf_page_number():
+    evidence = [
+        {**_doc("a.html", "正文"), "file_type": "HTML", "section_id": "续航与充电"},
+        {**_doc("b.xls", "数据"), "file_type": "Excel", "section_id": "电池容量"},
+        {**_doc("c.html", "正文"), "file_type": "HTML", "section_id": "page:1"},
+        {**_doc("d.pdf", "正文"), "file_type": "PDF"},
+        {**_doc("e.docx", "正文"), "file_type": "Word", "page_number": 0},
+    ]
+
+    packed = pack_evidence(evidence, maximum_characters=1000)
+
+    assert "[1] a.html (章节 续航与充电)" in packed.text
+    assert "[2] b.xls (工作表 电池容量)" in packed.text
+    assert "[3] c.html (第 1 节)" in packed.text
+    assert "[4] d.pdf (Page 1)" in packed.text
+    assert "[5] e.docx:" in packed.text
+    assert list(packed.documents) == evidence
+
+
 def test_tool_and_hitl_prompts_reference_the_same_positions_as_the_desktop():
     from backend.runs.agent_executor import _resume_answer_prompt
 

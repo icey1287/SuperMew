@@ -150,7 +150,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
             retrieved_chunks: Array.from({ length: 6 }, (_, index) => ({
               ...chunk,
               chunk_id: 'source-' + index,
-              filename: '手册' + (index + 1) + '.pdf',
+              filename: index === 5 ? '手册6.html' : '手册' + (index + 1) + '.pdf',
+              ...(index === 5 && { file_type: 'HTML', section_id: '续航与充电', page_number: 3 }),
               text: '第' + (index + 1) + '份文件的原段落',
             })),
             sub_agent_count: 2,
@@ -164,7 +165,9 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
               {
                 query: '价格',
                 route: 'answer',
-                retrieved_chunks: [{ ...chunk, text: '价格表原文' }],
+                retrieved_chunks: [
+                  { ...chunk, file_type: 'Excel', section_id: '最新价格', text: '价格表原文' },
+                ],
               },
             ],
           },
@@ -222,20 +225,24 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
 
   await expect(page.locator('.context-source-card')).toHaveCount(6);
+  await expect(page.locator('.context-source-card').first()).toContainText('第 1 页');
+  await expect(page.locator('.context-source-card').last()).toContainText('章节 续航与充电');
   await expect(page.locator('.confidence-card')).toContainText('2 个子问题');
   await page.locator('sup.cite-ref[data-chunk-index="6"]').click();
   const focused = page.locator('.references-list .source-item.highlight-chunk');
   await expect(focused.last()).toContainText('第6份文件的原段落');
+  await expect(focused.last()).toContainText('章节 续航与充电');
   await page.locator('.references-title').click();
   await page.locator('.context-source-card').last().click();
   await expect(page.locator('.references-details[open] .source-item').last()).toContainText(
-    '手册6.pdf'
+    '手册6.html'
   );
   await page.locator('.reasoning-details > summary').click();
   await page.locator('.sub-traces-title').click();
   const branch = page.locator('.sub-trace-block').last();
   await branch.locator('summary').click();
   await expect(branch.locator('.source-excerpt')).toHaveText('价格表原文');
+  await expect(branch).toContainText('工作表 最新价格');
   await page.locator('.sub-traces-title').click();
   for (const width of [1180, 1440]) {
     await page.setViewportSize({ width, height: 900 });
