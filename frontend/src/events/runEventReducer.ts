@@ -171,11 +171,12 @@ function baseTimelineItem(
   data: UnknownRecord,
   values: Pick<RunTimelineItem, 'id' | 'kind' | 'status' | 'title'>
 ): RunTimelineItem {
+  const detail = timelineDetail(data);
   return {
     ...values,
     sequence: event.sequence,
     eventType: String(event.type),
-    detail: timelineDetail(data),
+    detail: detail === values.title ? null : detail,
     timestamp: event.timestamp,
     toolName: safeString(data.tool_name),
     toolCallId: safeString(data.tool_call_id),
@@ -484,7 +485,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
             id: toolTimelineId(data, event.sequence),
             kind: 'tool',
             status: 'running',
-            title: safeString(step.label) || `${safeString(data.tool_name) || '工具'}执行中`,
+            title: safeString(step.label) || '工具执行中',
           })
         );
       }
@@ -509,10 +510,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: event.type === 'tool.denied' ? 'denied' : 'failed',
-          title:
-            event.type === 'tool.denied'
-              ? `${safeString(data.tool_name) || '工具'}未获允许`
-              : `${safeString(data.tool_name) || '工具'}执行失败`,
+          title: event.type === 'tool.denied' ? '工具调用未获允许' : '工具执行失败',
         }),
         error: next.toolFailures[next.toolFailures.length - 1].error,
       });
@@ -546,7 +544,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: 'running',
-          title: `${safeString(data.tool_name) || '工具'}开始执行`,
+          title: '正在调用工具',
         })
       );
       break;
@@ -557,7 +555,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: 'completed',
-          title: `${safeString(data.tool_name) || '工具'}执行完成`,
+          title: '工具执行完成',
         })
       );
       break;

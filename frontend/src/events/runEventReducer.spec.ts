@@ -258,6 +258,11 @@ describe('run event reducer', () => {
       })
     );
 
+    expect(state.timeline[0]).toMatchObject({
+      title: '检索中',
+      detail: null,
+      toolName: 'search_knowledge_base',
+    });
     expect(state.toolProgress).toEqual([
       { toolName: 'search_knowledge_base', step: { label: '检索中' } },
     ]);
@@ -350,6 +355,7 @@ describe('run event reducer', () => {
 
     expect(state.timeline[0]).toMatchObject({
       id: 'tool:call_1',
+      title: '工具执行完成',
       status: 'completed',
       toolName: 'export_report',
       durationMs: 245,

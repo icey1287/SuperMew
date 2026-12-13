@@ -274,7 +274,8 @@ test('discovers Skills, enters Web Research, and renders Tool timeline plus Arti
 
   await expect(page.getByText('公开信息核验完成。')).toBeVisible();
   const inspector = page.locator('.knowledge-context');
-  await expect(inspector.getByText('web_search执行完成')).toBeVisible();
+  const webExecution = inspector.locator('.execution-item').filter({ hasText: '工具执行完成' });
+  await expect(webExecution.locator('code')).toHaveText('web_search');
   await expect(inspector.locator('.execution-node.is-running')).toHaveCount(0);
   await expect(
     inspector.locator('.execution-item').filter({ hasText: '开始执行' }).locator('.execution-node')
@@ -398,6 +399,9 @@ test('shows a live Tool in the desktop knowledge panel before message output', a
   await page.getByRole('button', { name: '发送消息' }).click();
 
   await expect(page.locator('.knowledge-context')).toBeVisible();
-  await expect(page.locator('.knowledge-context').getByText('web_search开始执行')).toBeVisible();
+  const webExecution = page
+    .locator('.knowledge-context .execution-item')
+    .filter({ hasText: '正在调用工具' });
+  await expect(webExecution.locator('code')).toHaveText('web_search');
   await expect(page.locator('.bot-message .thinking-content')).toBeVisible();
 });
