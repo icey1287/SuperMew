@@ -5,13 +5,14 @@ import operator
 import re
 import time
 from uuid import uuid4
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, Send, interrupt
 from pydantic import BaseModel, Field
 
 from backend.core.errors import AppError, ErrorCode
-from backend.core.settings import get_settings
+from backend.core.settings import MAX_SUBQUERIES, get_settings
 from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
 from backend.model_control import ModelCatalogSnapshot
@@ -153,8 +154,8 @@ class ComplexityResult(BaseModel):
     reason: str = Field(default="", description="分类理由")
     sub_questions: List[str] = Field(
         default_factory=list,
-        description="复杂问题对应的 2-4 个可独立检索子问题；简单问题留空",
-        max_length=4,
+        description="按问题拆分为可独立检索的子问题，简单问题留空",
+        max_length=MAX_SUBQUERIES,
     )
 
 
@@ -851,7 +852,7 @@ COMPLEXITY_PROMPT = (
     "【复杂问题】：需要跨文档综合、多角度分析、比较对比、多步骤推理、"
     "需要综合多个信息源才能完整回答的问题。\n\n"
     "用户问题：{question}\n\n"
-    "如果是复杂问题，请同时给出 2-4 个互不重叠、可独立检索的子问题；"
+    "如果是复杂问题，请同时给出 {count} 个互不重叠、可独立检索的子问题，覆盖全部条件。"
     "如果是简单问题，sub_questions 留空。"
 )
 
@@ -951,7 +952,9 @@ def classify_complexity(state: RAGState) -> RAGState:
         model,
     )
 
-    prompt = COMPLEXITY_PROMPT.format(question=question)
+    limit = get_settings().rag.max_subqueries
+    count = f"2-{limit}" if limit > 2 else str(limit)
+    prompt = COMPLEXITY_PROMPT.format(question=question, count=count)
     result = _invoke_structured_model(
         state,
         model=model,
@@ -961,49 +964,38 @@ def classify_complexity(state: RAGState) -> RAGState:
         provider=fast_provider,
         timeout_seconds=fast_timeout,
     )
-    complexity = (result.complexity or "simple").strip().lower()
-    reason = (result.reason or "").strip()
-    sub_questions = [
-        item.strip() for item in (result.sub_questions or []) if item and item.strip()
-    ][:4]
-    if complexity not in ("simple", "complex"):
-        raise ValueError(f"Unsupported complexity result: {complexity}")
-    if complexity == "complex" and not sub_questions:
+    reason = result.reason.strip()
+    if result.complexity == "simple":
+        _emit(state, "✅", "简单问题 → 走标准 RAG 流程", f"理由: {reason[:60]}")
+        return {
+            "complexity": "simple",
+            "complexity_reason": reason,
+            "sub_questions": [],
+        }
+
+    sub_questions = list(
+        dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())
+    )
+    if len(sub_questions) > limit:
+        # 模型可能忽略数量限制。把余下条件交给最后一个分支，避免遗漏。
+        sub_questions[limit - 1 :] = ["\n".join(sub_questions[limit - 1 :])]
+    if not sub_questions:
         raise ValueError("Complexity planner returned no sub-questions")
 
-    if complexity == "simple":
-        _emit(state, "✅", "简单问题 → 走标准 RAG 流程", f"理由: {reason[:60]}")
-    else:
-        _emit(state, "🔀", "复杂问题 → 将分解为子问题并行检索", f"理由: {reason[:60]}")
-
+    _emit(state, "🔀", "复杂问题 → 将分解为子问题并行检索", f"理由: {reason[:60]}")
+    for i, sub_question in enumerate(sub_questions, 1):
+        _emit(state, "📌", f"子问题 {i}", f"{sub_question[:80]} 已加入并行检索")
     return {
-        "complexity": complexity,
+        "complexity": "complex",
         "complexity_reason": reason,
-        "sub_questions": sub_questions if complexity == "complex" else [],
+        "sub_questions": sub_questions,
     }
 
 
-def prepare_sub_questions(state: RAGState) -> RAGState:
-    """Emit the sub-questions produced by the complexity planner."""
-    planned_sub_questions = [
-        item.strip()
-        for item in (state.get("sub_questions") or [])
-        if item and item.strip()
-    ]
-    for i, sq in enumerate(planned_sub_questions, 1):
-        _emit(state, "📌", f"子问题 {i}", f"{sq[:80]} 已加入并行检索")
-    return {"sub_questions": planned_sub_questions}
-
-
 def _route_after_complexity(state: RAGState):
-    """简单问题直接检索，复杂问题并行检索规划出的子问题。"""
-    if state.get("complexity") == "complex":
-        return "prepare_sub_questions"
-    return "retrieve_initial"
-
-
-def _fanout_sub_questions(state: RAGState):
-    """将规划出的子问题通过 Send API 并行分发到 rag_sub_agent。"""
+    """简单问题直接检索，复杂问题使用同一次规划产生的子问题。"""
+    if state.get("complexity") != "complex":
+        return "retrieve_initial"
     sub_qs = state.get("sub_questions") or []
     return [
         Send(
@@ -1288,7 +1280,6 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
 
     # 节点注册
     graph.add_node("classify_complexity", classify_complexity)
-    graph.add_node("prepare_sub_questions", prepare_sub_questions)
     graph.add_node("retrieve_initial", retrieve_initial)
     graph.add_node("grade_documents", grade_documents_node)
     graph.add_node("rewrite_question", rewrite_question_node)
@@ -1303,17 +1294,11 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
     # 入口：复杂度分类
     graph.set_entry_point("classify_complexity")
 
-    # 简单问题直接检索；复杂问题使用规划器一次产出的子问题。
     graph.add_conditional_edges(
         "classify_complexity",
         _route_after_complexity,
-        {
-            "retrieve_initial": "retrieve_initial",
-            "prepare_sub_questions": "prepare_sub_questions",
-        },
+        ["retrieve_initial", "rag_sub_agent"],
     )
-
-    graph.add_conditional_edges("prepare_sub_questions", _fanout_sub_questions)
 
     # 简单问题路径
     graph.add_edge("retrieve_initial", "grade_documents")
@@ -1410,6 +1395,45 @@ def _retrieve_resume_query(state: dict) -> dict:
     return state
 
 
+def _invoke_graph(
+    graph,
+    value: dict | Command,
+    ctx: RunRequestContext,
+    checkpoint_thread_id: str | None = None,
+) -> dict:
+    config: RunnableConfig = {
+        "max_concurrency": get_settings().rag.max_concurrent_subqueries
+    }
+    if checkpoint_thread_id:
+        config["configurable"] = {"thread_id": checkpoint_thread_id}
+    with bind_rag_runtime_context(ctx):
+        result = graph.invoke(value, config=config)
+
+    # 正式 Run 由 CheckpointedRagRunner 写入 PostgreSQL。只有本地调用持有内存图。
+    if checkpoint_thread_id:
+        interrupts = result.pop("__interrupt__", None)
+        ctx.set_local_rag_graph(checkpoint_thread_id, graph if interrupts else None)
+        if interrupts:
+            snapshot = graph.get_state(config)
+            result["hitl_resume_state"] = _build_hitl_resume_state(
+                result,
+                checkpoint_thread_id=checkpoint_thread_id,
+                checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
+                interrupt_id=interrupts[0].id,
+            )
+    return result
+
+
+def run_rag_graph(
+    question: str, ctx: RunRequestContext, *, local_checkpoints: bool = True
+) -> dict:
+    state = _initial_state(question, ctx)
+    if not local_checkpoints:
+        return _invoke_graph(checkpointless_rag_graph, state, ctx)
+    graph = build_rag_graph(checkpointer=InMemorySaver())
+    return _invoke_graph(graph, state, ctx, f"rag_{uuid4().hex}")
+
+
 def resume_rag_from_hitl(
     resume_state: dict,
     user_answer: str,
@@ -1427,40 +1451,4 @@ def resume_rag_from_hitl(
     config = {"configurable": {"thread_id": checkpoint_thread_id}}
     snapshot = graph.get_state(config)
     assert_checkpoint_tenant(snapshot.values, ctx)
-    with bind_rag_runtime_context(ctx):
-        result = graph.invoke(Command(resume=user_answer), config=config)
-    interrupts = list(result.pop("__interrupt__", []) or [])
-    if interrupts:
-        snapshot = graph.get_state(config)
-        result["hitl_resume_state"] = _build_hitl_resume_state(
-            result,
-            checkpoint_thread_id=checkpoint_thread_id,
-            checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
-            interrupt_id=interrupts[0].id,
-        )
-    else:
-        ctx.set_local_rag_graph(checkpoint_thread_id, None)
-    return result
-
-
-def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
-    checkpoint_thread_id = f"rag_{uuid4().hex}"
-    saver = InMemorySaver()
-    graph = build_rag_graph(checkpointer=saver)
-    config = {"configurable": {"thread_id": checkpoint_thread_id}}
-    with bind_rag_runtime_context(ctx):
-        result = graph.invoke(
-            _initial_state(question, ctx),
-            config=config,
-        )
-    interrupts = list(result.pop("__interrupt__", []) or [])
-    if interrupts:
-        snapshot = graph.get_state(config)
-        ctx.set_local_rag_graph(checkpoint_thread_id, graph)
-        result["hitl_resume_state"] = _build_hitl_resume_state(
-            result,
-            checkpoint_thread_id=checkpoint_thread_id,
-            checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
-            interrupt_id=interrupts[0].id,
-        )
-    return result
+    return _invoke_graph(graph, Command(resume=user_answer), ctx, checkpoint_thread_id)

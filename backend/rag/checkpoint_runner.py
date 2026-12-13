@@ -588,10 +588,9 @@ class CheckpointedRagRunner:
         worker_id: str,
         fencing_token: int,
     ) -> RagRunOutcome:
-        from backend.rag.pipeline import _initial_state, checkpointless_rag_graph
+        from backend.rag.pipeline import run_rag_graph
 
-        with bind_rag_runtime_context(context):
-            result = checkpointless_rag_graph.invoke(_initial_state(question, context))
+        result = run_rag_graph(question, context, local_checkpoints=False)
         return self._outcome(
             result=result,
             run_id=run_id,

@@ -3,6 +3,8 @@ from typing import Any, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.core.settings import MAX_SUBQUERIES
+
 
 TRACE_CHUNK_FIELDS = (
     "retrieved_chunks",
@@ -159,7 +161,7 @@ class HitlResumeState(StrictSchema):
     rewrite_count: int = Field(default=0, ge=0)
     complexity: Optional[Literal["simple", "complex"]] = None
     complexity_reason: Optional[str] = None
-    sub_questions: List[str] = Field(default_factory=list, max_length=4)
+    sub_questions: List[str] = Field(default_factory=list, max_length=MAX_SUBQUERIES)
     checkpoint_thread_id: Optional[str] = None
     checkpoint_id: Optional[str] = None
     interrupt_id: Optional[str] = None

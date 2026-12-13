@@ -14,6 +14,7 @@ from backend.security.origins import canonical_http_origin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
+MAX_SUBQUERIES = 8
 
 
 class _EnvSettings(BaseSettings):
@@ -79,12 +80,12 @@ class RagSettings(_EnvSettings):
         default=10.0, gt=0, validation_alias="VECTOR_TIMEOUT_SECONDS"
     )
     max_subqueries: int = Field(
-        default=4, ge=1, le=8, validation_alias="RAG_MAX_SUBQUERIES"
+        default=4, ge=1, le=MAX_SUBQUERIES, validation_alias="RAG_MAX_SUBQUERIES"
     )
     max_concurrent_subqueries: int = Field(
         default=2,
         ge=1,
-        le=8,
+        le=MAX_SUBQUERIES,
         validation_alias="RAG_MAX_CONCURRENT_SUBQUERIES",
     )
     max_context_tokens: int = Field(

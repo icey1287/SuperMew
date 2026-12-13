@@ -3,9 +3,10 @@ import hashlib
 import inspect
 import sys
 import types
+import time
 import unittest
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Lock
 from unittest.mock import Mock, patch
 
 from backend.core.errors import AppError, ErrorCode
@@ -604,6 +605,68 @@ class RagShortCircuitTests(unittest.TestCase):
             catalog_calls,
         )
         self.assertEqual([snapshot, snapshot, snapshot], retrieval_snapshots)
+
+    def test_repeated_or_excess_sub_questions_share_the_configured_budget(self):
+        active = peak = 0
+        calls = []
+        lock = Lock()
+
+        def retrieve(query, top_k=5):
+            nonlocal active, peak
+            with lock:
+                calls.append(query)
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return {"docs": [], "meta": _meta(0)}
+
+        pipeline = load_pipeline(retrieve_documents=retrieve)
+        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+            lambda *_: {
+                "complexity": "complex",
+                "sub_questions": [" A ", "A", "B", "C"],
+            }
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(
+            update={"max_subqueries": 2, "max_concurrent_subqueries": 1}
+        )
+        pipeline.get_settings = lambda: types.SimpleNamespace(
+            rag=rag, models=settings.models
+        )
+        ctx = self._ctx()
+        try:
+            result = pipeline.run_rag_graph(
+                "compare all three", ctx, local_checkpoints=False
+            )
+        finally:
+            ctx.close()
+        self.assertEqual(["A", "B\nC"], calls)
+        self.assertEqual(calls, result["sub_questions"])
+        self.assertEqual(1, peak)
+
+    def test_planner_can_request_more_than_four_sub_questions(self):
+        queries = [f"query {i}" for i in range(5)]
+        pipeline = load_pipeline(
+            retrieve_documents=lambda query, top_k=5: {"docs": [], "meta": _meta(0)}
+        )
+        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": queries}
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(update={"max_subqueries": 5})
+        pipeline.get_settings = lambda: types.SimpleNamespace(
+            rag=rag, models=settings.models
+        )
+        ctx = self._ctx()
+        try:
+            result = pipeline.run_rag_graph("compare five options", ctx)
+        finally:
+            ctx.close()
+        self.assertEqual(queries, result["sub_questions"])
+        self.assertEqual(5, result["rag_trace"]["sub_agent_count"])
 
     def test_complexity_plan_includes_child_queries(self):
         model_schemas = []
