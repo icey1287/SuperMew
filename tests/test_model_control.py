@@ -43,7 +43,6 @@ def model_control():
             MODEL="answer-v1",
             FAST_MODEL="fast-v1",
             GRADE_MODEL="grade-v1",
-            EVALUATION_MODEL="judge-v1",
         )
     )
     repository = ModelControlRepository(factory)
@@ -63,7 +62,6 @@ def test_environment_defaults_seed_all_roles_without_storing_api_key(model_contr
         "answer",
         "fast",
         "grader",
-        "evaluator",
     }
     assert all(state["assignments"].values())
     assert state["api_key_configured"] is True
@@ -209,3 +207,20 @@ def test_mode_change_versions_profile_and_preserves_frozen_snapshot(model_contro
     assert before.catalog_hash != after.catalog_hash
     model_control.ensure_environment_defaults()
     assert model_control.runtime_snapshot().catalog_hash == after.catalog_hash
+
+
+def test_retired_evaluator_is_readable_only_in_a_frozen_run(model_control):
+    from backend.model_control.contracts import ModelCatalogSnapshot, model_catalog_hash
+
+    model_control.ensure_environment_defaults()
+    snapshot = model_control.runtime_snapshot()
+    previous = {**snapshot.assignments, "evaluator": snapshot.require("grader")}
+    frozen = ModelCatalogSnapshot.model_validate(
+        {
+            "assignments": previous,
+            "catalog_hash": model_catalog_hash(previous),
+        }
+    )
+    assert frozen.require("grader") == snapshot.require("grader")
+    with pytest.raises(ValueError):
+        frozen.require("evaluator")

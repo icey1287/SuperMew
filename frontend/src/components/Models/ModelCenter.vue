@@ -4,10 +4,7 @@
       <div>
         <span class="panel-eyebrow">Model control plane</span>
         <h1>模型中心</h1>
-        <p>
-          集中创建 OpenAI-compatible Model Profile，并为新 Run 分配 Answer、Fast、Grader 与
-          Evaluator。
-        </p>
+        <p>集中创建 OpenAI-compatible Model Profile，并为新 Run 分配 Answer、Fast 与 Grader。</p>
       </div>
       <div class="workspace-actions">
         <button type="button" class="secondary-button" :disabled="store.loading" @click="refresh">
@@ -337,7 +334,7 @@
                   <option value="function_calling">Function Calling</option>
                 </select>
                 <small>
-                  按模型支持的方式选择，用于规划、评分和评估。失败时不会自动切换；修改只影响新建任务。
+                  按模型支持的方式选择，用于规划、评分。失败时不会自动切换，修改只影响新建任务。
                 </small>
               </label>
               <div class="secret-boundary">
@@ -357,10 +354,7 @@
               </label>
               <label>
                 <input v-model="profileForm.supports_structured_output" type="checkbox" />
-                <span
-                  ><strong>Structured Output</strong
-                  ><small>可用于路由、评分与 Evaluator</small></span
-                >
+                <span><strong>Structured Output</strong><small>可用于路由、评分</small></span>
               </label>
               <label>
                 <input v-model="profileForm.enabled" type="checkbox" />
@@ -393,10 +387,7 @@
         >
           <span class="confirm-icon"><i class="fa-regular fa-trash-can"></i></span>
           <h2 id="delete-model-title">删除 Model Profile？</h2>
-          <p>
-            将永久删除「{{ deleteCandidate.display_name }}」。历史 Run 与 Evaluation Job
-            的模型快照不受影响。
-          </p>
+          <p>将永久删除「{{ deleteCandidate.display_name }}」。历史 Run 的模型快照不受影响。</p>
           <div>
             <button type="button" class="secondary-button" @click="deleteCandidate = null">
               取消
@@ -457,13 +448,6 @@ const roleDefinitions: RoleDefinition[] = [
     eyebrow: 'Runtime grading',
     description: '对检索结果与运行中间状态执行快速结构化判断。',
     icon: 'fa-solid fa-scale-balanced',
-  },
-  {
-    key: 'evaluator',
-    label: 'Evaluator',
-    eyebrow: 'Offline evaluation',
-    description: '自动评估 RAG 答案正确性、忠实度、相关性与完整性。',
-    icon: 'fa-solid fa-flask-vial',
   },
 ];
 
@@ -866,7 +850,7 @@ html[data-theme='light'] .primary-button {
 
 .assignment-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin-top: 15px;
 }
@@ -902,11 +886,6 @@ html[data-theme='light'] .primary-button {
 .role-icon.is-grader {
   color: var(--lilac);
   background: rgba(200, 185, 255, 0.08);
-}
-
-.role-icon.is-evaluator {
-  color: #8ab8ff;
-  background: rgba(89, 155, 255, 0.09);
 }
 
 .assignment-card-head > div {

@@ -76,7 +76,6 @@ class ModelRegistry:
             ModelRole.ANSWER: model_settings.answer_model.strip(),
             ModelRole.FAST: model_settings.fast_model.strip(),
             ModelRole.GRADER: model_settings.grade_model.strip(),
-            ModelRole.EVALUATOR: model_settings.evaluation_model.strip(),
         }
         assignments: dict[ModelRole, ModelRuntimeSpec] = {}
         for role, name in names.items():

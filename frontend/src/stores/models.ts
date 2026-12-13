@@ -27,12 +27,6 @@ export const useModelStore = defineStore('models', {
     profiles: (state): ModelProfile[] => state.controlPlane?.profiles || [],
     assignments: (state) => state.controlPlane?.assignments || null,
     apiKeyConfigured: (state): boolean => Boolean(state.controlPlane?.api_key_configured),
-    readyForEvaluation(): boolean {
-      if (!this.apiKeyConfigured || !this.assignments) return false;
-      return ['answer', 'fast', 'grader', 'evaluator'].every((role) =>
-        Boolean(this.assignments?.[role as ModelRole]?.enabled)
-      );
-    },
   },
 
   actions: {

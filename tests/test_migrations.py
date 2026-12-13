@@ -10,6 +10,36 @@ from sqlalchemy import create_engine, inspect, text
 from backend.infra.database import alembic_config
 
 
+def test_retiring_offline_evaluation_preserves_shared_grader(tmp_path):
+    url = f"sqlite:///{tmp_path / 'existing.db'}"
+    config = alembic_config(url)
+    command.upgrade(config, "0019_structured_output_method")
+    engine = create_engine(url)
+    with engine.begin() as db:
+        db.execute(
+            text("""
+            INSERT INTO model_profiles
+                (id, display_name, provider, model_name, base_url, timeout_seconds,
+                 supports_stream, supports_structured_output, enabled, source, version, created_at, updated_at)
+            VALUES ('profile', '共享模型', 'openai', 'model', '', 30, 1, 1, 1, 'user', 1,
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """)
+        )
+        db.execute(
+            text("""
+            INSERT INTO model_assignments(role, profile_id, updated_at)
+            VALUES ('grader','profile',CURRENT_TIMESTAMP), ('evaluator','profile',CURRENT_TIMESTAMP)
+        """)
+        )
+    command.upgrade(config, "head")
+    with engine.connect() as db:
+        assert db.execute(
+            text("SELECT role, profile_id FROM model_assignments")
+        ).all() == [("grader", "profile")]
+        assert db.scalar(text("SELECT display_name FROM model_profiles")) == "共享模型"
+    engine.dispose()
+
+
 class MigrationTests(unittest.TestCase):
     def test_empty_database_upgrades_to_canonical_schema(self):
         with tempfile.TemporaryDirectory() as directory:

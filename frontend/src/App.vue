@@ -29,7 +29,6 @@
           <DocumentSettings v-if="chatStore.activeNav === 'settings'" />
           <ModelCenter v-else-if="chatStore.activeNav === 'models'" />
           <CapabilityAdmin v-else-if="chatStore.activeNav === 'capabilities-admin'" />
-          <RagEvaluationWorkbench v-else-if="chatStore.activeNav === 'evaluations'" />
           <template v-else>
             <HistorySidebar />
             <ChatArea />
@@ -55,7 +54,6 @@ import { useRunsStore } from '@/stores/runs';
 import { useCapabilityStore } from '@/stores/capabilities';
 import { useCapabilityAdminStore } from '@/stores/capabilityAdmin';
 import { useModelStore } from '@/stores/models';
-import { useEvaluationStore } from '@/stores/evaluations';
 import superMewMark from '@/assets/images/supermew-mark.png';
 
 const HistorySidebar = defineAsyncComponent(() => import('@/components/HistorySidebar.vue'));
@@ -66,9 +64,6 @@ const DocumentSettings = defineAsyncComponent(
 const ModelCenter = defineAsyncComponent(() => import('@/components/Models/ModelCenter.vue'));
 const CapabilityAdmin = defineAsyncComponent(
   () => import('@/components/Capabilities/CapabilityAdmin.vue')
-);
-const RagEvaluationWorkbench = defineAsyncComponent(
-  () => import('@/components/Evaluations/RagEvaluationWorkbench.vue')
 );
 const CapabilityCenter = defineAsyncComponent(
   () => import('@/components/Capabilities/CapabilityCenter.vue')
@@ -87,7 +82,6 @@ const runsStore = useRunsStore();
 const capabilityStore = useCapabilityStore();
 const capabilityAdminStore = useCapabilityAdminStore();
 const modelStore = useModelStore();
-const evaluationStore = useEvaluationStore();
 
 type Theme = 'dark' | 'light';
 
@@ -113,7 +107,6 @@ watch(
     chatStore.resetWorkspace();
     threadStore.$reset();
     modelStore.reset();
-    evaluationStore.reset();
     capabilityAdminStore.reset();
     if (username) void capabilityStore.fetchCatalog().catch(() => undefined);
   }
@@ -153,6 +146,5 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalShortcut);
   window.removeEventListener('capability-selected', handleCapabilitySelected);
   runsStore.disconnectAll();
-  evaluationStore.stopPolling();
 });
 </script>

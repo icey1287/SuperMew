@@ -1,6 +1,6 @@
 export type StructuredOutputMethod = 'json_schema' | 'function_calling';
 
-export type ModelRole = 'answer' | 'fast' | 'grader' | 'evaluator';
+export type ModelRole = 'answer' | 'fast' | 'grader';
 
 export interface ModelProfile {
   id: string;

@@ -16,7 +16,6 @@ class ModelRole(StrEnum):
     ANSWER = "answer"
     FAST = "fast"
     GRADER = "grader"
-    EVALUATOR = "evaluator"
 
 
 class ModelRoleRequirement(BaseModel):
@@ -37,10 +36,6 @@ MODEL_ROLE_REQUIREMENTS = {
         temperature=0.2,
     ),
     ModelRole.GRADER: ModelRoleRequirement(
-        supports_structured_output=True,
-        temperature=0.0,
-    ),
-    ModelRole.EVALUATOR: ModelRoleRequirement(
         supports_structured_output=True,
         temperature=0.0,
     ),
@@ -103,12 +98,16 @@ class ModelRuntimeSpec(BaseModel):
         )
 
 
+# 历史 Run 的摘要覆盖当时全部角色。允许读取旧快照，但不再为离线评测分配模型。
+SnapshotRole = ModelRole | Literal["evaluator"]
+
+
 class ModelCatalogSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal[1] = 1
     catalog_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    assignments: dict[ModelRole, ModelRuntimeSpec]
+    assignments: dict[SnapshotRole, ModelRuntimeSpec]
 
     @model_validator(mode="after")
     def hash_matches_payload(self) -> ModelCatalogSnapshot:
@@ -121,13 +120,12 @@ class ModelCatalogSnapshot(BaseModel):
         return self.assignments[ModelRole(role)]
 
 
-def model_catalog_hash(assignments: dict[ModelRole, ModelRuntimeSpec]) -> str:
+def model_catalog_hash(assignments: dict[SnapshotRole, ModelRuntimeSpec]) -> str:
     payload = {
-        role.value: assignments[role].model_dump(mode="json")
-        for role in sorted(assignments, key=lambda value: value.value)
+        str(role): spec.model_dump(mode="json") for role, spec in assignments.items()
     }
     # The additive v1 field defaults to the original JSON Schema protocol. Omitting
-    # that default from the canonical hash preserves existing Run/Checkpoint/Job
+    # that default from the canonical hash preserves existing Run/Checkpoint
     # identities and idempotency hashes; a non-default method changes the hash.
     for spec in payload.values():
         if spec["structured_output_method"] == "json_schema":
@@ -143,7 +141,7 @@ def model_catalog_hash(assignments: dict[ModelRole, ModelRuntimeSpec]) -> str:
 
 
 def build_model_catalog_snapshot(
-    assignments: dict[ModelRole, ModelRuntimeSpec],
+    assignments: dict[SnapshotRole, ModelRuntimeSpec],
 ) -> ModelCatalogSnapshot:
     return ModelCatalogSnapshot(
         catalog_hash=model_catalog_hash(assignments),

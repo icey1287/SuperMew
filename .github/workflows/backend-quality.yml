@@ -62,7 +62,6 @@ jobs:
       - name: Verify generated contracts
         run: |
           uv run --no-sync python scripts/generate_contract_types.py --check
-          uv run --no-sync python scripts/generate_rag_eval_schemas.py --check
 
       - name: Validate Skill and Tool Registry
         run: uv run --no-sync python -m backend.tools.registry_cli validate
@@ -81,16 +80,6 @@ jobs:
         run: >-
           uv run --no-sync pytest -q
           tests/test_auth_postgres_integration.py
-
-      - name: Rebuild committed RAG baseline
-        run: |
-          uv run --no-sync python scripts/evaluate_rag.py score \
-            --dataset evals/rag/rag_smoke_v1.json \
-            --observations evals/rag/offline_smoke_observations_v1.json \
-            --gates evals/rag/gates_v1.json \
-            --report /tmp/rebuilt-rag-baseline.json \
-            --fail-on-regression
-          cmp /tmp/rebuilt-rag-baseline.json evals/rag/baseline_v1.json
 
       - name: Check deterministic non-model runtime baseline
         run: >-

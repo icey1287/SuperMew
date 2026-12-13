@@ -28,7 +28,6 @@ class _FakeModelControl:
                 "answer": None,
                 "fast": None,
                 "grader": None,
-                "evaluator": None,
             },
             "requirements": {
                 "answer": {
@@ -42,11 +41,6 @@ class _FakeModelControl:
                     "temperature": 0.2,
                 },
                 "grader": {
-                    "supports_stream": False,
-                    "supports_structured_output": True,
-                    "temperature": 0.0,
-                },
-                "evaluator": {
                     "supports_stream": False,
                     "supports_structured_output": True,
                     "temperature": 0.0,
@@ -96,7 +90,7 @@ def test_admin_can_create_and_assign_profiles():
             },
         )
         assigned = client.put(
-            "/v1/models/assignments/evaluator",
+            "/v1/models/assignments/grader",
             json={"profile_id": "model_" + "a" * 32},
         )
 
@@ -107,7 +101,7 @@ def test_admin_can_create_and_assign_profiles():
     assert fake.assigned == [
         {
             "username": "alice",
-            "role": "evaluator",
+            "role": "grader",
             "profile_id": "model_" + "a" * 32,
         }
     ]
