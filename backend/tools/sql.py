@@ -15,6 +15,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel
 
 from backend.runs.request_context import RunRequestContext
+from backend.sql_assistant.postgres import SqlAssistantError
 from backend.tools.contracts import ToolResultV1, new_tool_failure, new_tool_success
 
 
@@ -106,19 +107,6 @@ def _tool_result(
     )
 
 
-def _sql_failure(error: Exception) -> ToolResultV1 | None:
-    try:
-        from backend.sql_assistant.postgres import SqlAssistantError
-    except ImportError:
-        return None
-    if not isinstance(error, SqlAssistantError):
-        return None
-    return new_tool_failure(
-        error_code=error.code,
-        retryable=error.retryable,
-    )
-
-
 def make_sql_schema(
     _ctx: RunRequestContext,
     *,
@@ -138,11 +126,8 @@ def make_sql_schema(
                 dict.fromkeys(table.casefold() for table in (tables or ()))
             )
             result = runtime.describe_schema(normalized_tables)
-        except Exception as exc:
-            failure = _sql_failure(exc)
-            if failure is None:
-                raise
-            return failure
+        except SqlAssistantError as error:
+            return new_tool_failure(error_code=error.code, retryable=error.retryable)
         return _tool_result(result, metadata_keys=SQL_SCHEMA_METADATA_KEYS)
 
     return sql_schema
@@ -169,11 +154,8 @@ def make_sql_query(
                 deadline_at=deadline_at,
                 cancellation_probe=cancellation_probe,
             )
-        except Exception as exc:
-            failure = _sql_failure(exc)
-            if failure is None:
-                raise
-            return failure
+        except SqlAssistantError as error:
+            return new_tool_failure(error_code=error.code, retryable=error.retryable)
         return _tool_result(result, metadata_keys=SQL_QUERY_METADATA_KEYS)
 
     return sql_query
