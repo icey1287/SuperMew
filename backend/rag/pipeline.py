@@ -814,15 +814,13 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
 # ---------------------------------------------------------------------------
 
 COMPLEXITY_PROMPT = (
-    "你是一个问题复杂度规划器。请根据当前问题表达的检索需求判断复杂度，"
-    "不要预设业务领域、实体类别或属性。\n\n"
-    "【简单问题】：事实查询、定义查询、单一信息点查询、明确的二选一问题、"
-    "某个具体属性/参数/规格的查询。\n"
-    "【复杂问题】：需要跨文档综合、多角度分析、比较对比、多步骤推理、"
-    "需要综合多个信息源才能完整回答的问题。\n\n"
-    "用户问题：{question}\n\n"
-    "如果是复杂问题，请同时给出 {count} 个互不重叠、可独立检索的子问题，覆盖全部条件。"
-    "如果是简单问题，sub_questions 留空。"
+    "请规划知识库检索，尽量用少量查询覆盖用户明确提出的条件。\n"
+    "simple：一次检索能找到相关证据。若比较对象只有数量或泛称，没有可独立检索的名称，"
+    "保留原问题整体检索，交给证据评分器判断是否需要澄清。sub_questions 留空。\n"
+    "complex：需要分别检索多个对象或不同主题。给出 {count} 个互不重叠的独立查询。"
+    "可在同一分支合并同一对象的相关属性，比较和总结交给最终回答。\n"
+    "保留原文中的名称、版本和限定条件。不要虚构对象、代号或用户没问的属性。"
+    "引用和排版要求不需要单独检索。\n\n用户问题：{question}"
 )
 
 _SIMPLE_INTERROGATIVE_MARKERS = (
@@ -907,10 +905,19 @@ def classify_complexity(state: RAGState) -> RAGState:
     question = state["question"]
     _emit(state, "🧭", "正在分析问题复杂度...")
 
-    fast_path_reason = _simple_question_fast_path_reason(question)
+    limit = get_settings().rag.max_subqueries
+    fast_path_reason = (
+        "single_query_budget"
+        if limit == 1
+        else _simple_question_fast_path_reason(question)
+    )
     if fast_path_reason:
-        _emit(state, "⚡", "快速判断为简单问题 → 走标准 RAG 流程")
-        return {"complexity": "simple", "complexity_reason": fast_path_reason}
+        _emit(state, "⚡", "直接检索原问题")
+        return {
+            "complexity": "simple",
+            "complexity_reason": fast_path_reason,
+            "sub_questions": [],
+        }
 
     model = _get_complexity_model(state)
     if not model:
@@ -921,7 +928,6 @@ def classify_complexity(state: RAGState) -> RAGState:
         model,
     )
 
-    limit = get_settings().rag.max_subqueries
     count = f"2-{limit}" if limit > 2 else str(limit)
     prompt = COMPLEXITY_PROMPT.format(question=question, count=count)
     result = _invoke_structured_model(
@@ -934,22 +940,24 @@ def classify_complexity(state: RAGState) -> RAGState:
         timeout_seconds=fast_timeout,
     )
     reason = result.reason.strip()
-    if result.complexity == "simple":
-        _emit(state, "✅", "简单问题 → 走标准 RAG 流程", f"理由: {reason[:60]}")
+    sub_questions = list(
+        dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())
+    )
+    if result.complexity == "complex" and not sub_questions:
+        raise ValueError("Complexity planner returned no sub-questions")
+    if result.complexity == "simple" or len(sub_questions) == 1:
+        if result.complexity == "complex":
+            reason = "拆题后只有一个独立查询，保留原问题的全部条件"
+        _emit(state, "✅", "直接检索原问题", reason[:60])
         return {
             "complexity": "simple",
             "complexity_reason": reason,
             "sub_questions": [],
         }
 
-    sub_questions = list(
-        dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())
-    )
     if len(sub_questions) > limit:
         # 模型可能忽略数量限制。把余下条件交给最后一个分支，避免遗漏。
         sub_questions[limit - 1 :] = ["\n".join(sub_questions[limit - 1 :])]
-    if not sub_questions:
-        raise ValueError("Complexity planner returned no sub-questions")
 
     _emit(state, "🔀", "复杂问题 → 将分解为子问题并行检索", f"理由: {reason[:60]}")
     for i, sub_question in enumerate(sub_questions, 1):

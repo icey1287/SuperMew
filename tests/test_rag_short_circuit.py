@@ -651,6 +651,34 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual(calls, result["sub_questions"])
         self.assertEqual(1, peak)
 
+    def test_single_query_budget_preserves_the_whole_question_without_a_planner_call(
+        self,
+    ):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        pipeline._get_complexity_model = Mock(
+            side_effect=AssertionError("one query cannot be split")
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(update={"max_subqueries": 1})
+        pipeline.get_settings = lambda: types.SimpleNamespace(rag=rag)
+        planned = pipeline.classify_complexity(
+            {"question": "比较两款投影仪的续航和充电功率"}
+        )
+        self.assertEqual("simple", planned["complexity"])
+        self.assertEqual([], planned["sub_questions"])
+        pipeline._get_complexity_model.assert_not_called()
+
+    def test_one_distinct_subquery_does_not_replace_the_original_question(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": ["续航", " 续航 "]}
+        )
+        planned = pipeline.classify_complexity(
+            {"question": "比较两款投影仪的续航和功率"}
+        )
+        self.assertEqual("simple", planned["complexity"])
+        self.assertEqual([], planned["sub_questions"])
+
     def test_planner_can_request_more_than_four_sub_questions(self):
         queries = [f"query {i}" for i in range(5)]
         pipeline = load_pipeline(
