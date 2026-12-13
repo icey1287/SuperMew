@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Callable, Iterator, TypeVar
+from uuid import uuid4
 
 from pymilvus import (
     AnnSearchRequest,
@@ -135,7 +136,8 @@ def milvus_client_session(
 ) -> Iterator[MilvusClient]:
     """一次 RPC 会话：创建连接，用完后关闭，不缓存 gRPC channel。"""
     cfg = settings or MilvusSettings.from_env()
-    client = MilvusClient(uri=cfg.uri, timeout=cfg.timeout)
+    # PyMilvus 默认按 URI 共用连接，任一分支 close() 都会断开其他分支。
+    client = MilvusClient(uri=cfg.uri, timeout=cfg.timeout, alias=uuid4().hex)
     try:
         yield client
     finally:

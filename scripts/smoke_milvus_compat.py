@@ -106,6 +106,9 @@ def main() -> int:
 
         with store.session() as client:
             client.flush(collection_name=collection)
+            # A shorter query must not close the in-flight writer's channel.
+            if not store.has_collection():
+                raise AssertionError("overlapping session cannot see the collection")
             client.load_collection(collection_name=collection)
 
         retrieval_filter = and_filter(
