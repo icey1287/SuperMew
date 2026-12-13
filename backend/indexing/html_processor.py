@@ -99,7 +99,12 @@ def _linearize_blocks(root: Any) -> str:
     if not structured:
         return plain
 
-    if len(structured) < max(120, int(0.22 * len(plain))):
+    # 短文也可以有完整的章节。只有结构化提取确实漏掉正文时才退回纯文本。
+    if len(structured) < 0.22 * len(plain):
+        return plain
+    if len(structured) < 120 and any(
+        line not in structured for line in plain.splitlines()
+    ):
         return plain
 
     return structured
@@ -119,20 +124,22 @@ def _split_into_sections(linear: str, page_title: str) -> list[dict[str, Any]]:
 
     pieces = re.split(r"(?m)^(?=## .+$)", text)
     pieces = [p.strip() for p in pieces if p.strip()]
-    if len(pieces) <= 1:
-        head = f"[{page_title}]\n\n" if page_title else ""
-        return [{"page": 1, "title": page_title or "", "text": head + text}]
+    # 只有一级标题的前言无法单独回答问题，把它作为各节的上下文。
+    # 带正文的前言仍然独立保留，避免在每个片段里重复整段文字。
+    heading = ""
+    if len(pieces) > 1 and pieces[0].startswith("# ") and "\n" not in pieces[0]:
+        heading = pieces.pop(0)[2:].strip()
 
     sections: list[dict[str, Any]] = []
     for i, block in enumerate(pieces, start=1):
-        first_line = block.split("\n", 1)[0].strip()
-        sec_title = ""
-        if first_line.startswith("## "):
-            sec_title = first_line[3:].strip()
-        elif i == 1 and first_line.startswith("# ") and not first_line.startswith("##"):
-            sec_title = first_line[2:].strip()
-        prefix = f"[章节: {sec_title}]\n\n" if sec_title else ""
-        sections.append({"page": i, "title": sec_title, "text": prefix + block})
+        first, _, body = block.partition("\n")
+        title = page_title
+        if first.startswith(("# ", "## ")):
+            title = first.partition(" ")[2].strip()
+            block = f"{title}\n{body}".strip()
+        if heading and heading != title:
+            block = f"{heading}\n\n{block}"
+        sections.append({"page": i, "title": title, "text": block})
     return sections
 
 

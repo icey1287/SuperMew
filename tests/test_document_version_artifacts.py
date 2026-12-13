@@ -83,6 +83,38 @@ def test_every_chunk_carries_normalized_artifact_metadata_and_content_hash(tmp_p
         )
 
 
+def test_html_heading_is_context_for_sections_not_a_separate_hit(tmp_path):
+    for body in ("节能模式下最长续航 135 分钟。", "节能模式下最长续航 135 分钟。" * 12):
+        path = _write_html(
+            tmp_path,
+            f"<h1>星野系列</h1><h2>P2</h2><p>{body}</p><h2>Mini</h2><p>节能续航 180 分钟。</p>",
+        )
+        chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+        leaves = [doc for doc in chunks if doc["chunk_level"] == 3]
+        assert [doc["section_id"] for doc in leaves] == ["P2", "Mini"]
+        for doc in leaves:
+            assert doc["text"].count(doc["section_id"]) == 1
+            assert "星野系列" in doc["text"]
+            assert "分钟" in doc["text"]
+
+
+def test_short_html_does_not_lose_text_outside_paragraph_tags(tmp_path):
+    path = _write_html(tmp_path, "<h1>库存</h1><div>0</div>")
+    chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    assert "0" in chunks[-1]["text"]
+
+
+def test_html_introduction_with_body_still_retrievable(tmp_path):
+    path = _write_html(
+        tmp_path,
+        "<h1>星野系列</h1><p>全系保修一年。</p><h2>供电</h2><p>使用配套适配器。</p>",
+    )
+    chunks = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    leaves = [doc for doc in chunks if doc["chunk_level"] == 3]
+    assert [doc["section_id"] for doc in leaves] == ["星野系列", "供电"]
+    assert "全系保修一年。" in leaves[0]["text"]
+
+
 def test_section_id_prefers_source_section_then_stable_page_fallback(tmp_path):
     intro = "First section detail. " * 20
     details = "Second section detail. " * 20
