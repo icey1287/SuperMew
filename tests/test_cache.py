@@ -40,26 +40,20 @@ class RedisCacheTests(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             cache.delete_strict("a", "b")
 
-    def test_strict_delete_propagates_transport_failure(self):
-        class BrokenClient:
-            def delete(self, _key):
-                raise ConnectionError("redis unavailable")
-
+    def test_large_fill_flushes_full_batch_and_last_partial_batch(self):
         cache = RedisCache()
-        cache._client = BrokenClient()
+        cache._client = MagicMock()
+        cache.key_prefix = "app"
+        first, last = MagicMock(), MagicMock()
+        cache._client.pipeline.side_effect = [first, last]
+        cache.set_many_json({str(i): i for i in range(257)}, ttl=30)
 
-        with self.assertRaises(ConnectionError):
-            cache.delete_strict("parent_chunk:chunk-1")
-
-    def test_best_effort_delete_remains_non_throwing(self):
-        class BrokenClient:
-            def delete(self, _key):
-                raise ConnectionError("redis unavailable")
-
-        cache = RedisCache()
-        cache._client = BrokenClient()
-
-        self.assertIsNone(cache.delete("ephemeral"))
+        full = first.__enter__.return_value
+        tail = last.__enter__.return_value
+        self.assertEqual(256, full.setex.call_count)
+        full.execute.assert_called_once()
+        tail.setex.assert_called_once_with("app:256", 30, "256")
+        tail.execute.assert_called_once()
 
 
 if __name__ == "__main__":

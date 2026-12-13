@@ -55,12 +55,6 @@ class RedisCache:
         except (redis.RedisError, OSError, TypeError, ValueError):
             logger.warning("Redis 批量回填失败，后续请求将从数据库读取")
 
-    def delete(self, key: str) -> None:
-        try:
-            self._get_client().delete(self._key(key))
-        except Exception:
-            return
-
     def delete_strict(self, *keys: str) -> int:
         """版本清理必须先成功失效缓存，连接故障交给调用方重试。"""
         if not keys:
