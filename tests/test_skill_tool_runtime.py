@@ -8,7 +8,13 @@ from unittest.mock import Mock
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from pydantic import Field
@@ -723,7 +729,7 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
     def search(query: str) -> str:
         """Record the exact question handed to the request-owned Adapter."""
         calls.append(query)
-        return "[1] 原文"
+        return "[1] P2.html\n原文：150 分钟，65 W。\n\n[2] Mini.html\n原文：180 分钟，45 W。"
 
     registry = build_default_tool_registry()
     definitions = _load_project_skills(registry).definitions()
@@ -777,9 +783,12 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
     if scenario in {"explicit", "sync"}:
         assert calls == [question]
         incoming = model.received_messages[0]
-        assert any(
-            isinstance(msg, ToolMessage) and "原文" in msg.content for msg in incoming
+        instructions = " ".join(
+            str(msg.content) for msg in incoming if isinstance(msg, SystemMessage)
         )
+        assert "[n]" in instructions and "file" in instructions
+        evidence = next(msg.content for msg in incoming if isinstance(msg, ToolMessage))
+        assert "[1] P2.html" in evidence and "[2] Mini.html" in evidence
         stages = [event["stage"] for event in result.runtime_trace]
         assert (
             stages.index("tool.started")
