@@ -146,7 +146,9 @@ describe('run event reducer', () => {
         tool_call_id: 'call_1',
       })
     );
+    expect(state.timeline[1].title).toBe('正在调用工具');
     state = applyRunEvent(state, event(3, terminalType));
+    expect(state.timeline[1].title).toBe('已发起工具调用');
 
     expect(state.timeline.filter((item) => item.status === 'running')).toEqual([]);
     expect(state.timeline.slice(0, 2).map((item) => item.status)).toEqual([

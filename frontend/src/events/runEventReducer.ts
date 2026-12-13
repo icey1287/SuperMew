@@ -161,9 +161,11 @@ function settleRunningTimelineItems(
   next: RunEventState,
   status: Extract<RunTimelineStatus, 'completed' | 'failed'>
 ): void {
-  next.timeline = next.timeline.map((item) =>
-    item.status === 'running' ? { ...item, status } : item
-  );
+  next.timeline = next.timeline.map((item) => {
+    if (item.status !== 'running') return item;
+    const title = item.eventType === 'tool.started' ? '已发起工具调用' : item.title;
+    return { ...item, status, title };
+  });
 }
 
 function baseTimelineItem(

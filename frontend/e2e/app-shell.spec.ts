@@ -98,6 +98,7 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   let createThreadRequest: Record<string, unknown> | null = null;
   let createdThreadId = '';
   let lastEventId = '';
+  let resumeEvents = '';
 
   await mockCapabilityCatalog(page);
 
@@ -139,6 +140,19 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
     const events = [
       ['run.created', { status: 'queued', user_message_id: 101, assistant_message_id: 102 }],
       ['run.started', {}],
+      ['tool.started', { tool_name: 'search_knowledge_base', tool_call_id: 'search-1' }],
+      ['run.waiting_input', {}],
+      [
+        'hitl.required',
+        {
+          hitl_token: 'hitl_e2e',
+          checkpoint_id: 'checkpoint_1',
+          prompt: '请补充型号',
+          route: 'clarify',
+        },
+      ],
+      ['hitl.resumed', { answer: 'Mini，节能模式。' }],
+      ['run.started', {}],
       [
         'message.completed',
         {
@@ -175,21 +189,21 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
       ],
       ['run.completed', {}],
     ];
-    const body = events
-      .map(([type, data], index) => {
-        const event = {
-          schema_version: 1,
-          event_id: `evt_e2e_${index + 1}`,
-          sequence: index + 1,
-          run_id: runId,
-          thread_id: createdThreadId,
-          type,
-          timestamp: new Date(2026, 0, 1, 0, 0, index).toISOString(),
-          data,
-        };
-        return `id: ${index + 1}\ndata: ${JSON.stringify(event)}\n\n`;
-      })
-      .join('');
+    const frames = events.map(([type, data], index) => {
+      const event = {
+        schema_version: 1,
+        event_id: `evt_e2e_${index + 1}`,
+        sequence: index + 1,
+        run_id: runId,
+        thread_id: createdThreadId,
+        type,
+        timestamp: new Date(2026, 0, 1, 0, 0, index).toISOString(),
+        data,
+      };
+      return `id: ${index + 1}\ndata: ${JSON.stringify(event)}\n\n`;
+    });
+    const pause = events.findIndex(([type]) => type === 'hitl.required') + 1;
+    resumeEvents = frames.slice(pause).join('');
     await route.fulfill({
       status: 200,
       contentType: 'text/event-stream',
@@ -198,8 +212,22 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
         'X-Run-ID': runId,
         'X-Thread-Version': '1',
       },
-      body,
+      body: frames.slice(0, pause).join(''),
     });
+  });
+  await page.route('**/v1/runs/*/resume', async (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      hitl_token: 'hitl_e2e',
+      answer: 'Mini，节能模式。',
+      idempotency_key: expect.any(String),
+    });
+    await route.fulfill({
+      json: { run: { id: runId, thread_id: createdThreadId, status: 'running' } },
+    });
+  });
+  await page.route('**/v1/runs/*/stream', async (route) => {
+    expect(route.request().headers()['last-event-id']).toBe('5');
+    await route.fulfill({ contentType: 'text/event-stream', body: resumeEvents });
   });
 
   await page.goto('/');
@@ -212,6 +240,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   await input.fill('验证持久化运行');
   await page.getByRole('button', { name: '发送消息' }).click();
 
+  await page.getByPlaceholder(/输入自定义补充/).fill('Mini，节能模式。');
+  await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByText('这是来自持久化 Run 的回答。')).toBeVisible();
   expect(createRequest).toMatchObject({
     message: '验证持久化运行',
@@ -224,6 +254,9 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(lastEventId).toBe('0');
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
 
+  await expect(page.locator('.hitl-resume-note')).toContainText('Mini，节能模式。');
+  await expect(page.locator('.hitl-resume-note')).not.toContainText('正在继续');
+  await expect(page.locator('.knowledge-context')).not.toContainText('正在调用工具');
   await expect(page.locator('.message-author')).toContainText('检索到 6 个片段');
   await expect(page.locator('sup.cite-ref')).toHaveCount(1);
   await expect(page.locator('.context-source-card')).toHaveCount(6);

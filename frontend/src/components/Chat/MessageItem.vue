@@ -26,7 +26,7 @@
       <template v-else>
         <div v-if="msg.hitlResumeText" class="hitl-resume-note">
           <i class="fa-solid fa-rotate-right"></i>
-          <span>已补充：{{ msg.hitlResumeText }}，正在继续原流程</span>
+          <span>已补充「{{ msg.hitlResumeText }}」</span>
         </div>
 
         <ThinkingTrace v-if="msg.isThinking && !msg.text" :msg="msg" :msg-index="msgIndex" />
