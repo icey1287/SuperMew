@@ -3,15 +3,12 @@
 import hashlib
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List
 
-from langchain_community.document_loaders import (
-    Docx2txtLoader,
-    PyPDFLoader,
-    UnstructuredExcelLoader,
-)
+from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from backend.core.settings import get_settings
@@ -305,48 +302,6 @@ class DocumentLoader:
 
         return root_chunks
 
-    def _load_from_langchain_docs(
-        self,
-        raw_docs: list,
-        file_path: str,
-        filename: str,
-        doc_type: str,
-        metadata: DocumentArtifactMetadata,
-    ) -> list[dict]:
-        if len(raw_docs) > self.max_pages:
-            raise ValueError(f"文档页数超过限制（最多 {self.max_pages} 页）")
-        documents: list[dict] = []
-        page_global_chunk_idx = 0
-        for doc in raw_docs:
-            meta = getattr(doc, "metadata", None) or {}
-            page_num = meta.get("page", 0)
-            if page_num is None:
-                page_num = 0
-            try:
-                page_num = int(page_num)
-            except (TypeError, ValueError):
-                page_num = 0
-            page_content = sanitize_text((doc.page_content or "").strip())
-            if len(page_content) > self.max_page_characters:
-                raise ValueError(
-                    f"单页字符数超过限制（最多 {self.max_page_characters} 字符）"
-                )
-            base_doc = {
-                "filename": sanitize_text(filename),
-                "file_path": sanitize_text(file_path),
-                "file_type": sanitize_text(doc_type),
-                "page_number": page_num,
-                **self._artifact_metadata_for_page(meta, metadata, page_num),
-            }
-            page_chunks = self._split_page_to_three_levels(
-                text=page_content,
-                base_doc=base_doc,
-                page_global_chunk_idx=page_global_chunk_idx,
-            )
-            page_global_chunk_idx += len(page_chunks)
-            documents.extend(page_chunks)
-        return documents
-
     def load_document(
         self,
         file_path: str,
@@ -354,40 +309,85 @@ class DocumentLoader:
         *,
         metadata: DocumentArtifactMetadata,
     ) -> list[dict]:
-        file_lower = filename.lower()
-
-        if file_lower.endswith(".pdf"):
-            doc_type = "PDF"
-            loader = PyPDFLoader(file_path)
-        elif file_lower.endswith((".docx", ".doc")):
-            doc_type = "Word"
-            loader = Docx2txtLoader(file_path)
-        elif file_lower.endswith((".xlsx", ".xls")):
-            doc_type = "Excel"
-            loader = UnstructuredExcelLoader(file_path)
-        elif file_lower.endswith((".html", ".htm")):
-            doc_type = "HTML"
-            from backend.indexing.html_processor import load_html_for_document_loader
-
-            raw_docs = load_html_for_document_loader(file_path, filename)
-            return self._load_from_langchain_docs(
-                raw_docs,
-                file_path,
-                filename,
-                doc_type,
-                metadata,
+        documents: list[dict] = []
+        for index, (kind, page) in enumerate(_read_pages(file_path, filename), start=1):
+            if index > self.max_pages:
+                raise ValueError(f"文档页数超过限制（最多 {self.max_pages} 页）")
+            content = sanitize_text(page.page_content.strip())
+            if len(content) > self.max_page_characters:
+                raise ValueError(
+                    f"单页字符数超过限制（最多 {self.max_page_characters} 字符）"
+                )
+            number = page.metadata.get("page", index)
+            base_doc = {
+                "filename": sanitize_text(filename),
+                "file_path": sanitize_text(file_path),
+                "file_type": kind,
+                "page_number": number,
+                **self._artifact_metadata_for_page(page.metadata, metadata, number),
+            }
+            documents.extend(
+                self._split_page_to_three_levels(content, base_doc, len(documents))
             )
-        else:
-            raise ValueError(f"不支持的文件类型: {filename}")
+        return documents
 
-        try:
-            raw_docs = loader.load()
-            return self._load_from_langchain_docs(
-                raw_docs,
-                file_path,
-                filename,
-                doc_type,
-                metadata,
-            )
-        except Exception as e:
-            raise Exception(f"处理文档失败: {str(e)}") from e
+
+def _read_pages(file_path: str, filename: str) -> Iterator[tuple[str, Document]]:
+    """按需加载解析库。PDF 按可见页码，Excel 按工作表，HTML 按章节定位。"""
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+
+        with open(file_path, "rb") as source:
+            for page in PdfReader(source).pages:
+                yield "PDF", Document(page_content=page.extract_text() or "")
+    elif suffix == ".docx":
+        import docx2txt
+
+        yield (
+            "Word",
+            Document(page_content=docx2txt.process(file_path), metadata={"page": 0}),
+        )
+    elif suffix == ".doc":
+        from legacy_doc import extract_text
+
+        yield (
+            "Word",
+            Document(
+                page_content=extract_text(Path(file_path).read_bytes()).text,
+                metadata={"page": 0},
+            ),
+        )
+    elif suffix in {".xlsx", ".xls"}:
+        from python_calamine import CalamineWorkbook
+
+        with CalamineWorkbook.from_path(file_path) as book:
+            for name in book.sheet_names:
+                sheet = book.get_sheet_by_name(name)
+                rows = (
+                    "\t".join(_cell_text(cell) for cell in row).rstrip()
+                    for row in sheet.iter_rows()
+                )
+                body = "\n".join(row for row in rows if row)
+                yield (
+                    "Excel",
+                    Document(
+                        page_content=f"{name}\n{body}" if body else "",
+                        metadata={"section_title": name},
+                    ),
+                )
+    elif suffix in {".html", ".htm"}:
+        from backend.indexing.html_processor import load_html_for_document_loader
+
+        for section in load_html_for_document_loader(file_path, filename):
+            yield "HTML", section
+    else:
+        raise ValueError(f"不支持的文件类型: {filename}")
+
+
+def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)

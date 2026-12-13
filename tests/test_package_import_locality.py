@@ -16,7 +16,8 @@ def test_milvus_adapter_import_does_not_load_embedding_or_upload_stacks() -> Non
             "backend.indexing.document_loader",
             "backend.providers.embedding",
             "backend.security.uploads",
-            "langchain_community",
+            "legacy_doc",
+            "python_calamine",
             "sentence_transformers",
         }
         loaded = sorted(name for name in forbidden if name in sys.modules)

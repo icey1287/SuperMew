@@ -110,3 +110,62 @@ def test_section_id_prefers_source_section_then_stable_page_fallback(tmp_path):
     }
     assert section_ids_by_page == {1: "Intro", 2: "Details"}
     assert {document["section_id"] for document in plain} == {"page:1"}
+
+
+def test_pdf_source_numbering_matches_the_visible_page(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    path = tmp_path / "manual.pdf"
+    path.touch()
+    pages = [
+        SimpleNamespace(extract_text=lambda: "front"),
+        SimpleNamespace(extract_text=lambda: "back"),
+    ]
+    with patch("pypdf.PdfReader", return_value=SimpleNamespace(pages=pages)):
+        docs = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    assert [
+        (doc["page_number"], doc["text"]) for doc in docs if doc["chunk_level"] == 3
+    ] == [(1, "front"), (2, "back")]
+
+
+def test_spreadsheets_retain_sheet_boundaries_and_cell_values(tmp_path):
+    from openpyxl import Workbook
+    import pytest
+
+    path = tmp_path / "stock.xlsx"
+    book = Workbook()
+    book.active.title = "在库"
+    book.active.append(["名称", "库存", "地点"])
+    book.active.append(["网关", 0, "南区"])
+    book.create_sheet("空白")
+    book.create_sheet("待运").append(["服务器", 2, "北区"])
+    book.save(path)
+    docs = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    leaves = [doc for doc in docs if doc["chunk_level"] == 3]
+    assert [(d["page_number"], d["section_id"]) for d in leaves] == [
+        (1, "在库"),
+        (3, "待运"),
+    ]
+    assert "网关\t0\t南区" in leaves[0]["text"]
+    assert "服务器" not in leaves[0]["text"]
+    assert "待运" in leaves[1]["text"]
+    with pytest.raises(ValueError, match="页数超过限制"):
+        DocumentLoader(max_pages=1).load_document(
+            str(path), path.name, metadata=_metadata("v1")
+        )
+
+
+def test_docx_preserves_chinese_body_and_three_chunk_levels(tmp_path):
+    from zipfile import ZipFile
+
+    path = tmp_path / "rules.docx"
+    with ZipFile(path, "w") as package:
+        package.writestr(
+            "word/document.xml",
+            """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body><w:p><w:r><w:t>保留原始的段落</w:t></w:r></w:p></w:body></w:document>""",
+        )
+    docs = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    assert [d["chunk_level"] for d in docs] == [1, 2, 3]
+    assert all(d["text"] == "保留原始的段落" and d["file_type"] == "Word" for d in docs)
