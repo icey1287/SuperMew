@@ -50,6 +50,7 @@ class AgentRuntimeContext:
     approval_grant: RunToolApprovalGrant | None = None
     tool_session: ToolSession | None = None
     skill_session: SkillActivationSession | None = None
+    direct_knowledge_search: bool = False
     guardrail: ToolGuardrail | None = None
     tool_catalog_hash: str = ""
     deadline_at: float | None = None

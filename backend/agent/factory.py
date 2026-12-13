@@ -346,6 +346,13 @@ class AgentRuntimeFactory:
         )
 
         def _record_activation(activated: ActivatedSkill) -> None:
+            # 仅内置的明确知识库模式约定首步检索。管理员修改过的 Skill 仍由模型按指令执行。
+            context.direct_knowledge_search = (
+                activated.name == "knowledge-base"
+                and activated.source == "explicit_slash"
+                and "search_knowledge_base" in overrides
+                and runtime_factory.skills.matches_pin(activated.pin)
+            )
             context.record_trace(
                 "skill.activated",
                 skill_name=activated.name,

@@ -7,7 +7,7 @@
 
 Agent 构造、动态上下文、工具策略、预算、记忆、HITL、流式输出和消息持久化具有严格顺序。若这些知识散落在 HTTP handler 与调用者中，Runtime Interface 会与 Implementation 同样复杂，缺少 Locality。
 
-Run、Event、Checkpoint 是持久化事实来源，需要一个深 Module 隐藏 Agent 执行细节，并保证所有公开执行都经过 Run Journal、Checkpoint、ToolAudit、Guardrail 与 Sandbox。
+Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、断点、工具授权和审计。
 
 ## 决策
 
@@ -38,6 +38,12 @@ Run、Event、Checkpoint 是持久化事实来源，需要一个深 Module 隐�
 
 该顺序由测试锁定。修改顺序必须同时更新本 ADR，并说明新顺序如何保持下列不变量。
 
+## 明确指定知识库的首轮请求
+
+内置 `/knowledge-base` 已指定首步检索。请求激活后，工厂核对 Skill 版本与内容哈希。只有使用默认定义、工具可用、没有历史或长期备注，且原问题能在预算内同时作为提问与工具参数时，`RequestContextMiddleware` 才直接返回标准的 LangChain 工具调用消息。管理员修改过的 Skill、续问和自动模式保留原有选工具流程。
+
+首轮调用消息照常计入 LangChain 的轮次与工具额度，工具执行经过相同的权限、取消、追踪和断点流程。`model.completed` 只记录真实模型调用。证据返回后仍需由回答模型生成最终回复。
+
 ## 不变量
 
 - 基础 System Prompt 保持稳定；日期、用户、Thread、Run 和长期记忆通过独立动态消息注入。
@@ -61,13 +67,13 @@ Run、Event、Checkpoint 是持久化事实来源，需要一个深 Module 隐�
 - `message.completed` 与 Run terminal Event 只能由持久化事务产生，不能由 SSE producer 单独发布。
 - `RunAgentExecutor` 必须使用数据库 owner、lease 和 fencing token；delta、progress 和 trace 也必须携带 owner/fence，terminal 后拒绝旧 writer。
 - Run 版知识工具必须使用持久化 `CheckpointedRagRunner`；`waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。
-- HITL resume 必须使用 `Command(resume=...)` 恢复同一 checkpoint，不得重新执行原问题来模拟恢复。
+- HITL 通过 `HitlCheckpointRepository` 恢复同一个 Run，直接针对用户补充检索。仅本地内存图使用 LangGraph 的 `Command(resume=...)`。
 - shutdown、用户取消和 ownership 丢失是三种不同终止原因；部署关闭不得记录成用户取消。
 - 进程启动和周期 dispatcher 必须回收过期 owner，并唤醒持久化的 pending Run 与已接受的 checkpoint resume。
 - Runtime 执行受进程级并发上限约束；配置的 worker 前缀必须附加 host、pid 和 boot UUID，不能作为跨实例身份本身。
 - Skill 激活在进入 graph 前或 control tool round 中完成；动态上下文、上下文预算与 ToolPolicy 必须读取当前执行中的同一个 Skill session 与授权 Tool 集合。
 - Runtime Context 的工具权限必须是显式集合；缺失策略时 fail-closed，不得以 `None` 表示全部放行。
-- 所有公开工具执行必须从 durable Run 进入同一 Guardrail、ToolAudit 与 Sandbox Seam；不得通过旁路 route、内部函数重导出或 SSE Adapter 绕行。
+- 所有公开工具执行必须从 durable Run 进入同一套工具授权和审计流程。
 
 ## 结果
 

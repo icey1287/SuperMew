@@ -6,6 +6,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -527,6 +528,40 @@ class RequestContextMiddleware(AgentMiddleware):
 
     async def abefore_agent(self, state, runtime):
         return self.before_agent(state, runtime)
+
+    @staticmethod
+    def _first_search(request: ModelRequest) -> AIMessage | None:
+        context = _runtime_context(request.runtime)
+        if (
+            not context.direct_knowledge_search
+            or context.persistent_note
+            or len(request.messages) != 1
+            or not isinstance(request.messages[0], HumanMessage)
+            or not context.is_tool_allowed("search_knowledge_base")
+            or _requires_final_response(request)
+        ):
+            return None
+        question = _message_text(request.messages[0]).strip()
+        # 原问题和工具参数各保留一份，至少留一半输入预算给指令与检索结果。
+        if not question or len(question) * 4 > context.budget.input_token_budget:
+            return None
+        # 返回标准工具调用，让 LangChain 继续执行原有的次数限制、授权、审计和 HITL。
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_knowledge_base",
+                    "id": f"call_{uuid4().hex}",
+                    "args": {"query": question},
+                }
+            ],
+        )
+
+    def wrap_model_call(self, request, handler):
+        return self._first_search(request) or handler(request)
+
+    async def awrap_model_call(self, request, handler):
+        return self._first_search(request) or await handler(request)
 
 
 class RuntimeTracingMiddleware(AgentMiddleware):

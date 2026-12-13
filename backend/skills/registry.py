@@ -746,6 +746,10 @@ class SkillRegistry:
     def contains(self, name: str) -> bool:
         return name in self._records
 
+    def matches_pin(self, pin: SkillPin) -> bool:
+        record = self._records.get(pin.name)
+        return record is not None and record.pin == pin
+
     def definitions(self) -> tuple[SkillDefinition, ...]:
         return tuple(
             SkillDefinition(

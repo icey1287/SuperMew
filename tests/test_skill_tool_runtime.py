@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -697,6 +698,96 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
     with pytest.raises(AppError) as drifted:
         factory.validate_resume_access(state(skill_content_hash="0" * 64))
     assert drifted.value.code is ErrorCode.RUN_STATE_CONFLICT
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "explicit",
+        "sync",
+        "history",
+        "note",
+        "edited",
+        "auto",
+        "empty",
+        "long",
+        "disabled",
+    ],
+)
+async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skill(
+    scenario,
+):
+    calls = []
+
+    @tool("search_knowledge_base")
+    def search(query: str) -> str:
+        """Record the exact question handed to the request-owned Adapter."""
+        calls.append(query)
+        return "[1] 原文"
+
+    registry = build_default_tool_registry()
+    definitions = _load_project_skills(registry).definitions()
+    if scenario == "edited":
+        definitions = [
+            replace(skill, instructions="请先确认用户的意图。")
+            if skill.manifest.name == "knowledge-base"
+            else skill
+            for skill in definitions
+        ]
+    model = ScriptedChatModel(responses=[AIMessage(content="完成")])
+    factory = AgentRuntimeFactory(
+        settings=_settings(),
+        models=_FixedModels(model),
+        tools=registry,
+        skills=SkillRegistry.from_definitions(definitions, registry.names),
+    )
+    ctx = RunRequestContext.for_sync(user_id="alice", thread_id="knowledge")
+    question = "比较两款投影仪各自的续航和充电功率。请引用原文。"
+    history = (
+        [HumanMessage(content="上一个问题"), AIMessage(content="上一轮")]
+        if scenario == "history"
+        else []
+    )
+    body = {"empty": "", "long": "长" * 17000}.get(scenario, question)
+    request = AgentRuntimeInput(
+        history=history,
+        user_text=body if scenario == "auto" else "/knowledge-base\n" + body,
+    )
+    try:
+        runtime = factory.create(
+            ctx,
+            allowed_tools=frozenset()
+            if scenario == "disabled"
+            else factory.tool_ceiling,
+            tool_overrides={"search_knowledge_base": search},
+            model_snapshot=TEST_MODEL_SNAPSHOT,
+            tenant_id="default",
+            run_id="run_knowledge",
+            persistent_note="保留之前的型号" if scenario == "note" else "",
+        )
+        result = (
+            runtime.invoke(request)
+            if scenario == "sync"
+            else await runtime.ainvoke(request)
+        )
+    finally:
+        ctx.close()
+
+    assert model.response_index == 1
+    if scenario in {"explicit", "sync"}:
+        assert calls == [question]
+        incoming = model.received_messages[0]
+        assert any(
+            isinstance(msg, ToolMessage) and "原文" in msg.content for msg in incoming
+        )
+        stages = [event["stage"] for event in result.runtime_trace]
+        assert (
+            stages.index("tool.started")
+            < stages.index("tool.completed")
+            < stages.index("model.completed")
+        )
+    else:
+        assert calls == []
 
 
 async def test_slash_skill_activates_before_first_model_call_and_denies_forged_weather():
