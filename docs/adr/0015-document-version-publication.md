@@ -57,7 +57,7 @@ reserve candidate/version + durable Index Job
 - Catalog 故障是基础设施失败，不能降级成 `NO_KNOWLEDGE`。
 - Document 列表只查询 Catalog，不扫描 Milvus。
 - failed/superseded Document Version 身份不可复活；cleanup 只能删除任务创建时的 exact version scope。
-- current/pending 永远不能 finalize cleaned。
+- current/pending 永远不能 finalize cleaned。物理清理确认成功时，同一事务仅删除该版本的逐块清单，并保留版本计数、任务记录和历史消息。清理失败或执行权过期时保留清单供重试。
 - 发布替换的 previous current 固定使用 1 小时 grace；其它路径不得等待 grace。
 - 用户删除先原子撤销检索 scope，再立即进入可领取的物理清理；清理失败不能让 Document 重新可见。
 - 正式运行时只接受完整 Document Version identity，不双读、不按 filename 清理、不回退到无版本数据。

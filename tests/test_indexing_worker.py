@@ -895,6 +895,8 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
             execution=stale_execution,
         )
     assert stale_complete.value.code == ErrorCode.CONFLICT
+    with catalog_env.Session() as db:
+        assert db.query(IndexManifest).count() == 4
 
     completed = catalog_env.catalog.complete_cleanup_job(
         job_id=reclaimed.job.id,
@@ -906,6 +908,10 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
     with catalog_env.Session() as db:
         version = db.get(DocumentVersion, first.version.id)
         assert version.index_cleaned_at is not None
+        remaining = db.query(IndexManifest).all()
+        assert [entry.document_version_id for entry in remaining] == [
+            second.version.id
+        ] * 2
 
 
 def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):

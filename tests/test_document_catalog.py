@@ -481,9 +481,19 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertNotEqual(stale_cleanup_version.id, replacement.version.id)
         self.assertEqual(2, replacement.version.version_number)
         self.publish(replacement)
+        new_fingerprint = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
 
         self.catalog.record_cleanup(
             document_version_id=stale_cleanup_version.id,
+            error_code="VECTOR_DELETE_FAILED",
+        )
+        with self.Session() as db:
+            self.assertEqual(4, db.query(IndexManifest).count())
+
+        self.catalog.record_cleanup(document_version_id=stale_cleanup_version.id)
+        self.assertEqual(
+            new_fingerprint,
+            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
         )
         current = self.catalog.list_documents(
             tenant_id="tenant-a",
@@ -496,6 +506,10 @@ class DocumentCatalogTests(unittest.TestCase):
             self.assertEqual(DocumentVersionStatus.SUPERSEDED, old.status)
             self.assertIsNotNone(old.index_cleaned_at)
             self.assertEqual(DocumentVersionStatus.READY, new.status)
+            self.assertEqual(
+                [new.id, new.id],
+                [entry.document_version_id for entry in db.query(IndexManifest)],
+            )
 
     def test_current_index_fingerprint_is_stable_and_manifest_sensitive(self):
         empty_a = self.catalog.current_index_fingerprint(tenant_id="tenant-a")

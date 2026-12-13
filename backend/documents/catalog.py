@@ -2967,6 +2967,32 @@ class DocumentCatalog:
         finally:
             db.close()
 
+    @staticmethod
+    def _finalize_cleanup(
+        db: Session,
+        version: DocumentVersion,
+        job: DocumentCleanupJob | None,
+        now: datetime,
+    ) -> None:
+        # 仅在物理清理成功后，随完成记录一起释放这个版本的逐块清单。
+        # 版本、任务和历史消息中的原文快照各自保留。
+        db.query(IndexManifest).filter(
+            IndexManifest.document_version_id == version.id
+        ).delete(synchronize_session=False)
+        version.index_cleaned_at = now
+        version.cleanup_error_code = None
+        version.updated_at = now
+        if job is not None:
+            job.status = CleanupJobStatus.COMPLETED
+            job.current_step = "completed"
+            job.owner_worker_id = None
+            job.lease_expires_at = None
+            job.next_retry_at = None
+            job.error_code = None
+            job.error_detail_redacted = None
+            job.finished_at = job.finished_at or now
+            job.updated_at = now
+
     def complete_cleanup_job(
         self,
         *,
@@ -2995,18 +3021,7 @@ class DocumentCatalog:
                         "当前或候选版本不能确认物理清理完成",
                         status_code=409,
                     )
-                version.index_cleaned_at = clock
-                version.cleanup_error_code = None
-                version.updated_at = clock
-                job.status = CleanupJobStatus.COMPLETED
-                job.current_step = "completed"
-                job.owner_worker_id = None
-                job.lease_expires_at = None
-                job.next_retry_at = None
-                job.error_code = None
-                job.error_detail_redacted = None
-                job.finished_at = clock
-                job.updated_at = clock
+                self._finalize_cleanup(db, version, job, clock)
                 self._bump_revision(knowledge_base, clock)
                 db.flush()
                 return self._cleanup_build(
@@ -3556,26 +3571,12 @@ class DocumentCatalog:
                     code = _required_text(error_code, "error_code", 64)
                     if version.index_cleaned_at is None:
                         version.cleanup_error_code = code
-                    if cleanup_job is not None and cleanup_job.status not in {
-                        CleanupJobStatus.COMPLETED,
-                        CleanupJobStatus.DEAD_LETTER,
-                    }:
+                    version.updated_at = now
+                    if cleanup_job is not None:
                         cleanup_job.error_code = code
                         cleanup_job.updated_at = now
                 else:
-                    version.index_cleaned_at = now
-                    version.cleanup_error_code = None
-                    if cleanup_job is not None:
-                        cleanup_job.status = CleanupJobStatus.COMPLETED
-                        cleanup_job.current_step = "completed"
-                        cleanup_job.owner_worker_id = None
-                        cleanup_job.lease_expires_at = None
-                        cleanup_job.next_retry_at = None
-                        cleanup_job.error_code = None
-                        cleanup_job.error_detail_redacted = None
-                        cleanup_job.finished_at = cleanup_job.finished_at or now
-                        cleanup_job.updated_at = now
-                version.updated_at = now
+                    self._finalize_cleanup(db, version, cleanup_job, now)
                 self._bump_revision(knowledge_base, now)
                 db.flush()
                 return self._version_record(version)
