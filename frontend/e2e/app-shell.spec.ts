@@ -142,12 +142,31 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
       [
         'message.completed',
         {
-          content: '这是来自持久化 Run 的回答。',
+          content: '这是来自持久化 Run 的回答。[6]',
           status: 'completed',
           rag_trace: {
             initial_retrieved_chunks: [chunk],
             rewrite_retrieved_chunks: [{ ...chunk, filename: '长文档名称'.repeat(30) }],
-            retrieved_chunks: [chunk],
+            retrieved_chunks: Array.from({ length: 6 }, (_, index) => ({
+              ...chunk,
+              chunk_id: 'source-' + index,
+              filename: '手册' + (index + 1) + '.pdf',
+              text: '第' + (index + 1) + '份文件的原段落',
+            })),
+            sub_agent_count: 2,
+            sub_traces: [
+              {
+                query: '参数',
+                route: 'answer',
+                evidence_confidence: 0.91,
+                retrieved_chunks: [chunk],
+              },
+              {
+                query: '价格',
+                route: 'answer',
+                retrieved_chunks: [{ ...chunk, text: '价格表原文' }],
+              },
+            ],
           },
         },
       ],
@@ -202,12 +221,25 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(lastEventId).toBe('0');
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
 
+  await expect(page.locator('.context-source-card')).toHaveCount(6);
+  await expect(page.locator('.confidence-card')).toContainText('2 个子问题');
+  await page.locator('sup.cite-ref[data-chunk-index="6"]').click();
+  const focused = page.locator('.references-list .source-item.highlight-chunk');
+  await expect(focused.last()).toContainText('第6份文件的原段落');
+  await page.locator('.references-title').click();
+  await page.locator('.context-source-card').last().click();
+  await expect(page.locator('.references-details[open] .source-item').last()).toContainText(
+    '手册6.pdf'
+  );
   await page.locator('.reasoning-details > summary').click();
-  await page.locator('.context-source-card').click();
-  await expect(page.locator('.references-list .source-item')).toBeVisible();
+  await page.locator('.sub-traces-title').click();
+  const branch = page.locator('.sub-trace-block').last();
+  await branch.locator('summary').click();
+  await expect(branch.locator('.source-excerpt')).toHaveText('价格表原文');
+  await page.locator('.sub-traces-title').click();
   for (const width of [1180, 1440]) {
     await page.setViewportSize({ width, height: 900 });
-    const traceCards = page.locator('.reasoning-details .source-item');
+    const traceCards = page.locator('.reasoning-content > .sources .source-item');
     await expect(traceCards).toHaveCount(2);
     for (const card of await traceCards.all()) {
       await expect(card).toContainText('RRF名次：#1');
@@ -231,7 +263,7 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
       expect(layout.excerptTop).toBeGreaterThanOrEqual(layout.metaBottom);
       expect(layout.overflows).toBe(false);
     }
-    const reference = page.locator('.references-list .source-item');
+    const reference = page.locator('.references-list .source-item').first();
     const index = await reference.locator('.ref-index').boundingBox();
     const content = await reference.locator('.source-content').boundingBox();
     expect(index).not.toBeNull();

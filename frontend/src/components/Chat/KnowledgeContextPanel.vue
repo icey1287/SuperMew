@@ -53,7 +53,7 @@
 
       <div v-if="sources.length" class="context-sources">
         <button
-          v-for="(source, index) in sources.slice(0, 5)"
+          v-for="(source, index) in sources"
           :key="source.filename + index"
           type="button"
           class="context-source-card"
@@ -70,9 +70,7 @@
 
       <div v-else class="context-no-sources">
         <i class="fa-solid fa-route"></i>
-        <span>{{
-          trace?.tool_used === false ? '本次为直接回答，未调用知识库。' : '正在等待可引用证据。'
-        }}</span>
+        <span>{{ isRunning ? '正在等待可引用证据。' : '本次回答没有可引用的知识库片段。' }}</span>
       </div>
     </template>
   </aside>
@@ -141,8 +139,16 @@ const confidence = computed<number | null>(() => {
 });
 
 const confidenceDescription = computed(() => {
+  if (trace.value?.retrieval_outcome === 'NO_KNOWLEDGE') return '未找到能回答问题的证据。';
+  if (trace.value?.retrieval_outcome === 'INSUFFICIENT_EVIDENCE')
+    return '部分问题缺少证据，请查看检索过程。';
   if (confidence.value === null) {
-    return sources.value.length ? '已找到引用来源，等待证据评分。' : '本次回答没有可用的证据评分。';
+    if (trace.value?.sub_agent_count) {
+      return `已汇总 ${trace.value.sub_agent_count} 个子问题，请在检索过程中查看各自的证据。`;
+    }
+    return isRunning.value && sources.value.length
+      ? '已找到引用来源，等待证据评分。'
+      : '本次回答没有可用的证据评分。';
   }
   if (confidence.value >= 85) return '来源相关性较高，证据之间未发现明显冲突。';
   if (confidence.value >= 60) return '证据基本可用，建议同时查看原始引用。';

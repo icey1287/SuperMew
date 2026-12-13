@@ -248,82 +248,26 @@
               <div v-if="st.retrieval_mode" class="trace-line">
                 检索模式：{{ st.retrieval_mode }}
               </div>
-              <div v-if="st.route" class="trace-line">评分决策：{{ st.route }}</div>
-              <div
-                v-if="st.retrieved_chunks && st.retrieved_chunks.length"
-                class="sub-trace-chunks"
-              >
-                检索到 {{ st.retrieved_chunks.length }} 个片段
+              <div v-if="st.route" class="trace-line">
+                评分决策：{{ st.route }}
+                <span v-if="st.evidence_confidence != null">
+                  · 置信度 {{ st.evidence_confidence.toFixed(2) }}
+                </span>
               </div>
+              <details v-if="st.retrieved_chunks?.length" class="sub-trace-chunks">
+                <summary>检索到 {{ st.retrieved_chunks.length }} 个片段</summary>
+                <TraceChunks :chunks="st.retrieved_chunks" />
+              </details>
             </div>
           </details>
         </div>
 
-        <div
-          v-if="
-            msg.ragTrace.initial_retrieved_chunks && msg.ragTrace.initial_retrieved_chunks.length
-          "
-          class="sources"
-        >
-          <div class="sources-title">初次检索结果</div>
-          <ul class="sources-list">
-            <li
-              v-for="(chunk, sIndex) in msg.ragTrace.initial_retrieved_chunks"
-              :key="sIndex"
-              class="source-item"
-            >
-              <div class="source-title-line">
-                <span class="source-file">{{ chunk.filename }}</span>
-                <span v-if="chunk.page_number" class="source-page"
-                  >（第 {{ chunk.page_number }} 页）</span
-                >
-              </div>
-              <div class="source-meta-line">
-                <span class="source-page">RRF名次：#{{ chunk.rrf_rank || sIndex + 1 }}</span>
-                <span
-                  v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined"
-                  class="source-page"
-                >
-                  Rerank分数：{{ Number(chunk.rerank_score).toFixed(4) }}
-                </span>
-              </div>
-              <div v-if="chunk.text" class="source-excerpt">{{ chunk.text }}</div>
-            </li>
-          </ul>
-        </div>
-
-        <div
-          v-if="
-            msg.ragTrace.rewrite_retrieved_chunks && msg.ragTrace.rewrite_retrieved_chunks.length
-          "
-          class="sources"
-        >
-          <div class="sources-title">重写后检索结果</div>
-          <ul class="sources-list">
-            <li
-              v-for="(chunk, sIndex) in msg.ragTrace.rewrite_retrieved_chunks"
-              :key="sIndex"
-              class="source-item"
-            >
-              <div class="source-title-line">
-                <span class="source-file">{{ chunk.filename }}</span>
-                <span v-if="chunk.page_number" class="source-page"
-                  >（第 {{ chunk.page_number }} 页）</span
-                >
-              </div>
-              <div class="source-meta-line">
-                <span class="source-page">RRF名次：#{{ chunk.rrf_rank || sIndex + 1 }}</span>
-                <span
-                  v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined"
-                  class="source-page"
-                >
-                  Rerank分数：{{ Number(chunk.rerank_score).toFixed(4) }}
-                </span>
-              </div>
-              <div v-if="chunk.text" class="source-excerpt">{{ chunk.text }}</div>
-            </li>
-          </ul>
-        </div>
+        <TraceChunks title="初次检索结果" :chunks="msg.ragTrace.initial_retrieved_chunks" />
+        <TraceChunks
+          title="补充条件后的检索结果"
+          :chunks="msg.ragTrace.hitl_targeted_retrieved_chunks"
+        />
+        <TraceChunks title="重写后检索结果" :chunks="msg.ragTrace.rewrite_retrieved_chunks" />
       </div>
     </details>
   </div>
@@ -331,6 +275,7 @@
 
 <script setup lang="ts">
 import type { Message, RagTrace } from '@/types/chat';
+import TraceChunks from './TraceChunks.vue';
 
 defineProps<{
   msg: Message;
