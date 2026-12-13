@@ -82,7 +82,7 @@ services:
 
   standalone:
     container_name: supermew-milvus-standalone
-    image: milvusdb/milvus:v2.5.14
+    image: milvusdb/milvus:v2.5.27
     command: ["milvus", "run", "standalone"]
     security_opt:
       - seccomp:unconfined
