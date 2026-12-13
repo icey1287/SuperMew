@@ -84,7 +84,7 @@ def _render_rag_result(
     if evidence.omitted_count or evidence.truncated_count:
         budget_notice = (
             "\nEVIDENCE_CONTEXT_NOTICE: Only the shown highest-ranked chunks fit the "
-            "answer context. Use only these chunks."
+            "answer context. Cite only the shown numbers and preserve any gaps."
         )
     chunks = "Retrieved Chunks:\n" + evidence.text + budget_notice
     if (

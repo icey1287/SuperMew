@@ -20,7 +20,7 @@ def _doc(name: str, text: str) -> dict:
     }
 
 
-def test_pack_evidence_keeps_complete_ranked_chunks_and_renumbers_citations():
+def test_pack_evidence_keeps_complete_ranked_chunks_and_original_citations():
     documents = [
         _doc("first.md", "a" * 60),
         _doc("oversized.md", "b" * 500),
@@ -35,10 +35,36 @@ def test_pack_evidence_keeps_complete_ranked_chunks_and_renumbers_citations():
         "third.md",
     ]
     assert "[1] first.md" in packed.text
-    assert "[2] third.md" in packed.text
+    assert "[3] third.md" in packed.text
     assert "oversized.md" not in packed.text
     assert packed.omitted_count == 1
     assert packed.truncated_count == 0
+
+
+def test_tool_and_hitl_prompts_reference_the_same_positions_as_the_desktop():
+    from backend.runs.agent_executor import _resume_answer_prompt
+
+    docs = [_doc("a", "one"), _doc("b", "long" * 200), _doc("c", "three")]
+    trace = {"retrieved_chunks": docs, "route": "answer"}
+    stored = []
+    ctx = SimpleNamespace(store_rag_trace=lambda t, _: stored.append(t))
+    result = {"rag_trace": trace, "docs": docs, "original_question": "why?"}
+    with (
+        patch(
+            "backend.tools.knowledge.agent_evidence_character_budget", return_value=90
+        ),
+        patch(
+            "backend.runs.agent_executor.agent_evidence_character_budget",
+            return_value=90,
+        ),
+    ):
+        rendered = _render_rag_result(ctx, result)
+        resumed = _resume_answer_prompt(result, "clarification")
+
+    assert stored[0]["retrieved_chunks"] == docs
+    for prompt in (rendered, resumed):
+        assert "[1] a " in prompt and "[3] c " in prompt
+        assert "[2] c " not in prompt and "long" not in prompt
 
 
 def test_pack_evidence_truncates_only_when_no_complete_chunk_can_fit():

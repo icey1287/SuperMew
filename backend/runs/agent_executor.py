@@ -317,7 +317,7 @@ def _resume_answer_prompt(result: dict, answer: str) -> str | None:
     original_question = result.get("original_question") or result.get("question") or ""
     evidence_instruction = partial_evidence_instruction(result)
     return (
-        "请只根据下面的检索片段回答原始问题，并使用 [1]、[2] 形式引用。"
+        "请只根据下面的检索片段回答原始问题，引用时沿用片段的方括号编号，跳号也不要重排。"
         "不要再次调用工具，也不要提及内部 HITL 或 RAG 实现。\n\n"
         f"证据约束：{evidence_instruction or '检索证据覆盖完整。'}\n\n"
         f"原始问题：\n{original_question}\n\n"

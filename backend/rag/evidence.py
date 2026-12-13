@@ -88,7 +88,8 @@ def pack_evidence(
     omitted = 0
     truncated = 0
 
-    for document in documents:
+    # 号码是桌面引用列表里的位置。跳过过长的段落时，后续来源仍须指向原文。
+    for citation, document in enumerate(documents, 1):
         if not isinstance(document, Mapping):
             omitted += 1
             continue
@@ -96,7 +97,6 @@ def pack_evidence(
             document,
             max_document_characters=per_document,
         )
-        citation = len(selected) + 1
         rendered = f"[{citation}] {body}"
         required = len(rendered) + (len(_SEPARATOR) if selected else 0)
         if used + required > maximum:
@@ -107,16 +107,14 @@ def pack_evidence(
         truncated += int(was_truncated)
 
     if not selected:
-        first = next(
-            (item for item in documents if isinstance(item, Mapping)),
-            None,
-        )
-        if first is not None:
+        for citation, first in enumerate(documents, 1):
+            if not isinstance(first, Mapping):
+                continue
             projected, body, _ = _document_parts(
                 first,
                 max_document_characters=None,
             )
-            prefix = "[1] "
+            prefix = f"[{citation}] "
             available = max(maximum - len(prefix) - len(_TRUNCATION_MARKER), 1)
             rendered = prefix + body[:available] + _TRUNCATION_MARKER
             projected["text"] = str(first.get("text") or "")[:available]
@@ -124,6 +122,7 @@ def pack_evidence(
             selected.append((projected, rendered[:maximum]))
             omitted = max(len(documents) - 1, 0)
             truncated = 1
+            break
 
     text = _SEPARATOR.join(rendered for _, rendered in selected)
     return EvidencePack(
