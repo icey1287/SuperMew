@@ -3583,6 +3583,64 @@ class DocumentCatalog:
         finally:
             db.close()
 
+    @staticmethod
+    def _fingerprint_documents(
+        db: Session, records: tuple[DocumentRecord, ...]
+    ) -> list[dict]:
+        """只读取指纹需要的列，不为每个块创建 ORM 对象。保持文档和块的顺序。"""
+        current: dict[str, dict] = {}
+        for record in records:
+            version = record.current_version
+            if (
+                record.deleted_at is not None
+                or version is None
+                or version.status != DocumentVersionStatus.READY
+            ):
+                continue
+            current[version.id] = {
+                "document_id": record.id,
+                "canonical_name": record.canonical_name,
+                "version_id": version.id,
+                "version_number": version.version_number,
+                "content_sha256": version.content_sha256,
+                "build_fingerprint": version.build_fingerprint,
+                "index_version": version.index_version,
+                "vector_collection": version.vector_collection,
+                "chunk_count": version.chunk_count,
+                "parent_chunk_count": version.parent_chunk_count,
+                "manifest": [],
+            }
+        if not current:
+            return []
+
+        entries = (
+            select(
+                IndexManifest.document_version_id,
+                IndexManifest.store_kind,
+                IndexManifest.chunk_id,
+                IndexManifest.section_id,
+                IndexManifest.chunk_level,
+                IndexManifest.content_hash,
+            )
+            .where(IndexManifest.document_version_id.in_(list(current)))
+            .order_by(
+                IndexManifest.document_version_id,
+                IndexManifest.store_kind,
+                IndexManifest.chunk_id,
+            )
+        )
+        for version_id, kind, chunk, section, level, digest in db.execute(entries):
+            current[version_id]["manifest"].append(
+                {
+                    "store_kind": kind,
+                    "chunk_id": chunk,
+                    "section_id": section,
+                    "chunk_level": level,
+                    "content_hash": digest,
+                }
+            )
+        return list(current.values())
+
     def load_retrieval_snapshot(
         self,
         *,
@@ -3621,67 +3679,12 @@ class DocumentCatalog:
                     query.order_by(Document.id.asc()).with_for_update(read=True).all()
                 )
                 records = tuple(self._document_records(db, documents))
-                current_versions = [
-                    record.current_version
-                    for record in records
-                    if record.deleted_at is None
-                    and record.current_version is not None
-                    and record.current_version.status == DocumentVersionStatus.READY
-                ]
-                current_version_ids = [version.id for version in current_versions]
-                manifests = (
-                    db.query(IndexManifest)
-                    .filter(IndexManifest.document_version_id.in_(current_version_ids))
-                    .order_by(
-                        IndexManifest.document_version_id.asc(),
-                        IndexManifest.store_kind.asc(),
-                        IndexManifest.chunk_id.asc(),
-                    )
-                    .all()
-                    if current_version_ids
-                    else []
-                )
-                manifests_by_version: dict[str, list[dict]] = {}
-                for row in manifests:
-                    manifests_by_version.setdefault(row.document_version_id, []).append(
-                        {
-                            "store_kind": row.store_kind,
-                            "chunk_id": row.chunk_id,
-                            "section_id": row.section_id,
-                            "chunk_level": row.chunk_level,
-                            "content_hash": row.content_hash,
-                        }
-                    )
-                current_documents: list[dict] = []
-                for record in records:
-                    version = record.current_version
-                    if (
-                        record.deleted_at is not None
-                        or version is None
-                        or version.status != DocumentVersionStatus.READY
-                    ):
-                        continue
-                    current_documents.append(
-                        {
-                            "document_id": record.id,
-                            "canonical_name": record.canonical_name,
-                            "version_id": version.id,
-                            "version_number": version.version_number,
-                            "content_sha256": version.content_sha256,
-                            "build_fingerprint": version.build_fingerprint,
-                            "index_version": version.index_version,
-                            "vector_collection": version.vector_collection,
-                            "chunk_count": version.chunk_count,
-                            "parent_chunk_count": version.parent_chunk_count,
-                            "manifest": manifests_by_version.get(version.id, []),
-                        }
-                    )
                 index_id = _payload_hash(
                     {
                         "schema_version": 1,
                         "tenant_id": tenant_id,
                         "knowledge_base_id": knowledge_base_id,
-                        "current_documents": current_documents,
+                        "current_documents": self._fingerprint_documents(db, records),
                     }
                 )
                 return RetrievalCatalogSnapshot(

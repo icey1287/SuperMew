@@ -2,7 +2,7 @@ import hashlib
 import unittest
 from datetime import timedelta
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -510,6 +510,28 @@ class DocumentCatalogTests(unittest.TestCase):
                 [new.id, new.id],
                 [entry.document_version_id for entry in db.query(IndexManifest)],
             )
+
+    def test_snapshot_reads_both_manifests_without_loading_per_chunk_objects(self):
+        for filename in ("first.pdf", "second.pdf"):
+            self.publish(self.reserve(filename, name=filename))
+        loaded = []
+
+        @event.listens_for(self.Session, "loaded_as_persistent")
+        def on_load(session, instance):
+            loaded.append(type(instance))
+
+        snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
+        self.assertEqual(2, len(snapshot.documents))
+        self.assertNotIn(IndexManifest, loaded)
+        for document in snapshot.documents:
+            before = snapshot.index_id
+            with self.Session.begin() as db:
+                db.query(IndexManifest).filter_by(
+                    document_version_id=document.current_version.id,
+                    store_kind="parent",
+                ).one().content_hash = digest("changed")
+            snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
+            self.assertNotEqual(before, snapshot.index_id)
 
     def test_current_index_fingerprint_is_stable_and_manifest_sensitive(self):
         empty_a = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
