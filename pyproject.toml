@@ -9,7 +9,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "python-dotenv>=1.0.1",
     "requests>=2.32.0",
-    "pymilvus>=2.5.18,<2.7",
+    "pymilvus>=2.5.18,<2.6",
     "python-multipart>=0.0.9",
     "pydantic>=2.8.0",
     "pydantic-settings>=2.4.0",
@@ -52,7 +52,7 @@ storage-compatibility = [
     "alembic>=1.13.0",
     "fastapi>=0.115.0",
     "pydantic-settings>=2.4.0",
-    "pymilvus>=2.5.18,<2.7",
+    "pymilvus>=2.5.18,<2.6",
     "redis>=5.2.1",
     "sqlalchemy>=2.0.36",
 ]
