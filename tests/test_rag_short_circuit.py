@@ -5,9 +5,11 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 from backend.core.errors import AppError, ErrorCode
+from backend.rag import runtime_context
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
 
@@ -111,11 +113,6 @@ def load_pipeline(
         REPO_ROOT / "backend" / "rag" / "pipeline.py",
     )
     module = importlib.util.module_from_spec(spec)
-    runtime_spec = importlib.util.spec_from_file_location(
-        "backend.rag.runtime_context",
-        REPO_ROOT / "backend" / "rag" / "runtime_context.py",
-    )
-    runtime_module = importlib.util.module_from_spec(runtime_spec)
     outcomes_spec = importlib.util.spec_from_file_location(
         "backend.rag.outcomes",
         REPO_ROOT / "backend" / "rag" / "outcomes.py",
@@ -131,13 +128,12 @@ def load_pipeline(
         sys.modules,
         {
             "backend.rag": fake_rag,
+            "backend.rag.runtime_context": runtime_context,
             "backend.rag.utils": fake_utils,
-            "backend.rag.runtime_context": runtime_module,
             "backend.rag.outcomes": outcomes_module,
             "backend.rag.evidence": evidence_module,
         },
     ):
-        runtime_spec.loader.exec_module(runtime_module)
         outcomes_spec.loader.exec_module(outcomes_module)
         evidence_spec.loader.exec_module(evidence_module)
         spec.loader.exec_module(module)
@@ -292,6 +288,16 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
+            other_request = RunRequestContext.for_sync(
+                user_id="u", thread_id="thread-a", tenant_id="tenant-a"
+            )
+            try:
+                with self.assertRaises(AppError):
+                    pipeline.resume_rag_from_hitl(
+                        paused["hitl_resume_state"], "丹瑾", other_request
+                    )
+            finally:
+                other_request.close()
             with self.assertRaises(AppError) as raised:
                 pipeline.resume_rag_from_hitl(
                     paused["hitl_resume_state"],
@@ -1027,8 +1033,12 @@ class RagShortCircuitTests(unittest.TestCase):
 
     def test_complex_sub_agents_keep_partial_docs_without_rewrite(self):
         calls = {"retrieve": [], "step_back": 0}
+        snapshot = object()
+        both_running = Barrier(2, timeout=5)
 
-        def retrieve(query, top_k=5):
+        def retrieve(query, top_k=5, *, retrieval_snapshot):
+            both_running.wait()
+            self.assertIs(snapshot, retrieval_snapshot)
             calls["retrieve"].append(query)
             if query == "known sub":
                 return {
@@ -1055,6 +1065,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
         pipeline = load_pipeline(
             retrieve_documents=retrieve,
+            resolve_retrieval_snapshot=lambda **_: snapshot,
             rewrite_query_once=lambda query: (
                 calls.__setitem__("step_back", calls["step_back"] + 1) or {}
             ),

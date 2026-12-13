@@ -25,7 +25,7 @@ from backend.rag.utils import (
 from backend.rag.runtime_context import (
     bind_rag_runtime_context,
     get_rag_runtime_context,
-    register_rag_runtime_context,
+    assert_checkpoint_tenant,
 )
 from backend.rag.outcomes import outcome_for_status
 from backend.rag.evidence import (
@@ -186,7 +186,6 @@ class RAGState(TypedDict):
     is_sub_agent: bool
     sub_results: Annotated[List[dict], operator.add]
     model_snapshot: dict
-    runtime_context_id: str
     rag_step_group: Optional[str]
     rag_step_group_label: Optional[str]
 
@@ -243,7 +242,7 @@ def _build_hitl_resume_state(
 
 
 def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
+    ctx = get_rag_runtime_context()
     if ctx is None:
         return
     ctx.emit_rag_step(
@@ -256,7 +255,7 @@ def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
 
 
 def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
+    ctx = get_rag_runtime_context()
     if ctx is None:
         return
     rerank_code = meta.get("rerank_error_code")
@@ -278,10 +277,8 @@ def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
         )
 
 
-def _provider_runtime(
-    state: RAGState,
-) -> tuple[float | None, Callable[[], bool] | None]:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
+def _provider_runtime() -> tuple[float | None, Callable[[], bool] | None]:
+    ctx = get_rag_runtime_context()
     if ctx is None:
         return None, None
     return ctx.provider_runtime()
@@ -306,9 +303,9 @@ def _required_tenant_id(value: object) -> str:
 
 
 def _retrieve_for_state(state: RAGState, query: str) -> dict:
-    deadline, cancellation = _provider_runtime(state)
+    deadline, cancellation = _provider_runtime()
     tenant_id = _required_tenant_id(state.get("tenant_id"))
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
+    ctx = get_rag_runtime_context()
     retrieval_snapshot = None
     if ctx is not None:
         retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
@@ -338,7 +335,7 @@ def _invoke_structured_model(
     provider: str,
     timeout_seconds: float,
 ):
-    run_deadline, cancellation = _provider_runtime(state)
+    run_deadline, cancellation = _provider_runtime()
     context = ProviderCallContext(
         provider=provider,
         operation=ProviderOperation.MODEL,
@@ -361,7 +358,6 @@ def _initial_state(
     ctx: RunRequestContext | None = None,
     *,
     tenant_id: str | None = None,
-    runtime_context_id: str | None = None,
     model_snapshot: ModelCatalogSnapshot | dict | None = None,
     is_sub_agent: bool = False,
     rag_step_group: Optional[str] = None,
@@ -370,8 +366,6 @@ def _initial_state(
     if tenant_id is None and ctx is not None:
         tenant_id = ctx.require_tenant_id()
     tenant_id = _required_tenant_id(tenant_id)
-    if runtime_context_id is None and ctx is not None:
-        runtime_context_id = register_rag_runtime_context(ctx)
     if model_snapshot is None and ctx is not None:
         model_snapshot = ctx.model_snapshot_payload()
     if isinstance(model_snapshot, ModelCatalogSnapshot):
@@ -407,7 +401,6 @@ def _initial_state(
         "is_sub_agent": is_sub_agent,
         "sub_results": [],
         "model_snapshot": dict(model_snapshot or {}),
-        "runtime_context_id": runtime_context_id or "",
         "rag_step_group": rag_step_group,
         "rag_step_group_label": rag_step_group_label,
     }
@@ -688,7 +681,7 @@ def rewrite_question_node(state: RAGState) -> RAGState:
         }
 
     _emit(state, "🧠", "选择 Step-back / HyDE 重写方式")
-    deadline, cancellation = _provider_runtime(state)
+    deadline, cancellation = _provider_runtime()
     rewrite = rewrite_query_once(
         question,
         deadline=deadline,
@@ -947,7 +940,6 @@ def _fanout_sub_questions(state: RAGState):
             _initial_state(
                 sq,
                 tenant_id=state.get("tenant_id"),
-                runtime_context_id=state.get("runtime_context_id"),
                 model_snapshot=state.get("model_snapshot"),
                 is_sub_agent=True,
                 rag_step_group=f"子问题 {i}",
@@ -1285,9 +1277,7 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
     return graph.compile(checkpointer=checkpointer)
 
 
-rag_graph = build_rag_graph()
 checkpointless_rag_graph = build_rag_graph(interrupt_on_hitl=False)
-_ephemeral_checkpointers: dict[str, InMemorySaver] = {}
 
 
 def _retrieve_resume_query(state: dict) -> dict:
@@ -1355,44 +1345,18 @@ def resume_rag_from_hitl(
     ctx: RunRequestContext,
 ) -> dict:
     checkpoint_thread_id = resume_state.get("checkpoint_thread_id")
-    if not checkpoint_thread_id or checkpoint_thread_id not in _ephemeral_checkpointers:
+    graph = ctx.local_rag_graph(checkpoint_thread_id)
+    if not graph:
         raise AppError(
             ErrorCode.RUN_STATE_CONFLICT,
             "HITL checkpoint 不存在或已失效",
             status_code=409,
             stage="hitl_resume",
         )
-    saver = _ephemeral_checkpointers[checkpoint_thread_id]
-    graph = build_rag_graph(checkpointer=saver)
     config = {"configurable": {"thread_id": checkpoint_thread_id}}
     snapshot = graph.get_state(config)
-    try:
-        checkpoint_tenant_id = _required_tenant_id(snapshot.values.get("tenant_id"))
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 缺少 tenant 上下文",
-            status_code=409,
-            stage="hitl_resume",
-        ) from exc
-    try:
-        request_tenant_id = ctx.require_tenant_id()
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL 恢复缺少 tenant 上下文",
-            status_code=409,
-            stage="hitl_resume",
-        ) from exc
-    if checkpoint_tenant_id != request_tenant_id:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint tenant 不匹配",
-            status_code=409,
-            stage="hitl_resume",
-        )
-    runtime_context_id = snapshot.values.get("runtime_context_id")
-    with bind_rag_runtime_context(ctx, runtime_context_id):
+    assert_checkpoint_tenant(snapshot.values, ctx)
+    with bind_rag_runtime_context(ctx):
         result = graph.invoke(Command(resume=user_answer), config=config)
     interrupts = list(result.pop("__interrupt__", []) or [])
     if interrupts:
@@ -1404,7 +1368,7 @@ def resume_rag_from_hitl(
             interrupt_id=interrupts[0].id,
         )
     else:
-        _ephemeral_checkpointers.pop(checkpoint_thread_id, None)
+        ctx.set_local_rag_graph(checkpoint_thread_id, None)
     return result
 
 
@@ -1413,20 +1377,15 @@ def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
     saver = InMemorySaver()
     graph = build_rag_graph(checkpointer=saver)
     config = {"configurable": {"thread_id": checkpoint_thread_id}}
-    with bind_rag_runtime_context(ctx) as runtime_context_id:
+    with bind_rag_runtime_context(ctx):
         result = graph.invoke(
-            _initial_state(
-                question,
-                tenant_id=ctx.require_tenant_id(),
-                runtime_context_id=runtime_context_id,
-                model_snapshot=ctx.model_catalog_snapshot(),
-            ),
+            _initial_state(question, ctx),
             config=config,
         )
     interrupts = list(result.pop("__interrupt__", []) or [])
     if interrupts:
         snapshot = graph.get_state(config)
-        _ephemeral_checkpointers[checkpoint_thread_id] = saver
+        ctx.set_local_rag_graph(checkpoint_thread_id, graph)
         result["hitl_resume_state"] = _build_hitl_resume_state(
             result,
             checkpoint_thread_id=checkpoint_thread_id,

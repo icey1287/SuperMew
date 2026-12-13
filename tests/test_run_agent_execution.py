@@ -7,7 +7,7 @@ from unittest.mock import patch
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from backend.agent.runtime import (
     AgentRuntimeEvent,
@@ -311,7 +311,11 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
+            # 后台事件泵和 HITL 在不同线程写入，不能同时操作同一 SQLite 事务。
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=3,
         )
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)

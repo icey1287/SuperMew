@@ -1,45 +1,52 @@
-from __future__ import annotations
+"""将本次调用的请求上下文传给图节点，不把运行时对象写入可持久化状态。"""
 
 from contextlib import contextmanager
-from threading import RLock
-from uuid import uuid4
+from contextvars import ContextVar
 
+from backend.core.errors import AppError, ErrorCode
 from backend.runs.request_context import RunRequestContext
 
 
-_contexts: dict[str, RunRequestContext] = {}
-_lock = RLock()
-
-
-def register_rag_runtime_context(
-    context: RunRequestContext,
-    context_id: str | None = None,
-) -> str:
-    resolved_id = context_id or f"ragctx_{uuid4().hex}"
-    with _lock:
-        _contexts[resolved_id] = context
-    return resolved_id
-
-
-def release_rag_runtime_context(context_id: str) -> None:
-    with _lock:
-        _contexts.pop(context_id, None)
+_current: ContextVar[RunRequestContext | None] = ContextVar("rag_request", default=None)
 
 
 @contextmanager
-def bind_rag_runtime_context(
-    context: RunRequestContext,
-    context_id: str | None = None,
-):
-    resolved_id = register_rag_runtime_context(context, context_id)
+def bind_rag_runtime_context(context: RunRequestContext):
+    token = _current.set(context)
     try:
-        yield resolved_id
+        yield
     finally:
-        release_rag_runtime_context(resolved_id)
+        _current.reset(token)
 
 
-def get_rag_runtime_context(context_id: str | None) -> RunRequestContext | None:
-    if not context_id:
-        return None
-    with _lock:
-        return _contexts.get(context_id)
+def get_rag_runtime_context() -> RunRequestContext | None:
+    return _current.get()
+
+
+def assert_checkpoint_tenant(
+    state: dict,
+    context: RunRequestContext,
+) -> str:
+    checkpoint_tenant = state.get("tenant_id")
+    if not isinstance(checkpoint_tenant, str) or not checkpoint_tenant.strip():
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint 缺少 tenant 上下文",
+            status_code=409,
+        )
+    checkpoint_tenant = checkpoint_tenant.strip()
+    try:
+        context_tenant = context.require_tenant_id()
+    except ValueError as exc:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL 恢复缺少 tenant 上下文",
+            status_code=409,
+        ) from exc
+    if checkpoint_tenant != context_tenant:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint tenant 不匹配",
+            status_code=409,
+        )
+    return checkpoint_tenant

@@ -16,9 +16,9 @@ from backend.db.models import Base, Message, Run, RunCheckpoint, RunEvent, User
 from backend.rag.checkpoint_runner import (
     CheckpointedRagRunner,
     HitlCheckpointRepository,
-    _assert_checkpoint_tenant,
 )
 from backend.agent.factory import runtime_factory
+from backend.rag.runtime_context import assert_checkpoint_tenant
 from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
@@ -77,12 +77,11 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         state = pipeline._initial_state(
             "丹瑾是什么属性？",
             tenant_id="tenant-a",
-            runtime_context_id="ragctx_test",
         )
 
         serialized = json.dumps(state, ensure_ascii=False)
 
-        self.assertIn("ragctx_test", serialized)
+        self.assertNotIn("runtime_context_id", serialized)
         self.assertNotIn("request_context", state)
         self.assertFalse(
             any(isinstance(value, RunRequestContext) for value in state.values())
@@ -106,14 +105,14 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         try:
             self.assertEqual(
                 "tenant-a",
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_a),
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_a),
             )
             with self.assertRaises(AppError) as mismatched:
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_b)
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_b)
             with self.assertRaises(AppError) as missing_context:
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, tenantless)
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, tenantless)
             with self.assertRaises(AppError) as missing_checkpoint:
-                _assert_checkpoint_tenant({}, context_a)
+                assert_checkpoint_tenant({}, context_a)
         finally:
             context_a.close()
             context_b.close()
@@ -136,22 +135,18 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         )
         try:
             graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context) as runtime_context_id:
+            with pipeline.bind_rag_runtime_context(context):
                 paused = graph.invoke(
                     pipeline._initial_state(
                         self.QUESTION,
                         tenant_id=context.require_tenant_id(),
-                        runtime_context_id=runtime_context_id,
                     ),
                     config=config,
                 )
             self.assertEqual(1, len(paused.get("__interrupt__", [])))
-            snapshot = graph.get_state(config)
 
             rebuilt_graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, snapshot.values["runtime_context_id"]
-            ):
+            with pipeline.bind_rag_runtime_context(context):
                 resumed = rebuilt_graph.invoke(
                     pipeline.Command(resume="丹瑾"),
                     config=config,
@@ -178,31 +173,26 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         )
         try:
             graph1 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context) as runtime_context_id:
+            with pipeline.bind_rag_runtime_context(context):
                 first = graph1.invoke(
                     pipeline._initial_state(
                         self.QUESTION,
                         tenant_id=context.require_tenant_id(),
-                        runtime_context_id=runtime_context_id,
                     ),
                     config=config,
                 )
-            first_snapshot = graph1.get_state(config)
 
+            first_snapshot = graph1.get_state(config)
             graph2 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, first_snapshot.values["runtime_context_id"]
-            ):
+            with pipeline.bind_rag_runtime_context(context):
                 second = graph2.invoke(
                     pipeline.Command(resume="角色是丹瑾"),
                     config=config,
                 )
-            second_snapshot = graph2.get_state(config)
 
+            second_snapshot = graph2.get_state(config)
             graph3 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, second_snapshot.values["runtime_context_id"]
-            ):
+            with pipeline.bind_rag_runtime_context(context):
                 completed = graph3.invoke(
                     pipeline.Command(resume="查询当前版本"),
                     config=config,

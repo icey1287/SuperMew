@@ -22,40 +22,14 @@ from backend.rag.checkpoint_state import (
     read_resume_state,
     restore_resume_result,
 )
-from backend.rag.runtime_context import bind_rag_runtime_context
+from backend.rag.runtime_context import (
+    assert_checkpoint_tenant,
+    bind_rag_runtime_context,
+)
 from backend.runs.state import RunStatus
 
 
 SessionFactory = Callable[[], Session]
-
-
-def _assert_checkpoint_tenant(
-    state: dict,
-    context: RunRequestContext,
-) -> str:
-    checkpoint_tenant = state.get("tenant_id")
-    if not isinstance(checkpoint_tenant, str) or not checkpoint_tenant.strip():
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 缺少 tenant 上下文",
-            status_code=409,
-        )
-    checkpoint_tenant = checkpoint_tenant.strip()
-    try:
-        context_tenant = context.require_tenant_id()
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL 恢复缺少 tenant 上下文",
-            status_code=409,
-        ) from exc
-    if checkpoint_tenant != context_tenant:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint tenant 不匹配",
-            status_code=409,
-        )
-    return checkpoint_tenant
 
 
 @dataclass(frozen=True)
@@ -616,15 +590,8 @@ class CheckpointedRagRunner:
     ) -> RagRunOutcome:
         from backend.rag.pipeline import _initial_state, checkpointless_rag_graph
 
-        with bind_rag_runtime_context(context) as runtime_context_id:
-            result = checkpointless_rag_graph.invoke(
-                _initial_state(
-                    question,
-                    tenant_id=context.require_tenant_id(),
-                    runtime_context_id=runtime_context_id,
-                    model_snapshot=context.model_catalog_snapshot(),
-                )
-            )
+        with bind_rag_runtime_context(context):
+            result = checkpointless_rag_graph.invoke(_initial_state(question, context))
         return self._outcome(
             result=result,
             run_id=run_id,
@@ -677,14 +644,13 @@ class CheckpointedRagRunner:
                 "HITL checkpoint 状态不存在",
                 status_code=409,
             )
-        _assert_checkpoint_tenant(state, context)
+        assert_checkpoint_tenant(state, context)
         if not consumed.should_resume or not consumed.next_nodes:
             return RagRunOutcome(
                 result=restore_resume_result(state),
                 fencing_token=consumed.fencing_token,
             )
-        runtime_context_id = state.get("runtime_context_id")
-        with bind_rag_runtime_context(context, runtime_context_id):
+        with bind_rag_runtime_context(context):
             result = resume_rag_state(state, consumed.answer)
         return self._outcome(
             result=result,
