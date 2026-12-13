@@ -1157,7 +1157,11 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
     )
     active_index = _STEP_ORDER.index(active)
     active_percent = int(state.get("active_step_percent", 0) or 0)
-    message = str(state.get("message") or "")
+    message = (
+        "文档版本已发布"
+        if job.status == IndexJobStatus.COMPLETED
+        else str(state.get("message") or "")
+    )
     steps: list[dict[str, Any]] = []
     for index, key in enumerate(_STEP_ORDER):
         if job.status == IndexJobStatus.COMPLETED:
@@ -1185,8 +1189,7 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
         "filename": job.canonical_name,
         "status": str(job.status),
         "current_step": active,
-        "message": message
-        or ("文档版本已发布" if job.status == IndexJobStatus.COMPLETED else "等待处理"),
+        "message": message or "等待处理",
         "total_chunks": int(state.get("total_chunks", 0) or 0),
         "processed_chunks": int(state.get("processed_chunks", 0) or 0),
         "error": job.error_code,

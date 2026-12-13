@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -546,6 +547,17 @@ def test_job_view_uses_candidate_publication_semantics():
     assert vector["status"] == "running"
     assert vector["percent"] == 50
     assert view["document_version_id"] == "version-v2"
+
+    published = replace(
+        job,
+        status=IndexJobStatus.COMPLETED,
+        current_step="published",
+        progress=100,
+        step_state={"message": "正在核验候选索引"},
+    )
+    complete = index_job_view(published)
+    assert complete["message"] == "文档版本已发布"
+    assert complete["steps"][-1]["message"] == complete["message"]
 
 
 @pytest.mark.parametrize("failed_stage", ["parse", "vector_store"])
