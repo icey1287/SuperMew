@@ -363,22 +363,26 @@ class HitlCheckpointRepository:
                         f"状态为 {run.status} 的 Run 不能恢复",
                         status_code=409,
                     )
-                checkpoint.consumed_at = utcnow()
+                now = utcnow()
+                # 首次消费断点时只补回人的等待时间。重试和 worker 再次领取走上面的幂等分支。
+                if run.deadline_at is not None and now > checkpoint.created_at:
+                    run.deadline_at += now - checkpoint.created_at
+                checkpoint.consumed_at = now
                 checkpoint.resume_idempotency_key = idempotency_key
                 checkpoint.resume_payload_json = payload
-                checkpoint.updated_at = utcnow()
+                checkpoint.updated_at = now
                 if worker_id:
                     run.status = RunStatus.RUNNING.value
                     run.owner_worker_id = worker_id
                     run.fencing_token += 1
-                    run.lease_expires_at = utcnow() + timedelta(
+                    run.lease_expires_at = now + timedelta(
                         seconds=get_settings().worker.lease_seconds
                     )
                 else:
                     run.status = RunStatus.PENDING.value
                     run.owner_worker_id = None
                     run.lease_expires_at = None
-                run.updated_at = utcnow()
+                run.updated_at = now
                 if run.assistant_message_id:
                     message = (
                         db.query(Message)
@@ -387,7 +391,7 @@ class HitlCheckpointRepository:
                     )
                     if message:
                         message.status = "streaming"
-                        message.updated_at = utcnow()
+                        message.updated_at = now
                 append_event_in_session(
                     db,
                     run=run,

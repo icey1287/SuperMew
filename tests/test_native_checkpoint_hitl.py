@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -357,6 +358,51 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 .filter(RunEvent.event_type == "hitl.resumed")
                 .count(),
             )
+
+    def test_resume_excludes_only_the_human_wait_once_and_preserves_spent_time(self):
+        claimed, pause = self._pause()
+        remaining = timedelta(seconds=23)
+        with self.Session.begin() as db:
+            paused_at = db.query(RunCheckpoint).one().created_at
+            db.get(Run, claimed.id).deadline_at = paused_at + remaining
+
+        answered_at = paused_at + timedelta(minutes=7)
+        request = dict(
+            username="alice",
+            run_id=claimed.id,
+            hitl_token=pause.hitl_token,
+            answer="Mini",
+            idempotency_key="resume-after-restart",
+        )
+        with patch("backend.rag.checkpoint_runner.utcnow", return_value=answered_at):
+            accepted = self.coordinator.accept(**request)
+        self.assertEqual(
+            (answered_at + remaining).isoformat(), accepted.run.deadline_at
+        )
+
+        with patch(
+            "backend.rag.checkpoint_runner.utcnow",
+            return_value=answered_at + timedelta(seconds=5),
+        ):
+            retry = self.coordinator.accept(**request)
+        self.assertFalse(retry.created)
+        self.assertEqual(accepted.run.deadline_at, retry.run.deadline_at)
+
+    def test_resume_does_not_replenish_already_exhausted_execution_budget(self):
+        claimed, pause = self._pause()
+        with self.Session.begin() as db:
+            paused_at = db.query(RunCheckpoint).one().created_at
+            db.get(Run, claimed.id).deadline_at = paused_at - timedelta(seconds=1)
+        answered_at = paused_at + timedelta(hours=1)
+        with patch("backend.rag.checkpoint_runner.utcnow", return_value=answered_at):
+            accepted = self.coordinator.accept(
+                username="alice",
+                run_id=claimed.id,
+                hitl_token=pause.hitl_token,
+                answer="P2",
+                idempotency_key="resume-exhausted",
+            )
+        self.assertLess(accepted.run.deadline_at, answered_at.isoformat())
 
     def test_resume_preflight_rejects_before_checkpoint_run_or_event_writes(self):
         claimed, pause = self._pause()
