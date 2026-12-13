@@ -68,5 +68,5 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     raise RuntimeError(
-        "Restore the pre-upgrade backup to recover the original delivery queue"
+        f"{revision} is forward-only. Restore the pre-upgrade backup to roll back."
     )

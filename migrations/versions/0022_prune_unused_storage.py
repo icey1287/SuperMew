@@ -37,5 +37,5 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     raise RuntimeError(
-        "Restore the pre-upgrade backup to recover retired empty schemas"
+        f"{revision} is forward-only. Restore the pre-upgrade backup to roll back."
     )

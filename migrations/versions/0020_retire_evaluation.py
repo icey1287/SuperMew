@@ -14,4 +14,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Retired model assignments cannot be reconstructed")
+    raise RuntimeError(
+        f"{revision} is forward-only. Restore the pre-upgrade backup to roll back."
+    )
