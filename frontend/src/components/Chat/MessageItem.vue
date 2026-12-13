@@ -15,7 +15,7 @@
           {{ skillCompactName(msg.skillName) }}
         </small>
         <small v-if="msg.ragTrace?.retrieved_chunks?.length">
-          已引用 {{ msg.ragTrace.retrieved_chunks.length }} 个来源
+          检索到 {{ msg.ragTrace.retrieved_chunks.length }} 个片段
         </small>
       </div>
 

@@ -224,6 +224,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(lastEventId).toBe('0');
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
 
+  await expect(page.locator('.message-author')).toContainText('检索到 6 个片段');
+  await expect(page.locator('sup.cite-ref')).toHaveCount(1);
   await expect(page.locator('.context-source-card')).toHaveCount(6);
   await expect(page.locator('.context-source-card').first()).toContainText('第 1 页');
   await expect(page.locator('.context-source-card').last()).toContainText('章节 续航与充电');
