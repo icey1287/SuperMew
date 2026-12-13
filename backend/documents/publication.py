@@ -92,8 +92,7 @@ class DocumentPublicationConfig:
                 or "默认知识库"
             ),
             parser_version=(
-                os.getenv("DOCUMENT_PARSER_VERSION", "document-loader-v2").strip()
-                or "document-loader-v2"
+                os.getenv("DOCUMENT_PARSER_VERSION", "").strip() or "document-loader-v3"
             ),
             chunker_version=(
                 os.getenv("DOCUMENT_CHUNKER_VERSION", "three-level-800-100-v2").strip()

@@ -500,6 +500,13 @@ def test_completed_job_short_circuits_without_touching_candidate_storage(tmp_pat
     assert writer.write_calls == 0
 
 
+def test_default_loader_identity_does_not_reuse_previous_parser_build(monkeypatch):
+    monkeypatch.delenv("DOCUMENT_PARSER_VERSION", raising=False)
+    current = DocumentPublicationConfig.from_runtime()
+    previous = replace(current, parser_version="document-loader-v2")
+    assert current.build_profile.fingerprint != previous.build_profile.fingerprint
+
+
 def test_job_view_uses_candidate_publication_semantics():
     now = datetime(2026, 7, 15, 12, 0, 0)
     job = IndexJobRecord(
