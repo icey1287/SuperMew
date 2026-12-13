@@ -27,19 +27,37 @@ def upgrade() -> None:
         if postgres
         else "o.payload_json -> 'data' = json(e.payload_json)"
     )
-    match = f"""
-        o.topic = 'run_event' AND o.aggregate_id = e.run_id
-        AND o.payload_json ->> 'event_id' = e.event_id
-        AND o.payload_json ->> 'run_id' = e.run_id
-        AND o.payload_json ->> 'type' = e.event_type
-        AND CAST(o.payload_json ->> 'sequence' AS TEXT) = CAST(e.sequence AS TEXT)
-        AND {same_payload}
-    """
+    # 原发件箱没有 event_id 唯一约束。每个事件只迁移一行，已发布优先，
+    # 否则保留尝试次数最多的一行。临时表只记录 ID，避免重复解析大段 JSON。
     db.execute(
         sa.text(f"""
+        CREATE TEMPORARY TABLE sm_0023_delivery AS
+        SELECT event_row, outbox_row FROM (
+            SELECT e.id AS event_row, o.id AS outbox_row,
+                ROW_NUMBER() OVER (
+                    PARTITION BY e.id
+                    ORDER BY (o.published_at IS NULL), o.attempts DESC, o.id
+                ) AS priority
+            FROM transaction_outbox AS o
+            JOIN run_events AS e ON e.event_id = o.payload_json ->> 'event_id'
+            JOIN runs AS r ON r.id = e.run_id
+            JOIN threads AS t ON t.id = r.thread_ref_id AND t.user_id = r.user_id
+            WHERE o.topic = 'run_event' AND o.aggregate_id = e.run_id
+              AND o.payload_json ->> 'run_id' = e.run_id
+              AND o.payload_json ->> 'thread_id' = t.thread_id
+              AND o.payload_json ->> 'type' = e.event_type
+              AND CAST(o.payload_json ->> 'sequence' AS TEXT) = CAST(e.sequence AS TEXT)
+              AND CAST(o.payload_json ->> 'schema_version' AS TEXT) = CAST(e.schema_version AS TEXT)
+              AND {same_payload}
+        ) AS candidates WHERE priority = 1
+    """)
+    )
+    db.execute(
+        sa.text("""
         UPDATE run_events AS e
         SET published_at = o.published_at, publish_attempts = o.attempts
-        FROM transaction_outbox AS o WHERE {match}
+        FROM sm_0023_delivery AS d JOIN transaction_outbox AS o ON o.id = d.outbox_row
+        WHERE e.id = d.event_row
     """)
     )
     pending = sa.text("published_at IS NULL AND publish_attempts IS NOT NULL")
@@ -51,17 +69,13 @@ def upgrade() -> None:
         sqlite_where=pending,
     )
 
-    # 已删除会话的孤行、其他 topic、内容不一致的记录原样归档。
+    # 孤行、重复记录、其他主题与不一致的事件原样归档。
     db.execute(
-        sa.text(f"""
-        DELETE FROM transaction_outbox AS o WHERE EXISTS (
-            SELECT 1 FROM run_events AS e
-            WHERE {match}
-              AND o.attempts = e.publish_attempts
-              AND o.published_at IS NOT DISTINCT FROM e.published_at
-        )
+        sa.text("""
+        DELETE FROM transaction_outbox WHERE id IN (SELECT outbox_row FROM sm_0023_delivery)
     """)
     )
+    op.drop_table("sm_0023_delivery")
     if db.scalar(sa.text("SELECT 1 FROM transaction_outbox LIMIT 1")):
         op.rename_table("transaction_outbox", "legacy_transaction_outbox")
     else:

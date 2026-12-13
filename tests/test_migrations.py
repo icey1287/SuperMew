@@ -164,20 +164,34 @@ def _check_outbox_upgrade(url):
                 "thread_ref_id": 1,
                 "idempotency_key": "request",
                 "request_hash": "a" * 64,
-                "last_event_sequence": 4,
+                "last_event_sequence": 6,
             },
         )
-        for n in (1, 2, 3, 4):
+        for n in range(1, 7):
             db.execute(
                 text("""
                 INSERT INTO run_events(event_id,run_id,sequence,schema_version,event_type,payload_json,created_at)
-                VALUES (:eid,'run_old',:n,1,'message.delta',:data,CURRENT_TIMESTAMP)
+                VALUES (:eid,'run_old',:n,1,'message.delta',:data,'2026-01-01 11:00:00')
             """),
                 {"eid": f"evt_{n}", "n": n, "data": json.dumps({"delta": f"片段{n}"})},
             )
-        # 1 已发布，2 待重试，3 只有日志，4 正文不一致，5 是孤行。
-        for n in (1, 2, 4, 5):
+        # 1 已发布，2 待重试，3 只有日志，4～6 正文、会话、协议不符，7 是孤行。
+        # 1、2 各有一条重复记录。重复待发不能覆盖已发，也不能压低重试次数。
+        sent_at = "2026-01-01 12:00:00"
+        for n, sent, attempts in (
+            (1, sent_at, 1),
+            (2, None, 2),
+            (4, None, 4),
+            (5, None, 5),
+            (6, None, 6),
+            (7, None, 7),
+            (1, None, 8),
+            (2, None, 1),
+        ):
             event = {
+                "thread_id": "other" if n == 5 else "history",
+                "schema_version": 2 if n == 6 else 1,
+                "timestamp": "2026-01-01T11:00:00Z",
                 "event_id": f"evt_{n}",
                 "type": "message.delta",
                 "sequence": n,
@@ -187,12 +201,12 @@ def _check_outbox_upgrade(url):
             db.execute(
                 text("""
                 INSERT INTO transaction_outbox(topic,aggregate_id,payload_json,published_at,attempts,created_at)
-                VALUES ('run_event','run_old',:payload,:sent,:n,CURRENT_TIMESTAMP)
+                VALUES ('run_event','run_old',:payload,:sent,:attempts,'2026-01-01 11:00:00')
             """),
                 {
                     "payload": json.dumps(event),
-                    "sent": "2026-01-01 12:00:00" if n == 1 else None,
-                    "n": n,
+                    "sent": sent,
+                    "attempts": attempts,
                 },
             )
     command.upgrade(config, "head")
@@ -210,14 +224,18 @@ def _check_outbox_upgrade(url):
         )
         assert [
             (json.loads(p) if isinstance(p, str) else p)["event_id"] for p in legacy
-        ] == ["evt_4", "evt_5"]
+        ] == ["evt_4", "evt_5", "evt_6", "evt_7", "evt_1", "evt_2"]
+        assert (
+            db.scalar(text("SELECT publish_attempts FROM run_events WHERE sequence=2"))
+            == 2
+        )
     journal = RunEventJournal(sessionmaker(bind=engine))
     assert [(item.event.sequence, item.outbox_id) for item in journal.pending(10)] == [
         (2, 2)
     ]
     events = journal.read_after(username="owner", run_id="run_old")
     assert [event.data["delta"] for event in events] == [
-        f"片段{n}" for n in range(1, 5)
+        f"片段{n}" for n in range(1, 7)
     ]
     engine.dispose()
 
