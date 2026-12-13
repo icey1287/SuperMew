@@ -4,6 +4,14 @@ from typing import Any, List, Literal, Mapping, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
+TRACE_CHUNK_FIELDS = (
+    "retrieved_chunks",
+    "initial_retrieved_chunks",
+    "rewrite_retrieved_chunks",
+    "hitl_targeted_retrieved_chunks",
+)
+
+
 class StrictSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -223,12 +231,7 @@ def _normalize_trace_fields(
     trace: dict[str, Any], fields: Mapping[str, Any]
 ) -> dict[str, Any]:
     normalized = {key: trace[key] for key in fields if key in trace}
-    for key in (
-        "retrieved_chunks",
-        "initial_retrieved_chunks",
-        "rewrite_retrieved_chunks",
-        "hitl_targeted_retrieved_chunks",
-    ):
+    for key in TRACE_CHUNK_FIELDS:
         if key in normalized:
             normalized[key] = _normalize_chunks(normalized[key])
     if "retrieval_target_results" in normalized:

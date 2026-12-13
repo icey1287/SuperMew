@@ -18,18 +18,13 @@ from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
 from backend.rag.runtime_context import bind_rag_runtime_context
 from backend.runs.state import RunStatus
+from backend.schemas.rag import TRACE_CHUNK_FIELDS
 
 
 SessionFactory = Callable[[], Session]
 
 
-_RAG_TRACE_BULK_FIELDS = {
-    "retrieved_chunks",
-    "initial_retrieved_chunks",
-    "rewrite_retrieved_chunks",
-    "hitl_targeted_retrieved_chunks",
-    "sub_traces",
-}
+_RAG_TRACE_BULK_FIELDS = {*TRACE_CHUNK_FIELDS, "sub_traces"}
 
 
 def _jsonable(value):

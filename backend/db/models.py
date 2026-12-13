@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from backend.db.rag_trace import RagTraceJSON
 from backend.infra.database import Base
 
 
@@ -243,7 +244,7 @@ class Message(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
     )
-    rag_trace: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    rag_trace: Mapped[dict | None] = mapped_column(RagTraceJSON, nullable=True)
 
     thread = relationship("Thread", back_populates="messages")
     run = relationship("Run", back_populates="messages")

@@ -1,0 +1,58 @@
+"""消息内的引文快照。只复用相同正文，保留各阶段独立的分数、顺序和来源。"""
+
+from sqlalchemy import JSON, TypeDecorator
+
+from backend.schemas.rag import TRACE_CHUNK_FIELDS
+
+
+def _map_texts(trace: dict, transform) -> dict:
+    result = trace.copy()
+    for field in TRACE_CHUNK_FIELDS:
+        if isinstance(trace.get(field), list):
+            result[field] = [
+                {**item, "text": transform(item["text"])}
+                if isinstance(item, dict) and item.get("text") is not None
+                else item
+                for item in trace[field]
+            ]
+    if isinstance(trace.get("sub_traces"), list):
+        result["sub_traces"] = [
+            _map_texts(child, transform) for child in trace["sub_traces"]
+        ]
+    return result
+
+
+class RagTraceJSON(TypeDecorator):
+    """数据库仍使用 JSON，读取时兼容旧版内联片段。"""
+
+    impl = JSON
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if not value:
+            return value
+        positions = {}
+        repeated = False
+
+        def intern(text: str) -> int:
+            nonlocal repeated
+            if text in positions:
+                repeated = True
+            return positions.setdefault(text, len(positions))
+
+        trace = _map_texts(value, intern)
+        if not repeated:
+            return value
+        return {"texts_v1": list(positions), "trace": trace}
+
+    def process_result_value(self, value, dialect):
+        if not value or "texts_v1" not in value:
+            return value
+        texts = value["texts_v1"]
+
+        def restore(position: int) -> str:
+            if not 0 <= position < len(texts):
+                raise ValueError("历史引文快照中的段落引用无效")
+            return texts[position]
+
+        return _map_texts(value["trace"], restore)

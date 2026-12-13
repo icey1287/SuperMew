@@ -1,6 +1,7 @@
+import json
 import unittest
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -143,7 +144,14 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             "section_id": "section",
             "content_hash": "a" * 64,
         }
-        trace = {"retrieved_chunks": [chunk], "initial_retrieved_chunks": [chunk]}
+        trace = {
+            "retrieved_chunks": [chunk],
+            "initial_retrieved_chunks": [chunk],
+            "sub_traces": [
+                {"retrieved_chunks": [{**chunk, "score": 0.7}, chunk]},
+                {"retrieved_chunks": [{**chunk, "text": "另一段文字"}, chunk]},
+            ],
+        }
         self.service.complete_run(
             run_id=run.id,
             content="有依据的回答",
@@ -160,6 +168,10 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                     text="新版本的内容",
                 )
             )
+            stored = db.scalar(
+                text("SELECT rag_trace FROM messages WHERE message_type='ai'")
+            )
+            self.assertEqual(1, stored.count(json.dumps(chunk["text"])))
             event = db.query(RunEvent).filter_by(event_type="message.completed").one()
             self.assertEqual(
                 {"message_ref": run.assistant_message_id}, event.payload_json
