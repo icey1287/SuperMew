@@ -184,6 +184,14 @@ class ModelRegistry:
             cached = self._models.get(spec.cache_key)
             if cached is not None:
                 return cached
+            # Intern 的 Flash 默认会额外生成思考内容。限定服务和模型，避免改变其他 Profile 的协议。
+            options = {}
+            if spec.base_url.rstrip(
+                "/"
+            ) == "https://discovery-api.intern-ai.org.cn/v1" and spec.name.startswith(
+                "deepseek-v4.1-flash"
+            ):
+                options["extra_body"] = {"thinking": {"type": "disabled"}}
             model = self.initializer(
                 model=spec.name,
                 model_provider=spec.provider,
@@ -193,6 +201,7 @@ class ModelRegistry:
                 stream_usage=True,
                 max_retries=0,
                 timeout=spec.timeout_seconds,
+                **options,
             )
             self._models[spec.cache_key] = model
             return model

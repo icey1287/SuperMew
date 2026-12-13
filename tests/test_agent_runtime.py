@@ -213,6 +213,26 @@ class ModelRegistryTests(unittest.TestCase):
             registry.get(ModelRole.GRADER, snapshot=snapshot)
         self.assertEqual(ErrorCode.MODEL_UNAVAILABLE, raised.exception.code)
 
+    def test_deepseek_flash_uses_non_thinking_mode_on_the_intern_endpoint(self):
+        initializer = Mock(return_value=object())
+        settings = SimpleNamespace(
+            models=ModelSettings(
+                _env_file=None,
+                ARK_API_KEY="test-key",
+                BASE_URL="https://discovery-api.intern-ai.org.cn/v1",
+                MODEL="deepseek-v4.1-flash-1017",
+                FAST_MODEL="another-fast-model",
+            )
+        )
+        registry = ModelRegistry(settings=settings, initializer=initializer)
+        registry.get("answer", snapshot=registry.environment_snapshot())
+        self.assertEqual(
+            {"thinking": {"type": "disabled"}},
+            initializer.call_args.kwargs["extra_body"],
+        )
+        registry.get("fast", snapshot=registry.environment_snapshot())
+        self.assertNotIn("extra_body", initializer.call_args.kwargs)
+
     def test_explicit_model_snapshots_get_independent_cached_clients(self):
         initializer = Mock(side_effect=lambda **kwargs: object())
         settings = SimpleNamespace(
