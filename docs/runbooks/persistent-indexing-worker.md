@@ -14,16 +14,13 @@
 ./scripts/start.sh
 ```
 
-启动器同时管理 API、indexing worker 与 RAG evaluation worker。任一子进程退出时会终止其余
-进程，避免形成“API 可访问但后台任务无消费者”的半健康状态。需要关闭 API 自动重载时使用：
+启动器同时管理 API 和索引进程。任一子进程退出时会终止另一个进程。以下命令可关闭 API 自动重载。
 
 ```bash
 ./scripts/start.sh --no-reload
 ```
 
-生产环境使用 systemd、Kubernetes 或等价 supervisor 分别管理 API、indexing worker 与 RAG
-evaluation worker；API 与 indexing worker 必须共享持久上传目录。完整流程见
-`docs/runbooks/deployment.md`。
+生产环境分别托管 API 和索引进程，共享上传目录。详见[部署手册](deployment.md)。
 
 ## 发布顺序
 
@@ -46,15 +43,9 @@ evaluation worker；API 与 indexing worker 必须共享持久上传目录。完
    uv run python -m backend.workers.indexing
    ```
 
-5. 启动 RAG evaluation worker：
-
-   ```bash
-   uv run python -m backend.workers.evaluation
-   ```
-
-6. 启动 API，生产保持 `INDEX_WORKER_REQUIRED=true`。
-7. 检查 `/health/ready`：`indexing_worker.ready=true`、`fresh_workers>=1`。
-8. 恢复上传入口，提交测试 Document 并确认 Index Job 最终 completed。
+5. 启动 API，生产保持 `INDEX_WORKER_REQUIRED=true`。
+6. 检查 `/health/ready`：`indexing_worker.ready=true`、`fresh_workers>=1`。
+7. 恢复上传入口，提交测试 Document 并确认 Index Job 最终 completed。
 
 ## 必要配置
 

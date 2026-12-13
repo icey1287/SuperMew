@@ -7,7 +7,7 @@
 
 Agent Runtime 原先在 Factory 内硬编码天气和知识库 Adapter，正常 Run 还以
 `allowed_tools=None` 表示全部放行。角色在 durable Run 的执行快照中被丢弃，工具
-schema 过滤与执行拒绝只认识一个可空名称集合。随着 SQL、Web 和 Sandbox 工具加入，
+schema 过滤与执行拒绝只认识一个可空名称集合。随着 SQL、Web 和自定义 HTTP 工具加入，
 权限、Secret、超时、并发、结果契约和 Skill 内容若继续散落在 Factory、middleware
 与各 Adapter 中，会形成浅 Module，失去 Locality。
 
@@ -52,8 +52,7 @@ admin 明确确认，并把 names-only `approved_tools` 随创建请求提交；
 所有经 Registry 绑定的工具统一向模型返回 `ToolResultV1`。领域 Adapter 的原始输出先
 按 descriptor output schema 校验，再封装为成功结果；timeout、非法输出和超限结果
 返回稳定失败结果。每个 descriptor 使用共享的有界 executor 实施进程级并发上限和
-调用超时。线程内不可协作取消的工作可能在超时后短暂收尾，硬隔离留给 ADR-0020 的
-Sandbox。
+调用超时。对于不支持协作取消的调用，超时后工作线程可能仍需短暂收尾。
 
 deferred Adapter 会预先注册进 compiled graph，但初始不向模型暴露 schema，也不可执行。
 `tool_search` 只搜索已授权且处于当前 Skill scope 的目录；命中后才让后续模型调用看到

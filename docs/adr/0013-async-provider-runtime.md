@@ -33,7 +33,7 @@ RAG Module 以同步 LangGraph 节点运行，正式 HITL 状态由 `HitlCheckpo
 - Query cache key 至少包含 model、revision、规范化 query、namespace、tenant 和 index version。只有成功且形状合法的向量可进入缓存。
 - Rerank malformed response、重复/越界 index、缺失或非有限 score 都是 typed Provider failure，不能表现为健康空检索。
 - `ProviderLoopBridge` Adapter 在 running event loop 中必须 fail fast，不能通过阻塞等待制造死锁。
-- 当前同步 checkpoint 图、`Command(resume=...)` 和已接受的 HITL 语义保持不变。
+- 正式对话从 PostgreSQL 的 `run_checkpoints` 恢复。进程内的 LangGraph 测试图通过 `Command(resume=...)` 恢复。
 
 ## 后续异步图迁移条件
 

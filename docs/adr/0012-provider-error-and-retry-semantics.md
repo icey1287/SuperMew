@@ -51,6 +51,6 @@ RAG Module 采用下列语义：
 
 ## 结果
 
-调用者跨越一个较小的 Provider Interface，即获得错误分类、重试、deadline、取消与脱敏的 Leverage；故障知识集中在一个 Module 中，提高 Locality。RAG 的“无知识”成为可评测的领域结果，而不是基础设施异常的副作用。
+Provider 统一处理错误分类、重试、截止时间、取消与脱敏。检索时，基础设施故障和确实没有相关知识对应不同的结果。
 
 同步 Adapter 仍不能可靠强制中止已经进入底层 C/C++、gRPC 或阻塞 HTTP 的调用。PR-13 将在此 seam 后提供 async-native Embedding/Rerank Adapter、连接池与主动超时；本 ADR 的公开错误和领域结果语义保持不变。

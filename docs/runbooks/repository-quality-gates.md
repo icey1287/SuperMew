@@ -1,8 +1,6 @@
 # 仓库质量门禁
 
-通用 CI 的 Interface 是 `.github/workflows/backend-quality.yml`。它把格式、静态分析、
-关键类型、契约、迁移、Registry、浏览器认证/入口安全、RAG 基线、覆盖率和依赖审计集中在同一个
-治理 Module，让本地与 CI 共享相同命令，并把失败知识保持在一个 Seam 上。
+常用命令对应[后端工作流](../../.github/workflows/backend-quality.yml)与[前端工作流](../../.github/workflows/frontend-quality.yml)。
 
 ## 本地验证
 
@@ -19,7 +17,6 @@ uv run --no-sync ruff format --check .
 uv run --no-sync ruff check .
 uv run --no-sync mypy
 uv run --no-sync python scripts/generate_contract_types.py --check
-uv run --no-sync python scripts/generate_rag_eval_schemas.py --check
 uv run --no-sync python -m backend.tools.registry_cli validate
 uv run --no-sync pytest -q \
   --cov=backend \
@@ -71,26 +68,10 @@ AUTH_POSTGRES_TEST_URL=<专用 PostgreSQL DSN> \
   uv run --no-sync pytest -q tests/test_auth_postgres_integration.py
 ```
 
-SQLite 迁移测试随全量 pytest 执行一次，覆盖迁移中的数据转换与升级链。
-Document Version identity 收敛迁移不可逆，发布门禁必须验证 `upgrade head` 成功，并验证 downgrade 明确 fail-closed。PostgreSQL smoke 应连接专用
-临时数据库，不能指向共享或生产数据库：
+全量测试覆盖 SQLite 迁移。以下命令在专用 PostgreSQL 测试库中新建独立 schema，插入旧版事件，再连续升级两次，核对重试、归档和回放。测试用户需要创建 schema 的权限。
 
 ```bash
-# 先通过本地 Secret 管理器为当前进程注入专用临时库的 DATABASE_URL。
-uv run --no-sync alembic upgrade head
-uv run --no-sync python -c "from backend.infra.database import assert_schema_current; assert_schema_current()"
-```
-
-RAG 基线必须能从受控 observations 原样重建；源码变更本身不要求重建或更新 baseline：
-
-```bash
-uv run --no-sync python scripts/evaluate_rag.py score \
-  --dataset evals/rag/rag_smoke_v1.json \
-  --observations evals/rag/offline_smoke_observations_v1.json \
-  --gates evals/rag/gates_v1.json \
-  --report /tmp/rebuilt-rag-baseline.json \
-  --fail-on-regression
-cmp /tmp/rebuilt-rag-baseline.json evals/rag/baseline_v1.json
+MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py
 ```
 
 非模型 Runtime 开销使用固定 fake Adapter 与 ASGI transport 建立可复现基线，避免把真实模型
@@ -155,11 +136,11 @@ uv run --no-sync pip-audit \
 - 有效 Bearer 只解析为稳定 access subject，raw access/refresh token 不作为 quota identity；
   refresh/当前设备 logout 使用 host 粗限额 120/min，logout-all 使用 subject。除明确静态/健康/
   Docs/preflight skip 外，未知与未来动态 path 必须默认进入 general policy。
-- mypy 先覆盖 Run/Event、Guardrail/Sandbox、Schema、工具契约与安全策略等关键
+- mypy 先覆盖 Run/Event、Guardrail、Schema、工具契约与安全策略等关键
   Interface；新增或修改这些 Module 时不得用全局 ignore 绕过。
 - pytest 覆盖率以 `backend` 与 `scripts` 的 statement coverage 计算，初始下限为 80%；
   当前不采集 branch coverage；待建立可复现报告并补齐关键低覆盖 Adapter 后再设门禁。
-- 契约生成、Registry、离线 RAG 基线和 SQLite 迁移测试不依赖真实模型、Redis、
+- 契约生成、Registry 和 SQLite 迁移测试不依赖真实模型、Redis、
   Milvus 或 MinIO。生产 Alembic smoke 明确依赖 CI 的 PostgreSQL 15 Adapter，避免只在
   SQLite 方言上验证发布迁移。
 - `storage-compatibility` job 先将六个必填变量逐项 unset 和置空，证明生产 Compose
