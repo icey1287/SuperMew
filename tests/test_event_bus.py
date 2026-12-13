@@ -10,7 +10,6 @@ from backend.db.models import (
     Message,
     Run,
     RunEvent,
-    TransactionOutbox,
     User,
 )
 from backend.events.bus import PersistentEventBus
@@ -125,7 +124,10 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual("answer", message.content)
             self.assertEqual(len(events), run.last_event_sequence)
-            self.assertEqual(len(events), db.query(TransactionOutbox).count())
+            self.assertEqual(
+                len(events),
+                db.query(RunEvent).filter(RunEvent.published_at.is_(None)).count(),
+            )
 
     async def test_replay_after_sequence_and_sse_projection(self):
         reservation = self.create_run()
@@ -173,8 +175,44 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, await publisher.publish_pending())
         self.assertEqual(1, len(transport.events))
         with self.Session() as db:
-            row = db.query(TransactionOutbox).one()
+            row = db.query(RunEvent).one()
             self.assertIsNotNone(row.published_at)
+
+    async def test_retry_preserves_order_and_replays_the_same_envelopes(self):
+        reservation = self.create_run()
+        claimed = self.service.claim_run(
+            run_id=reservation.run.id, worker_id="worker-1"
+        )
+        self.service.complete_run(
+            run_id=claimed.id,
+            content="answer",
+            fencing_token=claimed.fencing_token,
+            rag_trace={"retrieved_chunks": [{"text": "evidence"}]},
+        )
+        expected = self.journal.read_after(run_id=claimed.id, username="alice")
+
+        class Interrupted(FakeTransport):
+            async def publish(self, event):
+                if event.sequence == 2:
+                    raise ConnectionError("offline")
+                await super().publish(event)
+
+        first = Interrupted()
+        self.assertEqual(
+            1, await OutboxPublisher(first, self.Session).publish_pending()
+        )
+        with self.Session() as db:
+            rows = db.query(RunEvent).order_by(RunEvent.sequence).all()
+            self.assertEqual([0, 1, 0, 0], [row.publish_attempts for row in rows])
+            self.assertEqual(
+                [True, False, False, False],
+                [row.published_at is not None for row in rows],
+            )
+        second = FakeTransport()
+        publisher = OutboxPublisher(second, self.Session)
+        self.assertEqual(3, await publisher.publish_pending())
+        self.assertEqual(0, await publisher.publish_pending())
+        self.assertEqual(expected, first.events + second.events)
 
     async def test_redis_transport_uses_sequence_as_stream_id(self):
         reservation = self.create_run()

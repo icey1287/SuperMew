@@ -115,6 +115,55 @@ def test_retired_schema_groups_with_historical_data_are_preserved(tmp_path):
     engine.dispose()
 
 
+def test_outbox_upgrade_preserves_pending_attempts_and_unrelated_records(tmp_path):
+    url = f"sqlite:///{tmp_path / 'pending.db'}"
+    config = alembic_config(url)
+    command.upgrade(config, "0022_prune_unused_storage")
+    engine = create_engine(url)
+    with engine.begin() as db:
+        for n in (1, 2, 3):
+            db.execute(
+                text("""
+                INSERT INTO run_events(event_id,run_id,sequence,schema_version,event_type,payload_json,created_at)
+                VALUES (:eid,'r',:n,1,'message.delta',:data,CURRENT_TIMESTAMP)
+            """),
+                {"eid": f"e{n}", "n": n, "data": json.dumps({"delta": "片段"})},
+            )
+        for n in (1, 2, 4):
+            event = {
+                "event_id": f"e{n}",
+                "type": "message.delta",
+                "sequence": n,
+                "run_id": "r",
+                "data": {"delta": "片段"},
+            }
+            db.execute(
+                text("""
+                INSERT INTO transaction_outbox(topic,aggregate_id,payload_json,published_at,attempts,created_at)
+                VALUES ('run_event','r',:payload,:sent,:n,CURRENT_TIMESTAMP)
+            """),
+                {
+                    "payload": json.dumps(event),
+                    "sent": "2026-01-01 12:00:00" if n == 1 else None,
+                    "n": n,
+                },
+            )
+    command.upgrade(config, "head")
+    with engine.connect() as db:
+        assert db.execute(
+            text(
+                "SELECT published_at,publish_attempts FROM run_events ORDER BY sequence"
+            )
+        ).all() == [("2026-01-01 12:00:00", 1), (None, 2), (None, None)]
+        legacy = (
+            db.execute(text("SELECT payload_json FROM legacy_transaction_outbox"))
+            .scalars()
+            .all()
+        )
+        assert [json.loads(p)["event_id"] for p in legacy] == ["e4"]
+    engine.dispose()
+
+
 class MigrationTests(unittest.TestCase):
     def test_empty_database_upgrades_to_canonical_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -156,6 +205,9 @@ class MigrationTests(unittest.TestCase):
                 )
             )
             self.assertFalse(RETIRED_TABLES & tables)
+            self.assertFalse(
+                {"transaction_outbox", "legacy_transaction_outbox"} & tables
+            )
             for table, name in [
                 ("users", "id"),
                 ("threads", "id"),

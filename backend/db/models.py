@@ -253,6 +253,14 @@ class RunEvent(Base):
     __tablename__ = "run_events"
     __table_args__ = (
         UniqueConstraint("run_id", "sequence", name="uq_run_event_sequence"),
+        Index(
+            "ix_run_events_pending",
+            "id",
+            postgresql_where=text(
+                "published_at IS NULL AND publish_attempts IS NOT NULL"
+            ),
+            sqlite_where=text("published_at IS NULL AND publish_attempts IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -263,6 +271,9 @@ class RunEvent(Base):
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     event_type: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    # NULL 次数只用于旧库中从未进入投递队列的历史事件。
+    publish_attempts: Mapped[int | None] = mapped_column(Integer, default=0)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime)
     payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
@@ -1015,20 +1026,6 @@ class ParentChunk(Base):
     chunk_idx: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow, nullable=False
-    )
-
-
-class TransactionOutbox(Base):
-    __tablename__ = "transaction_outbox"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    topic: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    aggregate_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=utcnow, nullable=False
     )
 
 

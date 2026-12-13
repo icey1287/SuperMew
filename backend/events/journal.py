@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Callable
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from backend.core.errors import AppError, ErrorCode
@@ -11,7 +12,7 @@ from backend.db.models import (
     Thread,
     Run,
     RunEvent,
-    TransactionOutbox,
+    utcnow,
     User,
 )
 from backend.events.contracts import RunEventType, RunEventV1, new_run_event
@@ -53,16 +54,9 @@ def append_event_in_session(
         payload_json=event.data,
         created_at=created_at,
     )
-    outbox = TransactionOutbox(
-        topic="run_event",
-        aggregate_id=run.id,
-        payload_json=event.model_dump(mode="json"),
-        attempts=0,
-        created_at=created_at,
-    )
-    db.add_all([row, outbox])
+    db.add(row)
     db.flush()
-    return JournalAppend(event=event, outbox_id=outbox.id)
+    return JournalAppend(event=event, outbox_id=row.id)
 
 
 class RunEventJournal:
@@ -141,6 +135,30 @@ class RunEventJournal:
         finally:
             db.close()
 
+    @staticmethod
+    def _events(db: Session):
+        return (
+            db.query(RunEvent, Thread.thread_id)
+            .join(Run, Run.id == RunEvent.run_id)
+            .join(Thread, Thread.id == Run.thread_ref_id)
+        )
+
+    def pending(self, limit: int) -> list[JournalAppend]:
+        with self._session_factory() as db:
+            rows = (
+                self._events(db)
+                .filter(
+                    RunEvent.published_at.is_(None),
+                    RunEvent.publish_attempts.is_not(None),
+                )
+                .order_by(RunEvent.id)
+                .limit(limit)
+            )
+            return [
+                JournalAppend(event=self._to_event(row, thread_id), outbox_id=row.id)
+                for row, thread_id in rows
+            ]
+
     def read_after(
         self,
         *,
@@ -151,11 +169,8 @@ class RunEventJournal:
     ) -> list[RunEventV1]:
         db = self._session_factory()
         try:
-            query = (
-                db.query(RunEvent, Thread.thread_id)
-                .join(Run, Run.id == RunEvent.run_id)
-                .join(Thread, Thread.id == Run.thread_ref_id)
-                .filter(RunEvent.run_id == run_id, RunEvent.sequence > max(after, 0))
+            query = self._events(db).filter(
+                RunEvent.run_id == run_id, RunEvent.sequence > max(after, 0)
             )
             if username is not None:
                 query = query.join(User, User.id == Run.user_id).filter(
@@ -172,22 +187,21 @@ class RunEventJournal:
         finally:
             db.close()
 
-    def mark_outbox_published(self, outbox_id: int) -> None:
-        from backend.db.models import utcnow
+    def mark_outbox_published(self, *row_ids: int) -> None:
+        with self._session_factory() as db, db.begin():
+            db.execute(
+                update(RunEvent)
+                .where(RunEvent.id.in_(row_ids), RunEvent.published_at.is_(None))
+                .values(published_at=utcnow())
+            )
 
-        db = self._session_factory()
-        try:
-            with db.begin():
-                row = (
-                    db.query(TransactionOutbox)
-                    .filter(TransactionOutbox.id == outbox_id)
-                    .with_for_update()
-                    .first()
-                )
-                if row and row.published_at is None:
-                    row.published_at = utcnow()
-        finally:
-            db.close()
+    def mark_outbox_failure(self, row_id: int) -> None:
+        with self._session_factory() as db, db.begin():
+            db.execute(
+                update(RunEvent)
+                .where(RunEvent.id == row_id, RunEvent.published_at.is_(None))
+                .values(publish_attempts=RunEvent.publish_attempts + 1)
+            )
 
 
 journal = RunEventJournal()
