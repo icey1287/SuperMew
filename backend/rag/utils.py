@@ -517,37 +517,29 @@ def _retrieve_target(
 
     def _call() -> tuple[bool, str, List[dict]]:
         store = _milvus_manager.with_collection(target.collection_name)
-        if not store.has_collection():
-            if target.required:
-                raise RuntimeError("required Milvus target collection is missing")
-            return True, "missing_optional", []
-        try:
-            documents = _validate_retrieved_documents(
-                store.hybrid_retrieve(
+        with store.search_session() as search:
+            if not search.has_collection():
+                if target.required:
+                    raise RuntimeError("required Milvus target collection is missing")
+                return True, "missing_optional", []
+            try:
+                documents = search.hybrid_retrieve(
                     dense_embedding=dense_embedding,
                     query=query,
                     top_k=candidate_k,
                     filter_expr=target.filter_expr,
-                    timeout=_remaining_timeout(
-                        vector_deadline,
-                        VECTOR_TIMEOUT_SECONDS,
-                    ),
+                    timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
                 )
-            )
-            return False, "hybrid", documents
-        except HybridRetrievalUnsupported:
-            documents = _validate_retrieved_documents(
-                store.dense_retrieve(
+                mode = "hybrid"
+            except HybridRetrievalUnsupported:
+                documents = search.dense_retrieve(
                     dense_embedding=dense_embedding,
                     top_k=candidate_k,
                     filter_expr=target.filter_expr,
-                    timeout=_remaining_timeout(
-                        vector_deadline,
-                        VECTOR_TIMEOUT_SECONDS,
-                    ),
+                    timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
                 )
-            )
-            return False, "dense_fallback", documents
+                mode = "dense_fallback"
+            return False, mode, _validate_retrieved_documents(documents)
 
     return _provider_executor.call(
         _call,

@@ -107,8 +107,11 @@ def main() -> int:
         with store.session() as client:
             client.flush(collection_name=collection)
             # A shorter query must not close the in-flight writer's channel.
-            if not store.has_collection():
-                raise AssertionError("overlapping session cannot see the collection")
+            with store.search_session() as other:
+                if not other.has_collection():
+                    raise AssertionError(
+                        "overlapping session cannot see the collection"
+                    )
             client.load_collection(collection_name=collection)
 
         retrieval_filter = and_filter(
@@ -121,17 +124,18 @@ def main() -> int:
             ),
             eq_filter("chunk_level", 3),
         )
-        dense = store.dense_retrieve(
-            [1.0, 0.0, 0.0, 0.0],
-            top_k=2,
-            filter_expr=retrieval_filter,
-        )
-        hybrid = store.hybrid_retrieve(
-            [1.0, 0.0, 0.0, 0.0],
-            "alpha architecture",
-            top_k=2,
-            filter_expr=retrieval_filter,
-        )
+        with store.search_session() as search:
+            dense = search.dense_retrieve(
+                [1.0, 0.0, 0.0, 0.0],
+                top_k=2,
+                filter_expr=retrieval_filter,
+            )
+            hybrid = search.hybrid_retrieve(
+                [1.0, 0.0, 0.0, 0.0],
+                "alpha architecture",
+                top_k=2,
+                filter_expr=retrieval_filter,
+            )
         if not dense or dense[0]["chunk_id"] != "chunk-alpha":
             raise AssertionError(f"unexpected dense result: {dense!r}")
         if not hybrid or hybrid[0]["chunk_id"] != "chunk-alpha":

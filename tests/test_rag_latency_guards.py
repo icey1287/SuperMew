@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +30,9 @@ class FakeMilvusStore:
 
     def with_collection(self, collection_name):
         return self
+
+    def search_session(self):
+        return nullcontext(self)
 
     def has_collection(self):
         return True

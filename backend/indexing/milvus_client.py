@@ -225,6 +225,74 @@ def _format_retrieval_hit(hit: Mapping) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class MilvusSearch:
+    """在一个集合上做一次检索，检查、混合召回和可选的稠密回退共用连接。"""
+
+    client: MilvusClient
+    collection_name: str
+
+    def has_collection(self) -> bool:
+        return self.client.has_collection(self.collection_name)
+
+    def hybrid_retrieve(
+        self,
+        dense_embedding: list[float],
+        query: str,
+        top_k: int = 5,
+        rrf_k: int = 60,
+        filter_expr: str = "",
+        timeout: float | None = None,
+    ) -> list[dict]:
+        try:
+            dense_search = AnnSearchRequest(
+                data=[dense_embedding],
+                anns_field="dense_embedding",
+                param={"metric_type": "IP", "params": {"ef": 64}},
+                limit=top_k * 2,
+                expr=filter_expr,
+            )
+            sparse_search = AnnSearchRequest(
+                data=[query],
+                anns_field="sparse_embedding",
+                param={"metric_type": "BM25", "params": {"drop_ratio_search": 0.2}},
+                limit=top_k * 2,
+                expr=filter_expr,
+            )
+            results = self.client.hybrid_search(
+                collection_name=self.collection_name,
+                reqs=[dense_search, sparse_search],
+                ranker=RRFRanker(k=rrf_k),
+                limit=top_k,
+                output_fields=RETRIEVAL_OUTPUT_FIELDS,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            if _is_hybrid_capability_error(exc):
+                raise HybridRetrievalUnsupported from exc
+            raise
+        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
+
+    def dense_retrieve(
+        self,
+        dense_embedding: list[float],
+        top_k: int = 5,
+        filter_expr: str = "",
+        timeout: float | None = None,
+    ) -> list[dict]:
+        results = self.client.search(
+            collection_name=self.collection_name,
+            data=[dense_embedding],
+            anns_field="dense_embedding",
+            search_params={"metric_type": "IP", "params": {"ef": 64}},
+            limit=top_k,
+            output_fields=RETRIEVAL_OUTPUT_FIELDS,
+            filter=filter_expr,
+            timeout=timeout,
+        )
+        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
+
+
 class MilvusStore:
     """Milvus 集合读写；本身不持有连接，所有 IO 经 milvus_client_session。"""
 
@@ -244,7 +312,7 @@ class MilvusStore:
         return MilvusStore(replace(self._settings, collection_name=collection_name))
 
     def _run(self, operation: Callable[[MilvusClient], T]) -> T:
-        with milvus_client_session(self._settings) as client:
+        with self.session() as client:
             return operation(client)
 
     @contextmanager
@@ -252,6 +320,11 @@ class MilvusStore:
         """同一业务流（如整次上传）内复用一条连接，用毕即关。"""
         with milvus_client_session(self._settings) as client:
             yield client
+
+    @contextmanager
+    def search_session(self) -> Iterator[MilvusSearch]:
+        with self.session() as client:
+            yield MilvusSearch(client, self.collection_name)
 
     @staticmethod
     def ensure_collection(
@@ -430,77 +503,6 @@ class MilvusStore:
 
         return self._run(_query_all)
 
-    def hybrid_retrieve(
-        self,
-        dense_embedding: list[float],
-        query: str,
-        top_k: int = 5,
-        rrf_k: int = 60,
-        filter_expr: str = "",
-        timeout: float | None = None,
-    ) -> list[dict]:
-        output_fields = RETRIEVAL_OUTPUT_FIELDS
-        try:
-            dense_search = AnnSearchRequest(
-                data=[dense_embedding],
-                anns_field="dense_embedding",
-                param={"metric_type": "IP", "params": {"ef": 64}},
-                limit=top_k * 2,
-                expr=filter_expr,
-            )
-            sparse_search = AnnSearchRequest(
-                data=[query],
-                anns_field="sparse_embedding",
-                param={"metric_type": "BM25", "params": {"drop_ratio_search": 0.2}},
-                limit=top_k * 2,
-                expr=filter_expr,
-            )
-            reranker = RRFRanker(k=rrf_k)
-        except Exception as exc:
-            if _is_hybrid_capability_error(exc):
-                raise HybridRetrievalUnsupported from exc
-            raise
-
-        def _search(client: MilvusClient):
-            return client.hybrid_search(
-                collection_name=self.collection_name,
-                reqs=[dense_search, sparse_search],
-                ranker=reranker,
-                limit=top_k,
-                output_fields=output_fields,
-                timeout=timeout,
-            )
-
-        try:
-            results = self._run(_search)
-        except Exception as exc:
-            if _is_hybrid_capability_error(exc):
-                raise HybridRetrievalUnsupported from exc
-            raise
-        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
-
-    def dense_retrieve(
-        self,
-        dense_embedding: list[float],
-        top_k: int = 5,
-        filter_expr: str = "",
-        timeout: float | None = None,
-    ) -> list[dict]:
-        def _search(client: MilvusClient):
-            return client.search(
-                collection_name=self.collection_name,
-                data=[dense_embedding],
-                anns_field="dense_embedding",
-                search_params={"metric_type": "IP", "params": {"ef": 64}},
-                limit=top_k,
-                output_fields=RETRIEVAL_OUTPUT_FIELDS,
-                filter=filter_expr,
-                timeout=timeout,
-            )
-
-        results = self._run(_search)
-        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
-
     def query_version_chunk_ids(
         self,
         *,
@@ -643,9 +645,6 @@ class MilvusStore:
                 collection_name=self.collection_name, filter=filter_expr
             )
         )
-
-    def has_collection(self) -> bool:
-        return self._run(lambda client: client.has_collection(self.collection_name))
 
     def drop_collection(self) -> None:
         def _drop(client: MilvusClient) -> None:

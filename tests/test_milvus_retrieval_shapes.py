@@ -2,6 +2,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from pymilvus.exceptions import ParamError
 
@@ -18,17 +19,10 @@ SPEC.loader.exec_module(milvus)
 
 class MilvusRetrievalShapeTests(unittest.TestCase):
     def _store(self, response):
-        store = milvus.MilvusStore(
-            milvus.MilvusSettings(
-                host="localhost",
-                port="19530",
-                collection_name="test_collection",
-                uri="http://localhost:19530",
-                timeout=1.0,
-            )
-        )
-        store._run = lambda operation: response
-        return store
+        client = Mock()
+        client.hybrid_search.return_value = response
+        client.search.return_value = response
+        return milvus.MilvusSearch(client, "test_collection")
 
     def _hybrid(self, store):
         return store.hybrid_retrieve(
@@ -172,10 +166,9 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
     def test_generic_param_error_is_not_misclassified_as_hybrid_capability(self):
         store = self._store([[]])
 
-        def fail(_operation):
-            raise ParamError(message="invalid request parameters")
-
-        store._run = fail
+        store.client.hybrid_search.side_effect = ParamError(
+            message="invalid request parameters"
+        )
         with self.assertRaises(ParamError):
             self._hybrid(store)
         self.assertFalse(

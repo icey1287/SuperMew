@@ -1,7 +1,10 @@
-from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import pytest
 
+from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
+from backend.indexing import milvus_client
 from backend.providers import ProviderCode, ProviderError, ProviderExecutor
 from test_rag_latency_guards import load_utils
 
@@ -74,6 +77,9 @@ class TargetStore:
         self.hybrid_calls = []
         self.dense_calls = []
 
+    def search_session(self):
+        return nullcontext(self)
+
     def has_collection(self):
         self.has_calls += 1
         return self.exists
@@ -138,6 +144,35 @@ def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
     assert store.hybrid_calls[0]["filter_expr"] == target.filter_expr
     assert result["meta"]["retrieval_index_id"] == "manifest-fingerprint"
     assert result["meta"]["retrieval_target_count"] == 1
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_one_client_per_target_including_collection_check_and_dense_fallback(fallback):
+    utils = _utils()
+    utils._milvus_manager = milvus_client.MilvusStore()
+    with patch.object(milvus_client, "MilvusClient") as connect:
+        client = connect.return_value
+        client.has_collection.return_value = True
+        if fallback:
+            client.hybrid_search.side_effect = milvus_client.FunctionsTypeException(
+                message="BM25 unavailable"
+            )
+        client.hybrid_search.return_value = [[]]
+        client.search.return_value = [[]]
+        result = utils.retrieve_documents(
+            "question",
+            tenant_id="tenant-a",
+            retrieval_snapshot=_snapshot(_target("catalog_v1")),
+        )
+
+    connect.assert_called_once()
+    client.has_collection.assert_called_once_with("catalog_v1")
+    client.hybrid_search.assert_called_once()
+    assert client.search.call_count == int(fallback)
+    client.close.assert_called_once()
+    assert result["meta"]["retrieval_mode"] == (
+        "dense_fallback" if fallback else "hybrid"
+    )
 
 
 def test_pre_resolved_snapshot_skips_catalog_resolution():
