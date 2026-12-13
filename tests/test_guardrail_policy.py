@@ -219,11 +219,11 @@ def test_run_bound_approval_satisfies_descriptor_gate() -> None:
 def test_high_risk_groups_are_denied_by_default(tool_group: str) -> None:
     result = ToolGuardrail().evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_operation",
+            active_skill="file-manager",
+            tool_name="untrusted_operation",
             tool_group=tool_group,
             network_policy="none",
-            resource_scope="code-execution",
+            resource_scope="thread-write",
         )
     )
 
@@ -249,8 +249,8 @@ def test_file_write_requires_approval_by_default() -> None:
 def test_descriptor_approval_cannot_widen_a_hard_denied_tool_group() -> None:
     result = ToolGuardrail().evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_shell",
+            active_skill="file-manager",
+            tool_name="untrusted_shell",
             tool_group="shell",
             network_policy="none",
             resource_scope="process",
@@ -262,13 +262,13 @@ def test_descriptor_approval_cannot_widen_a_hard_denied_tool_group() -> None:
     assert result.reason_code is GuardrailReasonCode.HIGH_RISK_TOOL_DENIED
 
 
-def test_sandbox_execution_requires_a_run_bound_approval() -> None:
+def test_custom_tool_requires_a_run_bound_approval() -> None:
     request = _request(
-        active_skill="sandbox",
-        tool_name="sandbox_execute",
-        tool_group="sandbox-execution",
+        active_skill="file-manager",
+        tool_name="export_report",
+        tool_group="file-write",
         network_policy="none",
-        resource_scope="code-execution",
+        resource_scope="thread-write",
         descriptor_requires_approval=True,
     )
 
@@ -394,8 +394,8 @@ def test_policy_provider_cannot_widen_a_deterministic_denial() -> None:
     provider = PermissiveProvider()
     result = ToolGuardrail(provider=provider).evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_shell",
+            active_skill="file-manager",
+            tool_name="untrusted_shell",
             tool_group="shell",
             network_policy="none",
             resource_scope="process",

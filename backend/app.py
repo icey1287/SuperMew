@@ -29,11 +29,6 @@ from backend.rate_limits.http import RateLimitMiddleware
 from backend.rate_limits.runtime import build_rate_limiter
 from backend.runs.agent_executor import run_agent_executor
 from backend.runs.cancellation import cancellation_registry
-from backend.sandbox import (
-    build_sandbox_runtime,
-    clear_sandbox_runtime,
-    install_sandbox_runtime,
-)
 from backend.security.headers import SecurityHeadersMiddleware
 
 FRONTEND_DIR = PROJECT_ROOT / "frontend" / "dist"
@@ -48,9 +43,6 @@ def create_app() -> FastAPI:
         provider_started = False
         capability_runtime = None
         capability_applied = False
-        sandbox_start_attempted = False
-        sandbox_runtime = None
-        sandbox_installed = False
         executor_start_attempted = False
         stop_event: asyncio.Event | None = None
         publisher_task: asyncio.Task | None = None
@@ -70,11 +62,6 @@ def create_app() -> FastAPI:
                 capability_runtime,
             )
             capability_applied = True
-            sandbox_runtime = build_sandbox_runtime(settings.sandbox)
-            sandbox_start_attempted = True
-            await asyncio.to_thread(sandbox_runtime.start)
-            install_sandbox_runtime(sandbox_runtime)
-            sandbox_installed = True
             executor_start_attempted = True
             await run_agent_executor.start()
             stop_event = asyncio.Event()
@@ -121,16 +108,6 @@ def create_app() -> FastAPI:
                         await closer()
                     except BaseException as exc:
                         cleanup_errors.append(exc)
-            if sandbox_installed:
-                try:
-                    clear_sandbox_runtime(sandbox_runtime)
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
-            if sandbox_start_attempted and sandbox_runtime is not None:
-                try:
-                    await asyncio.to_thread(sandbox_runtime.close)
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
             if capability_applied:
                 try:
                     await asyncio.to_thread(capability_control_service.close_runtime)

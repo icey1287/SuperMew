@@ -93,7 +93,7 @@ class SkillToolScope:
 _DEFAULT_HIGH_RISK_DENY_GROUPS = frozenset(
     {"shell", "code", "process", "network-private", "high-risk"}
 )
-_DEFAULT_APPROVAL_GROUPS = frozenset({"file-write", "sandbox-execution"})
+_DEFAULT_APPROVAL_GROUPS = frozenset({"file-write"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +114,6 @@ class GuardrailPolicy:
             "thread-read",
             "thread-write",
             "process",
-            "code-execution",
         }
     )
     known_tool_groups: frozenset[str] = frozenset(
@@ -127,7 +126,6 @@ class GuardrailPolicy:
             "shell",
             "code",
             "file-write",
-            "sandbox-execution",
             "process",
             "network-private",
             "high-risk",
@@ -145,10 +143,6 @@ class GuardrailPolicy:
         SkillToolScope(
             "web-research",
             allowed_tools=frozenset({"web_fetch", "web_search"}),
-        ),
-        SkillToolScope(
-            "sandbox",
-            allowed_tools=frozenset({"sandbox_execute"}),
         ),
         SkillToolScope(
             "file-manager",

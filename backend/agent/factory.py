@@ -34,7 +34,6 @@ from backend.skills import (
 from backend.tools.catalog import configured_secret_names, tool_registry
 from backend.tools.control import make_control_tool_overrides
 from backend.tools.registry import ToolAccess, ToolRegistry
-from backend.tools.sandbox import make_sandbox_execute
 
 
 if TYPE_CHECKING:
@@ -340,8 +339,6 @@ class AgentRuntimeFactory:
         overrides = dict(tool_overrides or {})
         for name, adapter in make_control_tool_overrides(holder).items():
             overrides.setdefault(name, adapter)
-        if "sandbox_execute" in self.tools.names:
-            overrides.setdefault("sandbox_execute", make_sandbox_execute(context))
         tool_session = self.tools.bind(
             request_context,
             access,

@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.core.settings import SandboxSettings, get_settings
+from backend.core.settings import get_settings
 from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.runtime import ProviderRuntime
 
@@ -196,13 +196,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 events.append("runs.close")
 
-        class SandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-
-            def close(self):
-                events.append("sandbox.close")
-
         class Publisher:
             async def run(self, stop_event):
                 events.append("publisher.run")
@@ -226,7 +219,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ),
             sql_assistant=SimpleNamespace(enabled=True),
             web_research=SimpleNamespace(enabled=True),
-            sandbox=SimpleNamespace(enabled=True),
             validate_startup=lambda: events.append("settings.validate"),
         )
 
@@ -253,21 +245,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 _CapabilityControl(runtime),
             ),
             patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=SandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-            patch.object(
-                app_module,
-                "clear_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.clear"),
-            ),
             patch.object(app_module, "run_agent_executor", Executor()),
             patch.object(app_module, "default_publisher", Publisher()),
             patch.object(app_module, "cancellation_registry", Cancellation()),
@@ -289,20 +266,10 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertLess(
                     events.index("web.install"),
-                    events.index("sandbox.start"),
-                )
-                self.assertLess(
-                    events.index("sandbox.start"),
-                    events.index("sandbox.install"),
-                )
-                self.assertLess(
-                    events.index("sandbox.install"),
                     events.index("runs.start"),
                 )
 
-        self.assertLess(events.index("runs.close"), events.index("sandbox.clear"))
-        self.assertLess(events.index("sandbox.clear"), events.index("sandbox.close"))
-        self.assertLess(events.index("sandbox.close"), events.index("web.clear"))
+        self.assertLess(events.index("runs.close"), events.index("web.clear"))
         self.assertLess(events.index("web.clear"), events.index("web.close"))
         self.assertLess(events.index("web.close"), events.index("sql.close"))
         self.assertLess(events.index("sql.close"), events.index("provider.close"))
@@ -332,19 +299,11 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 events.append("runs.close")
 
-        class SandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-
-            def close(self):
-                events.append("sandbox.close")
-
         settings = SimpleNamespace(
             security=SimpleNamespace(
                 cors_origins=["http://localhost:5173"],
                 cors_allow_credentials=True,
             ),
-            sandbox=SimpleNamespace(enabled=True),
             validate_startup=lambda: None,
         )
         runtime = _CapabilityRuntime(settings, start=lambda: None, close=lambda: None)
@@ -363,21 +322,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 _CapabilityControl(runtime),
             ),
             patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=SandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-            patch.object(
-                app_module,
-                "clear_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.clear"),
-            ),
             patch.object(app_module, "run_agent_executor", FailingExecutor()),
         ):
             app = app_module.create_app()
@@ -388,12 +332,8 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [
                 "provider.start",
-                "sandbox.start",
-                "sandbox.install",
                 "runs.start",
                 "runs.close",
-                "sandbox.clear",
-                "sandbox.close",
                 "provider.close",
             ],
             events,
@@ -511,90 +451,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             events,
         )
 
-    async def test_partial_sandbox_start_closes_all_started_runtimes_in_reverse_order(
-        self,
-    ):
-        import backend.app as app_module
-
-        events: list[str] = []
-
-        class Provider:
-            async def start(self):
-                events.append("provider.start")
-
-            async def aclose(self):
-                events.append("provider.close")
-
-        class FailingSandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-                raise RuntimeError("sandbox startup failed")
-
-            def close(self):
-                events.append("sandbox.close")
-
-        settings = SimpleNamespace(
-            security=SimpleNamespace(
-                cors_origins=["http://localhost:5173"],
-                cors_allow_credentials=True,
-            ),
-            sql_assistant=SimpleNamespace(enabled=True),
-            web_research=SimpleNamespace(enabled=True),
-            sandbox=SimpleNamespace(enabled=True),
-            validate_startup=lambda: None,
-        )
-        runtime = _CapabilityRuntime(
-            settings,
-            start=lambda: events.extend(["sql.start", "web.start", "web.install"]),
-            close=lambda: events.extend(["web.clear", "web.close", "sql.close"]),
-        )
-
-        with (
-            patch.object(app_module, "get_settings", return_value=settings),
-            patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
-                "capability_control_service",
-                _CapabilityControl(runtime),
-            ),
-            patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=FailingSandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-        ):
-            app = app_module.create_app()
-            with self.assertRaisesRegex(RuntimeError, "sandbox startup failed"):
-                async with app.router.lifespan_context(app):
-                    self.fail("lifespan should not yield after failed Sandbox startup")
-
-        self.assertEqual(
-            [
-                "provider.start",
-                "sql.start",
-                "web.start",
-                "web.install",
-                "sandbox.start",
-                "sandbox.close",
-                "web.clear",
-                "web.close",
-                "sql.close",
-                "provider.close",
-            ],
-            events,
-        )
-
     async def test_shutdown_continues_after_one_adapter_close_fails(self):
         import backend.app as app_module
 
@@ -634,7 +490,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 cors_origins=["http://localhost:5173"],
                 cors_allow_credentials=True,
             ),
-            sandbox=SandboxSettings(_env_file=None, SANDBOX_ENABLED=False),
             validate_startup=lambda: None,
         )
         runtime = _CapabilityRuntime(settings, start=lambda: None, close=lambda: None)

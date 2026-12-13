@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 import backend.api.routes.runs as routes
-from backend.tools.catalog import build_default_tool_registry
+from tests.support import registry_with_approval_tool
 from backend.core.errors import AppError, ErrorCode
 from backend.schemas.runs import RunCreateRequest
 
@@ -15,13 +15,13 @@ def capability_runtime(monkeypatch):
     monkeypatch.setattr(
         routes,
         "capability_control_service",
-        SimpleNamespace(tools=build_default_tool_registry()),
+        SimpleNamespace(tools=registry_with_approval_tool()),
     )
 
 
 def _request(*approved_tools: str) -> RunCreateRequest:
     return RunCreateRequest(
-        message="run code",
+        message="export report",
         idempotency_key="request-1",
         approved_tools=approved_tools,
     )
@@ -37,7 +37,7 @@ async def test_non_admin_cannot_self_approve_a_high_risk_tool() -> None:
             await routes._reserve_run(
                 user=user,
                 thread_id="thread-1",
-                request=_request("sandbox_execute"),
+                request=_request("export_report"),
             )
 
     assert raised.value.code is ErrorCode.POLICY_DENIED
@@ -45,7 +45,7 @@ async def test_non_admin_cannot_self_approve_a_high_risk_tool() -> None:
 
 
 @pytest.mark.asyncio
-async def test_admin_can_persist_an_explicit_sandbox_approval() -> None:
+async def test_admin_can_persist_an_explicit_report_approval() -> None:
     user = SimpleNamespace(username="admin", role="admin")
     reservation = SimpleNamespace(
         run=SimpleNamespace(id="run-1", supersedes_run_id=None)
@@ -67,13 +67,11 @@ async def test_admin_can_persist_an_explicit_sandbox_approval() -> None:
         result = await routes._reserve_run(
             user=user,
             thread_id="thread-1",
-            request=_request("sandbox_execute"),
+            request=_request("export_report"),
         )
 
     assert result is reservation
-    assert create_run.call_args.kwargs["approved_tools"] == frozenset(
-        {"sandbox_execute"}
-    )
+    assert create_run.call_args.kwargs["approved_tools"] == frozenset({"export_report"})
     assert create_run.call_args.kwargs["tenant_id"] == "default"
     spawn_once.assert_awaited_once_with(username="admin", run_id="run-1")
 
@@ -94,6 +92,6 @@ async def test_admin_cannot_mark_a_low_risk_tool_as_approved() -> None:
 
 def test_approval_request_contract_rejects_duplicates_and_invalid_names() -> None:
     with pytest.raises(ValidationError):
-        _request("sandbox_execute", "sandbox_execute")
+        _request("export_report", "export_report")
     with pytest.raises(ValidationError):
-        _request("../sandbox_execute")
+        _request("../export_report")

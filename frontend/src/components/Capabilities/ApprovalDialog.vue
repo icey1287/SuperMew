@@ -134,7 +134,6 @@ const scopeLabel = (scope: string) => {
     none: '无额外资源',
     'public-web': '公开网页',
     'private-data-read': '私有数据只读',
-    'code-execution': '隔离代码执行',
     'knowledge-read': '知识库只读',
   };
   return labels[scope] || scope;

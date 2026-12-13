@@ -40,8 +40,6 @@ export interface CapabilityCatalogResponse {
 
 export type CapabilityAvailabilityFilter = 'all' | 'available' | 'unavailable';
 
-export type SandboxLanguage = 'python' | 'sh';
-
 export interface CapabilityApprovalDraft {
   skillName: string;
   toolNames: string[];

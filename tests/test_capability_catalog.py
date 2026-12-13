@@ -95,12 +95,12 @@ def _catalog(
     )
     tools.register(
         _descriptor(
-            "sandbox_execute",
-            group="sandbox-execution",
+            "export_report",
+            group="file-write",
             required_roles=frozenset({"admin"}),
-            required_secrets=frozenset({"SANDBOX_RUNTIME"}),
+            required_secrets=frozenset({"REPORT_TOKEN"}),
             requires_approval=True,
-            resource_scope="code-execution",
+            resource_scope="thread-write",
             idempotent=False,
         ),
         lambda _context: None,
@@ -119,11 +119,11 @@ def _catalog(
     )
     _write_skill(
         root,
-        name="sandbox",
-        description="Run isolated code.",
-        tool_names=("sandbox_execute",),
+        name="report",
+        description="Export a report.",
+        tool_names=("export_report",),
         required_roles=("admin",),
-        required_secrets=("SANDBOX_RUNTIME",),
+        required_secrets=("REPORT_TOKEN",),
     )
     skills = SkillRegistry.load(root, tools.names)
     return CapabilityCatalog(
@@ -150,7 +150,7 @@ def test_snapshot_projects_role_and_configuration_without_secret_material(
 ) -> None:
     catalog = _catalog(
         tmp_path,
-        secrets=frozenset({"WEB_RESEARCH_RUNTIME", "SANDBOX_RUNTIME"}),
+        secrets=frozenset({"WEB_RESEARCH_RUNTIME", "REPORT_TOKEN"}),
     )
 
     snapshot = catalog.snapshot(role="user")
@@ -160,14 +160,14 @@ def test_snapshot_projects_role_and_configuration_without_secret_material(
     assert snapshot.schema_version == 1
     assert len(snapshot.catalog_hash) == 64
     assert skills["web-research"].available is True
-    assert skills["sandbox"].available is False
-    assert skills["sandbox"].availability_reason == "permission_required"
-    assert skills["sandbox"].approval_tools == ("sandbox_execute",)
-    assert skills["sandbox"].network_policies == ("none",)
-    assert skills["sandbox"].resource_scopes == ("code-execution",)
-    assert tools["sandbox_execute"].available is False
-    assert tools["sandbox_execute"].requires_approval is True
-    assert tools["sandbox_execute"].availability_reason == "permission_required"
+    assert skills["report"].available is False
+    assert skills["report"].availability_reason == "permission_required"
+    assert skills["report"].approval_tools == ("export_report",)
+    assert skills["report"].network_policies == ("none",)
+    assert skills["report"].resource_scopes == ("thread-write",)
+    assert tools["export_report"].available is False
+    assert tools["export_report"].requires_approval is True
+    assert tools["export_report"].availability_reason == "permission_required"
 
     forbidden = {
         "required_secrets",
@@ -179,28 +179,26 @@ def test_snapshot_projects_role_and_configuration_without_secret_material(
     }
     assert _keys(asdict(snapshot)).isdisjoint(forbidden)
     assert "WEB_RESEARCH_RUNTIME" not in str(asdict(snapshot))
-    assert "SANDBOX_RUNTIME" not in str(asdict(snapshot))
+    assert "REPORT_TOKEN" not in str(asdict(snapshot))
     assert "private instructions" not in str(asdict(snapshot))
 
 
 def test_approval_only_tool_is_available_before_run_preapproval(tmp_path: Path) -> None:
     catalog = _catalog(
         tmp_path,
-        secrets=frozenset({"WEB_RESEARCH_RUNTIME", "SANDBOX_RUNTIME"}),
+        secrets=frozenset({"WEB_RESEARCH_RUNTIME", "REPORT_TOKEN"}),
     )
 
     snapshot = catalog.snapshot(role="admin")
-    sandbox_skill = next(item for item in snapshot.skills if item.name == "sandbox")
-    sandbox_tool = next(
-        item for item in snapshot.tools if item.name == "sandbox_execute"
-    )
+    report_skill = next(item for item in snapshot.skills if item.name == "report")
+    report_tool = next(item for item in snapshot.tools if item.name == "export_report")
 
-    assert sandbox_skill.available is True
-    assert sandbox_skill.availability_reason is None
-    assert sandbox_skill.approval_tools == ("sandbox_execute",)
-    assert sandbox_tool.available is True
-    assert sandbox_tool.availability_reason is None
-    assert sandbox_tool.requires_approval is True
+    assert report_skill.available is True
+    assert report_skill.availability_reason is None
+    assert report_skill.approval_tools == ("export_report",)
+    assert report_tool.available is True
+    assert report_tool.availability_reason is None
+    assert report_tool.requires_approval is True
 
 
 def test_missing_runtime_configuration_is_a_stable_unavailable_reason(
@@ -212,13 +210,11 @@ def test_missing_runtime_configuration_is_a_stable_unavailable_reason(
     )
 
     snapshot = catalog.snapshot(role="admin")
-    sandbox_skill = next(item for item in snapshot.skills if item.name == "sandbox")
-    sandbox_tool = next(
-        item for item in snapshot.tools if item.name == "sandbox_execute"
-    )
+    report_skill = next(item for item in snapshot.skills if item.name == "report")
+    report_tool = next(item for item in snapshot.tools if item.name == "export_report")
 
-    assert sandbox_skill.availability_reason == "not_configured"
-    assert sandbox_tool.availability_reason == "not_configured"
+    assert report_skill.availability_reason == "not_configured"
+    assert report_tool.availability_reason == "not_configured"
 
 
 def test_secret_provider_failures_are_not_silently_downgraded(tmp_path: Path) -> None:

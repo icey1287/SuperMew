@@ -117,13 +117,13 @@ class RunReservationTests(unittest.TestCase):
             "hello",
             tenant_id="tenant-a",
             channel="run",
-            approved_tools=frozenset({"sandbox_execute"}),
+            approved_tools=frozenset({"export_report"}),
         )
         other_channel = hash_run_request(
             "hello",
             tenant_id="tenant-a",
             channel="worker",
-            approved_tools=frozenset({"sandbox_execute"}),
+            approved_tools=frozenset({"export_report"}),
         )
         other_model_catalog = hash_run_request(
             "hello",

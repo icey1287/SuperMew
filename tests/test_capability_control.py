@@ -76,12 +76,11 @@ def _http_payload(**overrides):
     return payload
 
 
-def test_defaults_seed_four_editable_skills_and_keyless_web(capability_control):
+def test_defaults_seed_editable_skills_and_keyless_web(capability_control):
     state = capability_control.control_plane()
 
     assert {item.name for item in state["skills"]} == {
         "knowledge-base",
-        "sandbox",
         "sql-assistant",
         "web-research",
     }

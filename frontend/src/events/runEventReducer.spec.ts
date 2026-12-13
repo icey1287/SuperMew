@@ -319,14 +319,14 @@ describe('run event reducer', () => {
     state = applyRunEvent(
       state,
       event(1, 'tool.started', {
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
       })
     );
     state = applyRunEvent(
       state,
       event(2, 'tool.completed', {
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
         duration_ms: 245,
         result_size: 512,
@@ -343,7 +343,7 @@ describe('run event reducer', () => {
         uri: '/api/artifacts/art_result_1',
         size_bytes: 512,
         sha256: 'a'.repeat(64),
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
       })
     );
@@ -351,7 +351,7 @@ describe('run event reducer', () => {
     expect(state.timeline[0]).toMatchObject({
       id: 'tool:call_1',
       status: 'completed',
-      toolName: 'sandbox_execute',
+      toolName: 'export_report',
       durationMs: 245,
       resultSize: 512,
       guardrailDecision: 'ALLOW',

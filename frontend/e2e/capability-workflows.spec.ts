@@ -32,9 +32,9 @@ function capabilityCatalog(role: 'user' | 'admin') {
       idempotent: true,
     },
     {
-      name: 'sandbox_execute',
-      description: 'Execute code in the isolated Sandbox.',
-      group: 'sandbox-execution',
+      name: 'export_report',
+      description: 'Export a report.',
+      group: 'file-write',
       version: '1.0.0',
       exposure: 'deferred',
       available: isAdmin,
@@ -42,7 +42,7 @@ function capabilityCatalog(role: 'user' | 'admin') {
       required_roles: ['admin'],
       requires_approval: true,
       network_policy: 'none',
-      resource_scope: 'code-execution',
+      resource_scope: 'thread-write',
       idempotent: false,
     },
   ];
@@ -104,17 +104,17 @@ function capabilityCatalog(role: 'user' | 'admin') {
         resource_scopes: ['private-data-read'],
       },
       {
-        name: 'sandbox',
+        name: 'report',
         version: '1.0.0',
-        description: 'Execute approved code in an isolated workspace.',
-        activation: '/sandbox',
+        description: '报表导出，生成可下载的报表。',
+        activation: '/report',
         available: isAdmin,
         availability_reason: isAdmin ? null : 'permission_required',
         required_roles: ['admin'],
-        tool_names: ['sandbox_execute'],
-        approval_tools: ['sandbox_execute'],
+        tool_names: ['export_report'],
+        approval_tools: ['export_report'],
         network_policies: ['none'],
-        resource_scopes: ['code-execution'],
+        resource_scopes: ['thread-write'],
       },
     ],
     tools,
@@ -307,12 +307,12 @@ test('discovers Skills, enters Web Research, and renders Tool timeline plus Arti
   });
 });
 
-test('opens the command palette and binds Sandbox approval to the created Run', async ({
+test('opens the command palette and binds custom Tool approval to the created Run', async ({
   page,
 }) => {
   await mockAuthenticatedShell(page, 'admin');
   let createRequest: Record<string, unknown> | null = null;
-  const runId = 'run_sandbox_product';
+  const runId = 'run_report_product';
 
   await page.route('**/v1/threads/*/runs/stream', async (route) => {
     createRequest = route.request().postDataJSON();
@@ -327,18 +327,18 @@ test('opens the command palette and binds Sandbox approval to the created Run', 
       body: sseBody(runId, threadId, [
         ['run.created', { status: 'queued', user_message_id: 301, assistant_message_id: 302 }],
         ['run.started', {}],
-        ['tool.started', { tool_name: 'sandbox_execute', tool_call_id: 'call_sandbox' }],
+        ['tool.started', { tool_name: 'export_report', tool_call_id: 'call_report' }],
         [
           'tool.completed',
           {
-            tool_name: 'sandbox_execute',
-            tool_call_id: 'call_sandbox',
+            tool_name: 'export_report',
+            tool_call_id: 'call_report',
             duration_ms: 80,
             guardrail_decision: 'ALLOW',
             reason_code: 'ALLOWED',
           },
         ],
-        ['message.completed', { content: 'Sandbox 输出：42', status: 'completed' }],
+        ['message.completed', { content: '报表已导出', status: 'completed' }],
         ['run.completed', {}],
       ]),
     });
@@ -348,25 +348,23 @@ test('opens the command palette and binds Sandbox approval to the created Run', 
   await page.keyboard.press('Control+K');
   const palette = page.getByRole('dialog', { name: '能力命令面板' });
   await expect(palette).toBeVisible();
-  await palette.getByRole('combobox').fill('代码沙盒');
-  await palette.getByRole('option', { name: /代码沙盒/ }).click();
+  await palette.getByRole('combobox').fill('报表导出');
+  await palette.getByRole('option', { name: /报表导出/ }).click();
 
-  const input = page.getByPlaceholder(/输入要在隔离环境中执行的代码/);
-  await input.fill('print(6 * 7)');
+  const input = page.getByPlaceholder(/和喵喵说点什么/);
+  await input.fill('导出月报');
   await page.getByRole('button', { name: '发送消息' }).click();
 
   const approval = page.getByRole('dialog', { name: '确认高风险工具授权' });
   await expect(approval).toBeVisible();
-  await expect(approval.getByText('sandbox_execute')).toBeVisible();
+  await expect(approval.getByText('export_report')).toBeVisible();
   await expect(approval.getByText(/仅用于当前对话中即将发起的一次任务/)).toBeVisible();
   expect(createRequest).toBeNull();
 
   await approval.getByRole('button', { name: '确认并发送' }).click();
-  await expect(page.getByText('Sandbox 输出：42')).toBeVisible();
-  expect(createRequest).toMatchObject({ approved_tools: ['sandbox_execute'] });
-  expect(String(createRequest?.message)).toContain('/sandbox\n');
-  expect(String(createRequest?.message)).toContain('"language": "python"');
-  expect(String(createRequest?.message)).toContain('"source": "print(6 * 7)"');
+  await expect(page.getByText('报表已导出')).toBeVisible();
+  expect(createRequest).toMatchObject({ approved_tools: ['export_report'] });
+  expect(createRequest?.message).toBe('/report\n导出月报');
 });
 
 test('shows a live Tool in the desktop knowledge panel before message output', async ({ page }) => {

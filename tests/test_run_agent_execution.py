@@ -630,11 +630,11 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-approved-tool",
-            message="运行隔离代码",
+            message="导出报表",
             idempotency_key="approved-tool-request",
             tenant_id="tenant-a",
             channel="run",
-            approved_tools=frozenset({"sandbox_execute"}),
+            approved_tools=frozenset({"export_report"}),
         )
 
         task = await self.executor.spawn_once(
@@ -652,7 +652,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("run", create_kwargs["channel"])
         self.assertTrue(
             grant.allows(
-                "sandbox_execute",
+                "export_report",
                 user_id="alice",
                 tenant_id="tenant-a",
                 thread_id="thread-approved-tool",
@@ -663,7 +663,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             run = db.query(Run).filter(Run.id == reservation.run.id).one()
             self.assertEqual("tenant-a", run.tenant_id)
             self.assertEqual("run", run.channel)
-            self.assertEqual(["sandbox_execute"], run.approved_tools_json)
+            self.assertEqual(["export_report"], run.approved_tools_json)
 
     async def test_provider_failure_keeps_typed_code_and_redacted_terminal_payload(
         self,

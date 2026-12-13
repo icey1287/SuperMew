@@ -356,7 +356,6 @@ const selectSkill = (skillName: string | null) => {
 const toolIcon = (group: string) => {
   if (group.includes('web')) return 'fa-solid fa-globe';
   if (group === 'sql') return 'fa-solid fa-database';
-  if (group.includes('sandbox')) return 'fa-solid fa-terminal';
   if (group === 'knowledge') return 'fa-regular fa-bookmark';
   return 'fa-solid fa-screwdriver-wrench';
 };
@@ -387,7 +386,6 @@ const scopeLabel = (scope: string) => {
     none: '无额外资源',
     'public-web': '公开网页',
     'private-data-read': '私有数据只读',
-    'code-execution': '隔离代码执行',
     'knowledge-read': '知识库只读',
   };
   return labels[scope] || scope;

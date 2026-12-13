@@ -455,7 +455,6 @@ class CapabilityControlService:
             registry = build_default_tool_registry(
                 sql_assistant_settings=sql_settings,
                 web_research_settings=web_settings,
-                sandbox_settings=runtime_settings.sandbox,
                 sql_runtime=sql_runtime,
                 web_runtime=web_runtime,
                 freeze=False,
@@ -522,7 +521,6 @@ class CapabilityControlService:
             configured_secret_names,
             sql_assistant_settings=settings.sql_assistant,
             web_research_settings=settings.web_research,
-            sandbox_settings=settings.sandbox,
             additional_secret_names=skill_secret_names,
         )
         factory = AgentRuntimeFactory(

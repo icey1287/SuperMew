@@ -14,15 +14,10 @@ from backend.core.settings import (
     SkillSettings,
     AgentSettings,
     RunSettings,
-    SandboxSettings,
 )
 from backend.guardrails import RunToolApprovalGrant
 from backend.skills import SkillRegistry
-from backend.tools.catalog import build_default_tool_registry
-from tests.support import TEST_MODEL_SNAPSHOT
-
-
-_IMAGE = "sha256:" + ("a" * 64)
+from tests.support import TEST_MODEL_SNAPSHOT, registry_with_approval_tool
 
 
 class _Models:
@@ -32,12 +27,7 @@ class _Models:
 
 
 def _factory() -> AgentRuntimeFactory:
-    sandbox = SandboxSettings(
-        _env_file=None,
-        SANDBOX_ENABLED=True,
-        SANDBOX_DOCKER_IMAGE=_IMAGE,
-    )
-    registry = build_default_tool_registry(sandbox_settings=sandbox)
+    registry = registry_with_approval_tool()
     root = Path(__file__).resolve().parents[1]
     skills = SkillRegistry.load(root / "skills", registry.names)
     settings = SimpleNamespace(
@@ -52,7 +42,6 @@ def _factory() -> AgentRuntimeFactory:
         agent_builder=lambda **_kwargs: object(),
         tools=registry,
         skills=skills,
-        secret_names_provider=lambda _registry: frozenset({"SANDBOX_RUNTIME"}),
     )
 
 
@@ -62,7 +51,7 @@ def _grant(*, run_id: str = "run-1") -> RunToolApprovalGrant:
         tenant_id="default",
         thread_id="thread-1",
         run_id=run_id,
-        tool_names=frozenset({"sandbox_execute"}),
+        tool_names=frozenset({"export_report"}),
     )
 
 
@@ -73,21 +62,21 @@ def _runtime(*, approval_grant: RunToolApprovalGrant):
         model_snapshot=TEST_MODEL_SNAPSHOT,
         roles=frozenset({"admin"}),
         run_id="run-1",
-        allowed_tools=frozenset({"sandbox_execute"}),
+        allowed_network_policies=frozenset({"restricted", "none"}),
+        allowed_tools=frozenset({"export_report"}),
         approval_grant=approval_grant,
-        routed_skill="sandbox",
         tenant_id="default",
     )
-    runtime.context.tool_session.search("sandbox", limit=1)
+    runtime.context.tool_session.search("export_report", limit=1)
     return context, runtime
 
 
 def _request(context) -> ToolCallRequest:
     return ToolCallRequest(
         tool_call={
-            "name": "sandbox_execute",
-            "args": {"language": "python", "source": "print(1)"},
-            "id": "call-sandbox",
+            "name": "export_report",
+            "args": {"title": "private-title"},
+            "id": "call-report",
             "type": "tool_call",
         },
         tool=None,
@@ -100,21 +89,21 @@ def test_approval_grant_is_names_only_and_bound_to_one_run() -> None:
     grant = _grant()
 
     assert grant.allows(
-        "sandbox_execute",
+        "export_report",
         user_id="admin",
         tenant_id="default",
         thread_id="thread-1",
         run_id="run-1",
     )
     assert not grant.allows(
-        "sandbox_execute",
+        "export_report",
         user_id="admin",
         tenant_id="default",
         thread_id="thread-1",
         run_id="run-2",
     )
     rendered = repr(grant)
-    assert "sandbox_execute" not in rendered
+    assert "export_report" not in rendered
     assert "run-1" not in rendered
 
 
@@ -129,7 +118,7 @@ def test_factory_rejects_a_cross_run_approval_grant() -> None:
             model_snapshot=TEST_MODEL_SNAPSHOT,
             roles=frozenset({"admin"}),
             run_id="run-1",
-            allowed_tools=frozenset({"sandbox_execute"}),
+            allowed_tools=frozenset({"export_report"}),
             approval_grant=_grant(run_id="run-2"),
             tenant_id="default",
         )
@@ -186,7 +175,7 @@ def test_execution_seam_rechecks_grant_and_requires_approval_before_handler() ->
     audit = runtime.context.trace_events[-1]["guardrail_audit"]
     assert audit["decision"] == "REQUIRE_APPROVAL"
     assert audit["reason_code"] == "DESCRIPTOR_APPROVAL_REQUIRED"
-    assert "print(1)" not in str(runtime.context.trace_events)
+    assert "private-title" not in str(runtime.context.trace_events)
 
 
 def test_execution_seam_denial_has_zero_side_effects() -> None:
@@ -226,7 +215,7 @@ def test_registry_denial_audit_marks_guardrail_context_incomplete() -> None:
 
 def test_valid_run_grant_allows_handler_execution() -> None:
     request_context, runtime = _runtime(approval_grant=_grant())
-    response = ToolMessage(content="ok", tool_call_id="call-sandbox")
+    response = ToolMessage(content="ok", tool_call_id="call-report")
     handler = Mock(return_value=response)
     try:
         returned = ToolPolicyMiddleware().wrap_tool_call(

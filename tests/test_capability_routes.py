@@ -26,24 +26,24 @@ class _Catalog:
             catalog_hash="a" * 64,
             skills=(
                 CapabilitySkill(
-                    name="sandbox",
+                    name="report",
                     version="1.0.0",
-                    description="Run isolated code.",
-                    activation="/sandbox",
+                    description="Export a report.",
+                    activation="/report",
                     available=True,
                     availability_reason=None,
                     required_roles=("admin",),
-                    tool_names=("sandbox_execute",),
-                    approval_tools=("sandbox_execute",),
+                    tool_names=("export_report",),
+                    approval_tools=("export_report",),
                     network_policies=("none",),
-                    resource_scopes=("code-execution",),
+                    resource_scopes=("thread-write",),
                 ),
             ),
             tools=(
                 CapabilityTool(
-                    name="sandbox_execute",
-                    description="Execute isolated code.",
-                    group="sandbox-execution",
+                    name="export_report",
+                    description="Export a report.",
+                    group="file-write",
                     version="1.0.0",
                     exposure="deferred",
                     available=True,
@@ -51,7 +51,7 @@ class _Catalog:
                     required_roles=("admin",),
                     requires_approval=True,
                     network_policy="none",
-                    resource_scope="code-execution",
+                    resource_scope="thread-write",
                     idempotent=False,
                 ),
             ),
@@ -177,7 +177,7 @@ def test_capabilities_return_only_the_strict_public_projection() -> None:
         "output_schema",
         "instructions",
         "content_hash",
-        "SANDBOX_RUNTIME",
+        "REPORT_TOKEN",
     ):
         assert forbidden not in rendered
 

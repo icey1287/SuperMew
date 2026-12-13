@@ -40,6 +40,40 @@ def test_retiring_offline_evaluation_preserves_shared_grader(tmp_path):
     engine.dispose()
 
 
+def test_sandbox_retirement_preserves_custom_skills_and_other_tools(tmp_path):
+    url = f"sqlite:///{tmp_path / 'existing.db'}"
+    config = alembic_config(url)
+    command.upgrade(config, "0020_retire_evaluation")
+    engine = create_engine(url)
+    with engine.begin() as db:
+        for name, source, tool in [
+            ("sandbox", "builtin", "sandbox_execute"),
+            ("analysis", "custom", "sandbox_execute"),
+            ("web-research", "builtin", "web_search"),
+        ]:
+            db.execute(
+                text("""
+                INSERT INTO capability_skill_profiles
+                  (name, version, description, instructions, allowed_tools_json, required_roles_json,
+                   required_secrets_json, enabled, source,created_at,updated_at)
+                VALUES (:name, '1.0.0', 'details', 'guide', :tools, '[]','[]',1, :source,
+                        CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+            """),
+                {"name": name, "source": source, "tools": json.dumps([tool])},
+            )
+    command.upgrade(config, "head")
+    with engine.connect() as db:
+        assert db.execute(
+            text(
+                "SELECT name, enabled, instructions FROM capability_skill_profiles ORDER BY name"
+            )
+        ).all() == [
+            ("analysis", 0, "guide"),
+            ("web-research", 1, "guide"),
+        ]
+    engine.dispose()
+
+
 class MigrationTests(unittest.TestCase):
     def test_empty_database_upgrades_to_canonical_schema(self):
         with tempfile.TemporaryDirectory() as directory:

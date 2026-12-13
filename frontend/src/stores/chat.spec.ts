@@ -178,17 +178,17 @@ function installCapabilityCatalog() {
         resource_scopes: ['public-web'],
       },
       {
-        name: 'sandbox',
+        name: 'report',
         version: '1.0.0',
-        description: 'Execute isolated code.',
-        activation: '/sandbox',
+        description: '导出业务报表。',
+        activation: '/report',
         available: true,
         availability_reason: null,
         required_roles: ['admin'],
-        tool_names: ['sandbox_execute'],
-        approval_tools: ['sandbox_execute'],
+        tool_names: ['export_report'],
+        approval_tools: ['export_report'],
         network_policies: ['none'],
-        resource_scopes: ['code-execution'],
+        resource_scopes: ['thread-write'],
       },
     ],
     tools: [],
@@ -213,7 +213,7 @@ function installControlledStreams() {
   });
   vi.mocked(createRunEventStream).mockImplementation(async (options) => {
     const runId =
-      options.threadId === 'thread-2' || options.request.approved_tools?.includes('sandbox_execute')
+      options.threadId === 'thread-2' || options.request.approved_tools?.includes('export_report')
         ? 'run_2'
         : 'run_1';
     const reservation = {
@@ -353,13 +353,12 @@ describe('durable chat projection', () => {
     await sending;
   });
 
-  it('opens a real pre-Run approval flow before sending Sandbox source', async () => {
+  it('opens a real pre-Run approval flow before sending an export request', async () => {
     const streams = installControlledStreams();
     const { chatStore } = setupStores();
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    capabilityStore.setSandboxLanguage('python');
-    chatStore.userInput = 'print(6 * 7)';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '导出月报';
 
     await chatStore.handleSend();
 
@@ -374,8 +373,8 @@ describe('durable chat projection', () => {
       expect.objectContaining({
         threadId: 'thread-1',
         request: expect.objectContaining({
-          message: expect.stringContaining('"source": "print(6 * 7)"'),
-          approved_tools: ['sandbox_execute'],
+          message: '/report\n导出月报',
+          approved_tools: ['export_report'],
         }),
         token: 'test-token',
       })
@@ -392,7 +391,7 @@ describe('durable chat projection', () => {
     await sending;
   });
 
-  it('restores an approved Sandbox draft when Run creation fails before reservation', async () => {
+  it('restores an approved custom Tool draft when Run creation fails before reservation', async () => {
     vi.mocked(createRunEventStream).mockRejectedValue({
       code: 'SERVICE_UNAVAILABLE',
       message: '运行服务暂不可用',
@@ -401,8 +400,8 @@ describe('durable chat projection', () => {
     });
     const { chatStore } = setupStores();
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    chatStore.userInput = 'print("retry")';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '重试导出';
     capabilityStore.openApproval();
     capabilityStore.confirmPendingApproval();
 
@@ -410,12 +409,12 @@ describe('durable chat projection', () => {
       code: 'SERVICE_UNAVAILABLE',
     });
 
-    expect(chatStore.userInput).toBe('print("retry")');
+    expect(chatStore.userInput).toBe('重试导出');
     expect(chatStore.messages).toEqual([]);
     expect(capabilityStore.pendingApprovalDraft?.confirmed).toBe(false);
   });
 
-  it('clears approved Sandbox state when creating the first Thread fails', async () => {
+  it('clears approved custom Tool state when creating the first Thread fails', async () => {
     vi.mocked(createThread).mockRejectedValue({
       code: 'SERVICE_UNAVAILABLE',
       message: 'Thread 服务暂不可用',
@@ -424,15 +423,15 @@ describe('durable chat projection', () => {
     });
     const { chatStore } = setupStores('');
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    chatStore.userInput = 'print("new thread")';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '新报表';
     capabilityStore.openApproval();
     capabilityStore.confirmPendingApproval();
 
     await chatStore.handleSend({ approvalConfirmed: true });
 
     expect(createRunEventStream).not.toHaveBeenCalled();
-    expect(chatStore.userInput).toBe('print("new thread")');
+    expect(chatStore.userInput).toBe('新报表');
     expect(capabilityStore.pendingApprovalDraft?.confirmed).toBe(false);
     expect(alert).toHaveBeenCalledWith('Thread 服务暂不可用');
   });
@@ -679,11 +678,11 @@ describe('durable chat projection', () => {
         event('run-terminal', 'thread-1', 1, 'run.created', { status: 'pending' }),
         event('run-terminal', 'thread-1', 2, 'run.started'),
         event('run-terminal', 'thread-1', 3, 'tool.started', {
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
         }),
         event('run-terminal', 'thread-1', 4, 'tool.completed', {
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
           duration_ms: 20,
           guardrail_decision: 'ALLOW',
@@ -694,7 +693,7 @@ describe('durable chat projection', () => {
           name: 'report.json',
           media_type: 'application/json',
           uri: '/api/artifacts/art_terminal',
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
         }),
         event('run-terminal', 'thread-1', 6, 'message.completed', {

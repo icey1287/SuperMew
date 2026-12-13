@@ -26,12 +26,6 @@ const presentations: Record<string, SkillPresentation> = {
     summary: '对授权数据进行安全的只读分析',
     icon: 'fa-solid fa-database',
   },
-  sandbox: {
-    label: '代码沙盒',
-    compactLabel: '代码沙盒',
-    summary: '在隔离环境中安全执行代码',
-    icon: 'fa-solid fa-terminal',
-  },
   weather: {
     label: '天气查询',
     compactLabel: '天气查询',

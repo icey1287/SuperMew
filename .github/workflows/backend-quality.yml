@@ -18,7 +18,6 @@ env:
   APP_ENV: test
   DATABASE_URL: "sqlite+pysqlite:///:memory:"
   JWT_SECRET_KEY: ci-only-secret-ci-only-secret-ci-only-secret
-  SANDBOX_ENABLED: "false"
 
 jobs:
   backend-quality:
