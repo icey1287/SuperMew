@@ -1,5 +1,6 @@
 from typing import Annotated, Literal, TypedDict, List, Optional
 from collections.abc import Callable
+import logging
 import operator
 import re
 import time
@@ -10,6 +11,8 @@ from langgraph.types import Command, Send, interrupt
 from pydantic import BaseModel, Field
 
 from backend.core.errors import AppError, ErrorCode
+from backend.core.settings import get_settings
+from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
 from backend.model_control import ModelCatalogSnapshot
 from backend.runs.request_context import RunRequestContext
@@ -43,6 +46,7 @@ from backend.providers import (
     ProviderPolicy,
 )
 
+logger = logging.getLogger(__name__)
 _provider_executor = ProviderExecutor()
 _model_policy = ProviderPolicy(max_attempts=2)
 
@@ -572,6 +576,69 @@ def _grade_update(grade: EvidenceGrade, route: str) -> dict:
     }
 
 
+def _fast_evidence_grade(
+    state: RAGState, grader, evidence: EvidencePack, timeout_seconds: float
+) -> EvidenceGrade | None:
+    """只提前接受高置信的完整答案。澄清、改写和拒答都由原评分器决定。"""
+    settings = get_settings().models
+    model = settings.system_one_model.strip()
+    if not model or state.get("hitl_answers") or state.get("rewrite_count"):
+        return None
+    question = state["question"]
+    if re.search(
+        r"它|这个|那个|这些|那些|\b(it|this|that|they|these|those)\b", question, re.I
+    ):
+        return None
+    client = getattr(grader, "root_client", None)
+    if client is None or str(client.base_url).rstrip("/") != settings.base_url.rstrip(
+        "/"
+    ):
+        return None
+
+    run_deadline, cancellation = _provider_runtime()
+    deadline = _provider_deadline(run_deadline, min(1.0, timeout_seconds))
+    context = ProviderCallContext(
+        provider=model,
+        operation=ProviderOperation.MODEL,
+        deadline=deadline,
+        cancellation=cancellation,
+    )
+    try:
+        confidence = _provider_executor.call(
+            lambda: evidence_confidence(
+                client,
+                model=model,
+                question=question,
+                evidence=evidence.text,
+                timeout=deadline - time.monotonic(),
+            ),
+            context=context,
+            policy=ProviderPolicy(max_attempts=1),
+        )
+    except ProviderError as exc:
+        logger.warning("System One 调用失败，交给 Grader，原因 %s", exc.code)
+        ctx = get_rag_runtime_context()
+        if ctx:
+            ctx.emit_rag_warning(
+                code=str(exc.code),
+                stage="system_one",
+                retryable=exc.retryable,
+                fallback_applied=True,
+                attempts=1,
+            )
+        return None
+
+    if confidence < 0.88:
+        return None
+    return EvidenceGrade(
+        relevance="strong",
+        answerability="sufficient",
+        route="answer",
+        confidence=confidence,
+        reason="System One 判断问题明确且证据充分",
+    )
+
+
 def grade_documents_node(state: RAGState) -> RAGState:
     _emit(state, "📊", "正在评估证据质量...")
     docs = state.get("docs") or []
@@ -589,19 +656,23 @@ def grade_documents_node(state: RAGState) -> RAGState:
         )
         question = state["question"]
         grader_evidence = _pack_grader_docs(docs)
-        prompt = EVIDENCE_GRADE_PROMPT.format(
-            question=question,
-            context=grader_evidence.text,
-        )
-        grade = _invoke_structured_model(
-            state,
-            model=grader,
-            role=ModelRole.GRADER,
-            schema=EvidenceGrade,
-            messages=[{"role": "user", "content": prompt}],
-            provider=grader_provider,
-            timeout_seconds=grader_timeout,
-        )
+        grade = _fast_evidence_grade(state, grader, grader_evidence, grader_timeout)
+        if grade is None:
+            prompt = EVIDENCE_GRADE_PROMPT.format(
+                question=question,
+                context=grader_evidence.text,
+            )
+            grade = _invoke_structured_model(
+                state,
+                model=grader,
+                role=ModelRole.GRADER,
+                schema=EvidenceGrade,
+                messages=[{"role": "user", "content": prompt}],
+                provider=grader_provider,
+                timeout_seconds=grader_timeout,
+            )
+        else:
+            _emit(state, "⚡", "System One 已确认问题明确且证据充分")
 
     route = _resolve_route(grade, state)
     grade_update = _grade_update(grade, route)

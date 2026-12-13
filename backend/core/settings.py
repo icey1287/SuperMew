@@ -46,6 +46,7 @@ class ModelSettings(_EnvSettings):
     answer_model: str = Field(default="", validation_alias="MODEL")
     fast_model: str = Field(default="", validation_alias="FAST_MODEL")
     grade_model: str = Field(default="", validation_alias="GRADE_MODEL")
+    system_one_model: str = Field(default="", validation_alias="SYSTEM_ONE_MODEL")
     timeout_seconds: float = Field(
         default=30.0,
         gt=0,
