@@ -142,7 +142,7 @@ class ParentChunkStore:
 
         db = SessionLocal()
         upserted = 0
-        cache_payloads: list[tuple[str, dict]] = []
+        cache_payloads = {}
         try:
             for doc in docs:
                 chunk_id = (doc.get("chunk_id") or "").strip()
@@ -183,12 +183,11 @@ class ParentChunkStore:
                 else:
                     db.add(ParentChunk(chunk_id=chunk_id, **payload))
 
-                cache_payloads.append((chunk_id, cache_payload))
+                cache_payloads[self._cache_key(chunk_id)] = cache_payload
                 upserted += 1
 
             db.commit()
-            for chunk_id, cache_payload in cache_payloads:
-                cache.set_json(self._cache_key(chunk_id), cache_payload)
+            cache.set_many_json(cache_payloads)
         except Exception:
             db.rollback()
             raise
@@ -198,45 +197,46 @@ class ParentChunkStore:
         return upserted
 
     def get_documents_by_ids(self, chunk_ids: List[str]) -> List[dict]:
-        if not chunk_ids:
+        """每个 ID 只查一次，按调用方给定的原始顺序返回，保留重复项。"""
+        ordered_ids = [key for item in chunk_ids if (key := (item or "").strip())]
+        if not ordered_ids:
             return []
 
-        ordered_results = {}
+        keys = {chunk_id: self._cache_key(chunk_id) for chunk_id in ordered_ids}
+        cached = cache.get_many_json(list(keys.values()))
+        results = {}
         missing_ids = []
-        ordered_keys = []
-        for chunk_id in chunk_ids:
-            key = (chunk_id or "").strip()
-            if not key:
-                continue
-            ordered_keys.append(key)
-            cached = cache.get_json(self._cache_key(key))
-            if cached and _is_current_artifact(cached):
-                ordered_results[key] = cached
+        stale_keys = []
+        for chunk_id, key in keys.items():
+            item = cached.get(key)
+            if (
+                isinstance(item, dict)
+                and item.get("chunk_id") == chunk_id
+                and _is_current_artifact(item)
+            ):
+                results[chunk_id] = item
             else:
-                if cached:
-                    cache.delete_strict(self._cache_key(key))
-                missing_ids.append(key)
+                if item is not None:
+                    stale_keys.append(key)
+                missing_ids.append(chunk_id)
 
+        if stale_keys:
+            cache.delete_strict(*stale_keys)
         if missing_ids:
-            db = SessionLocal()
-            try:
-                rows = (
-                    db.query(ParentChunk)
-                    .filter(ParentChunk.chunk_id.in_(missing_ids))
-                    .all()
+            refill = {}
+            with SessionLocal() as db:
+                rows = db.query(ParentChunk).filter(
+                    ParentChunk.chunk_id.in_(missing_ids)
                 )
                 for row in rows:
                     payload = self._to_dict(row)
-                    if not _is_current_artifact(payload):
-                        continue
-                    ordered_results[row.chunk_id] = payload
-                    cache.set_json(self._cache_key(row.chunk_id), payload)
-            finally:
-                db.close()
+                    if _is_current_artifact(payload):
+                        results[row.chunk_id] = payload
+                        refill[keys[row.chunk_id]] = payload
+            if refill:
+                cache.set_many_json(refill)
 
-        return [
-            ordered_results[item] for item in ordered_keys if item in ordered_results
-        ]
+        return [results[chunk_id] for chunk_id in ordered_ids if chunk_id in results]
 
     def count_by_version(
         self,
@@ -378,8 +378,7 @@ class ParentChunkStore:
             chunk_ids = [row.chunk_id for row in rows]
             if not chunk_ids:
                 return 0
-            for chunk_id in chunk_ids:
-                cache.delete_strict(self._cache_key(chunk_id))
+            cache.delete_strict(*(self._cache_key(chunk_id) for chunk_id in chunk_ids))
             query.delete(synchronize_session=False)
             db.commit()
             return len(chunk_ids)

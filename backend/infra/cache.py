@@ -1,8 +1,12 @@
 import json
+import logging
 import os
-from typing import Any, Optional
+from itertools import batched
+from typing import Any
 
 import redis
+
+logger = logging.getLogger(__name__)
 
 
 class RedisCache:
@@ -20,21 +24,36 @@ class RedisCache:
     def _key(self, key: str) -> str:
         return f"{self.key_prefix}:{key}"
 
-    def get_json(self, key: str) -> Optional[Any]:
+    def get_many_json(self, keys: list[str]) -> dict[str, Any]:
+        """缓存不可用时整批回源，损坏的 JSON 只影响对应键。"""
+        if not keys:
+            return {}
         try:
-            value = self._get_client().get(self._key(key))
-            if not value:
-                return None
-            return json.loads(value)
-        except Exception:
-            return None
+            values = self._get_client().mget([self._key(key) for key in keys])
+        except (redis.RedisError, OSError, ValueError):
+            logger.warning("Redis 批量读取失败，改从数据库读取 %d 个父块", len(keys))
+            return {}
 
-    def set_json(self, key: str, value: Any, ttl: Optional[int] = None) -> None:
+        hits = {}
+        for key, value in zip(keys, values, strict=True):
+            if value:
+                try:
+                    hits[key] = json.loads(value)
+                except ValueError:
+                    logger.warning("Redis 缓存内容损坏，将从数据库回源")
+        return hits
+
+    def set_many_json(self, values: dict[str, Any], ttl: int | None = None) -> None:
+        """分批回填避免大文档占满发送缓冲区，每个键独立过期。"""
         try:
-            payload = json.dumps(value, ensure_ascii=False)
-            self._get_client().setex(self._key(key), ttl or self.default_ttl, payload)
-        except Exception:
-            return
+            for batch in batched(values.items(), 256):
+                with self._get_client().pipeline(transaction=False) as pipe:
+                    for key, value in batch:
+                        payload = json.dumps(value, ensure_ascii=False)
+                        pipe.setex(self._key(key), ttl or self.default_ttl, payload)
+                    pipe.execute()
+        except (redis.RedisError, OSError, TypeError, ValueError):
+            logger.warning("Redis 批量回填失败，后续请求将从数据库读取")
 
     def delete(self, key: str) -> None:
         try:
@@ -42,10 +61,11 @@ class RedisCache:
         except Exception:
             return
 
-    def delete_strict(self, key: str) -> int:
-        """Delete a key for durable cleanup paths; transport failures propagate."""
-
-        return int(self._get_client().delete(self._key(key)))
+    def delete_strict(self, *keys: str) -> int:
+        """版本清理必须先成功失效缓存，连接故障交给调用方重试。"""
+        if not keys:
+            return 0
+        return int(self._get_client().delete(*(self._key(key) for key in keys)))
 
 
 cache = RedisCache()

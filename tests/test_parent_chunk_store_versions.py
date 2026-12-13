@@ -1,8 +1,4 @@
-import importlib.util
-import sys
-import types
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -10,9 +6,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.db.models import ParentChunk
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from backend.indexing import parent_chunk_store
 
 
 class FakeCache:
@@ -22,46 +16,25 @@ class FakeCache:
         self.fail_on_delete = None
         self.failed_once = False
 
-    def get_json(self, key):
-        return self.values.get(key)
+        self.reads = []
+        self.writes = []
 
-    def set_json(self, key, value):
-        self.values[key] = value
+    def get_many_json(self, keys):
+        self.reads.append(keys)
+        return {key: self.values[key] for key in keys if key in self.values}
 
-    def delete(self, key):
-        self.deleted.append(key)
-        if key == self.fail_on_delete and not self.failed_once:
+    def set_many_json(self, values):
+        self.writes.append(list(values))
+        self.values.update(values)
+
+    def delete_strict(self, *keys):
+        self.deleted.extend(keys)
+        if self.fail_on_delete in keys and not self.failed_once:
             self.failed_once = True
             raise ConnectionError("cache unavailable")
-        self.values.pop(key, None)
-
-    def delete_strict(self, key):
-        self.delete(key)
-        return 1
-
-
-def load_parent_store_module(session_factory, fake_cache):
-    fake_indexing = types.ModuleType("backend.indexing")
-    fake_indexing.__path__ = []
-
-    fake_cache_module = types.ModuleType("backend.infra.cache")
-    fake_cache_module.cache = fake_cache
-    fake_database = types.ModuleType("backend.infra.database")
-    fake_database.SessionLocal = session_factory
-
-    with patch.dict(
-        sys.modules,
-        {
-            "backend.indexing": fake_indexing,
-            "backend.infra.cache": fake_cache_module,
-            "backend.infra.database": fake_database,
-        },
-    ):
-        path = REPO_ROOT / "backend" / "indexing" / "parent_chunk_store.py"
-        spec = importlib.util.spec_from_file_location("parent_store_under_test", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        for key in keys:
+            self.values.pop(key, None)
+        return len(keys)
 
 
 def parent_chunk(chunk_id, *, version="version-1", tenant="tenant-1", index="v2"):
@@ -97,8 +70,11 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         ParentChunk.__table__.create(self.engine)
         self.session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
         self.cache = FakeCache()
-        self.module = load_parent_store_module(self.session_factory, self.cache)
-        self.store = self.module.ParentChunkStore()
+        self.enterContext(patch.object(parent_chunk_store, "cache", self.cache))
+        self.enterContext(
+            patch.object(parent_chunk_store, "SessionLocal", self.session_factory)
+        )
+        self.store = parent_chunk_store.ParentChunkStore()
 
     def tearDown(self):
         self.engine.dispose()
@@ -154,6 +130,56 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         self.assertEqual("version-1", results[0]["document_version_id"])
         self.assertEqual("a" * 64, results[0]["content_hash"])
         self.assertEqual(["parent_chunk:stale"], self.cache.deleted)
+
+    def test_mixed_hits_misses_and_repeated_ids_fetch_and_fill_once(self):
+        with self.session_factory() as db:
+            db.add_all([parent_chunk("a"), parent_chunk("b"), parent_chunk("c")])
+            db.commit()
+        self.cache.values["parent_chunk:b"] = self.store._to_dict(parent_chunk("b"))
+        self.cache.values["parent_chunk:c"] = self.store._to_dict(
+            parent_chunk("wrong", tenant="another-tenant")
+        )
+
+        rows = self.store.get_documents_by_ids(
+            [" c ", "b", "", "b", "missing", "a", "a"]
+        )
+        self.assertEqual(["c", "b", "b", "a", "a"], [row["chunk_id"] for row in rows])
+        self.assertTrue(all(row["tenant_id"] == "tenant-1" for row in rows))
+        self.assertEqual(
+            [
+                [
+                    "parent_chunk:c",
+                    "parent_chunk:b",
+                    "parent_chunk:missing",
+                    "parent_chunk:a",
+                ]
+            ],
+            self.cache.reads,
+        )
+        self.assertEqual(["parent_chunk:c"], self.cache.deleted)
+        self.assertEqual(1, len(self.cache.writes))
+        self.assertCountEqual(
+            ["parent_chunk:a", "parent_chunk:c"], self.cache.writes[0]
+        )
+
+        with patch.object(
+            parent_chunk_store, "SessionLocal", side_effect=AssertionError
+        ):
+            self.assertEqual(
+                rows, self.store.get_documents_by_ids(["c", "b", "b", "a", "a"])
+            )
+            self.assertEqual([], self.store.get_documents_by_ids([" ", ""]))
+        self.assertEqual(2, len(self.cache.reads))
+        self.assertEqual(1, len(self.cache.writes))
+
+    def test_invalid_cache_entries_must_be_invalidated_before_refill(self):
+        self.cache.values["parent_chunk:a"] = ["bad shape"]
+        self.cache.values["parent_chunk:b"] = {"text": "old format"}
+        self.cache.fail_on_delete = "parent_chunk:b"
+        with self.assertRaises(ConnectionError):
+            self.store.get_documents_by_ids(["a", "b", "b"])
+        self.assertEqual(["parent_chunk:a", "parent_chunk:b"], self.cache.deleted)
+        self.assertFalse(self.cache.writes)
 
     def test_count_and_delete_are_isolated_to_exact_version_scope(self):
         rows = [
