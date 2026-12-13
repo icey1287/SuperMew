@@ -1,12 +1,19 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from uuid import uuid4
 
+import pytest
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.schema import CreateSchema, DropSchema
 
+from backend.db.models import Run, Thread, User
+from backend.events.journal import RunEventJournal
 from backend.infra.database import alembic_config
 
 
@@ -116,31 +123,71 @@ def test_retired_schema_groups_with_historical_data_are_preserved(tmp_path):
 
 
 def test_outbox_upgrade_preserves_pending_attempts_and_unrelated_records(tmp_path):
-    url = f"sqlite:///{tmp_path / 'pending.db'}"
-    config = alembic_config(url)
-    command.upgrade(config, "0022_prune_unused_storage")
+    _check_outbox_upgrade(f"sqlite:///{tmp_path / 'pending.db'}")
+
+
+def test_postgres_outbox_upgrade():
+    """在独立的临时 schema 内走完整的旧库升级路径。"""
+    url = os.getenv("MIGRATIONS_POSTGRES_TEST_URL")
+    if not url:
+        pytest.skip("MIGRATIONS_POSTGRES_TEST_URL is not configured")
+    schema = f"migration_{uuid4().hex}"
     engine = create_engine(url)
     with engine.begin() as db:
-        for n in (1, 2, 3):
+        db.execute(CreateSchema(schema))
+    try:
+        isolated = engine.url.update_query_dict({"options": f"-csearch_path={schema}"})
+        _check_outbox_upgrade(isolated.render_as_string(hide_password=False))
+    finally:
+        with engine.begin() as db:
+            db.execute(DropSchema(schema, cascade=True))
+        engine.dispose()
+
+
+def _check_outbox_upgrade(url):
+    config = alembic_config(url)
+    command.upgrade(config, "0019_structured_output_method")
+    engine = create_engine(url)
+    with engine.begin() as db:
+        db.execute(
+            User.__table__.insert(),
+            {"id": 1, "username": "owner", "password_hash": "unused"},
+        )
+        db.execute(
+            Thread.__table__.insert(), {"id": 1, "user_id": 1, "thread_id": "history"}
+        )
+        db.execute(
+            Run.__table__.insert(),
+            {
+                "id": "run_old",
+                "user_id": 1,
+                "thread_ref_id": 1,
+                "idempotency_key": "request",
+                "request_hash": "a" * 64,
+                "last_event_sequence": 4,
+            },
+        )
+        for n in (1, 2, 3, 4):
             db.execute(
                 text("""
                 INSERT INTO run_events(event_id,run_id,sequence,schema_version,event_type,payload_json,created_at)
-                VALUES (:eid,'r',:n,1,'message.delta',:data,CURRENT_TIMESTAMP)
+                VALUES (:eid,'run_old',:n,1,'message.delta',:data,CURRENT_TIMESTAMP)
             """),
-                {"eid": f"e{n}", "n": n, "data": json.dumps({"delta": "片段"})},
+                {"eid": f"evt_{n}", "n": n, "data": json.dumps({"delta": f"片段{n}"})},
             )
-        for n in (1, 2, 4):
+        # 1 已发布，2 待重试，3 只有日志，4 正文不一致，5 是孤行。
+        for n in (1, 2, 4, 5):
             event = {
-                "event_id": f"e{n}",
+                "event_id": f"evt_{n}",
                 "type": "message.delta",
                 "sequence": n,
-                "run_id": "r",
-                "data": {"delta": "片段"},
+                "run_id": "run_old",
+                "data": {"delta": "旧内容" if n == 4 else f"片段{n}"},
             }
             db.execute(
                 text("""
                 INSERT INTO transaction_outbox(topic,aggregate_id,payload_json,published_at,attempts,created_at)
-                VALUES ('run_event','r',:payload,:sent,:n,CURRENT_TIMESTAMP)
+                VALUES ('run_event','run_old',:payload,:sent,:n,CURRENT_TIMESTAMP)
             """),
                 {
                     "payload": json.dumps(event),
@@ -149,18 +196,29 @@ def test_outbox_upgrade_preserves_pending_attempts_and_unrelated_records(tmp_pat
                 },
             )
     command.upgrade(config, "head")
+    command.upgrade(config, "head")
     with engine.connect() as db:
-        assert db.execute(
+        sent, attempts = db.execute(
             text(
-                "SELECT published_at,publish_attempts FROM run_events ORDER BY sequence"
+                "SELECT published_at,publish_attempts FROM run_events WHERE sequence=1"
             )
-        ).all() == [("2026-01-01 12:00:00", 1), (None, 2), (None, None)]
-        legacy = (
-            db.execute(text("SELECT payload_json FROM legacy_transaction_outbox"))
-            .scalars()
-            .all()
+        ).one()
+        assert str(sent) == "2026-01-01 12:00:00"
+        assert attempts == 1
+        legacy = db.scalars(
+            text("SELECT payload_json FROM legacy_transaction_outbox ORDER BY id")
         )
-        assert [json.loads(p)["event_id"] for p in legacy] == ["e4"]
+        assert [
+            (json.loads(p) if isinstance(p, str) else p)["event_id"] for p in legacy
+        ] == ["evt_4", "evt_5"]
+    journal = RunEventJournal(sessionmaker(bind=engine))
+    assert [(item.event.sequence, item.outbox_id) for item in journal.pending(10)] == [
+        (2, 2)
+    ]
+    events = journal.read_after(username="owner", run_id="run_old")
+    assert [event.data["delta"] for event in events] == [
+        f"片段{n}" for n in range(1, 5)
+    ]
     engine.dispose()
 
 
