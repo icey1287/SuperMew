@@ -1,18 +1,17 @@
 # 生产部署 Runbook
 
 本文描述当前 canonical 部署流程。`docker-compose.prod.yml` 只管理基础依赖，不包含应用镜像或
-应用进程；API、索引 worker 与 RAG 评估 worker 由部署平台分别托管。
+应用进程。部署平台分别托管 API 和索引进程。
 
 ## 运行拓扑
 
 | 进程 | 命令 | 必要共享资源 |
 | --- | --- | --- |
 | API | `uvicorn backend.app:app` | PostgreSQL、Redis、Milvus、`frontend/dist`、`UPLOAD_DIR` |
-| 索引 worker | `python -m backend.workers.indexing` | PostgreSQL、Milvus、与 API 相同的 `UPLOAD_DIR` |
-| RAG 评估 worker | `python -m backend.workers.evaluation` | PostgreSQL、Milvus、模型与 RAG 配置 |
+| 索引 worker | `python -m backend.workers.indexing` | PostgreSQL、Redis、Milvus、与 API 相同的 `UPLOAD_DIR` |
 | Auth ledger cleanup | `python -m backend.auth.cleanup` | PostgreSQL；由 scheduler 周期执行 |
 
-三个常驻进程必须使用同一 release、同一 `.env` 或 Secret 集合。不要把 `scripts/start.sh` 当作
+两个常驻进程必须使用同一 release、同一 `.env` 或 Secret 集合。不要把 `scripts/start.sh` 当作
 多主机生产 supervisor；它适合本地和单机验收。
 
 ## 生产配置
@@ -50,7 +49,7 @@ DSN 中包含 `@:/#%` 等保留字符时必须 percent-encode。不要把真实 
 ### 1. 校验并启动基础依赖
 
 ```bash
-docker compose -f docker-compose.prod.yml config
+docker compose -f docker-compose.prod.yml config --quiet
 docker compose -f docker-compose.prod.yml up -d
 docker compose -f docker-compose.prod.yml ps
 ```
@@ -82,10 +81,7 @@ uv run --frozen python -c \
 uv run --frozen python -m backend.tools.registry_cli validate
 ```
 
-结构化输出模式迁移 `0019_structured_output_method` 部署时先停止 API 和两个 worker，
-执行迁移后再启动新版本，避免旧进程忽略新配置。已有模型保持 JSON Schema；
-需要 Function Calling 的模型由管理员在模型中心编辑。模式修改只影响后续 Run / Evaluation Job，
-旧快照及其哈希保持不变。该迁移不可降级；回退应通过前向修复完成。
+管理员在模型中心选用 JSON Schema 或 Function Calling。已有配置和运行快照沿用原模式。修改环境变量不会覆盖数据库中的角色分配。
 
 ### 4. 启动常驻进程
 
@@ -93,11 +89,10 @@ uv run --frozen python -m backend.tools.registry_cli validate
 
 ```bash
 uv run --frozen python -m backend.workers.indexing
-uv run --frozen python -m backend.workers.evaluation
 uv run --frozen uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-三个进程都应配置自动重启、SIGTERM 优雅退出和足够的 termination grace。反向代理负责 TLS，
+两个进程都应配置自动重启、SIGTERM 优雅退出和足够的 termination grace。反向代理负责 TLS，
 并只允许受控代理写 forwarded headers。容器或 Pod 内需要接受外部 Service 流量时，将 API host
 改为 `0.0.0.0`；单机反向代理部署保持 `127.0.0.1`。
 
@@ -108,23 +103,17 @@ curl --fail --silent --show-error http://127.0.0.1:8000/health/live
 curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
 ```
 
-`/health/ready` 必须确认数据库、Redis、Milvus、模型/Embedding、Sandbox（若启用）以及当前 build
-fingerprint 的索引 worker。随后至少验证：管理员登录、创建 Thread/Run、一次知识库问答、一次
-文档索引任务；启用了评估功能时再提交一个最小 RAG Evaluation Job。
+检查 `/health/ready` 返回的数据库、Redis、Milvus、Embedding 和索引进程状态。用管理员账号上传一份测试文件，等到发布完成，提问并在回复中打开原文。刷新对话后核对引用和检索过程。
 
-## 后续发布顺序
+## 从旧版升级
 
-单集群最小发布流程：
-
-1. 暂停新文档上传和新的 RAG Evaluation Job。
-2. 正常停止旧 API、索引 worker 与评估 worker。
-3. 备份数据库，准备新 release，安装锁定依赖并构建前端。
-4. 执行 `alembic upgrade head` 和 schema / Registry 校验。
-5. 先启动索引 worker 与评估 worker，再启动 API。
-6. 通过 live、ready、登录、Thread/Run 和 RAG 烟雾测试后恢复入口。
-
-不要同时运行 build fingerprint 不一致的旧索引 worker。数据库迁移不可逆时，不要通过降级应用
-代码来回退 schema；应修复当前 release 并向前发布。
+1. 暂停新的对话和上传，让执行中与等待重试的索引任务完成。旧任务绑定解析器与模型版本，新进程只领取与自己构建指纹匹配的任务。
+2. 停止旧 API 及全部旧 worker，取消部署平台上已经退役的任务进程。备份 PostgreSQL、上传目录、Milvus 及其元数据和对象存储，在隔离环境先验证恢复。
+3. 开发与生产 Compose 中的 [Milvus 和客户端](https://milvus.io/docs/v2.5.x/release_notes.md)分别为 2.5.27 和 2.5.18。使用本仓库的 2.5.14 单机部署时，先确认还在用原来的卷路径和项目名，再按第一节更新基础依赖。不要删除卷、重建集合或清空索引。外部托管实例遵循对应的升级流程。
+4. 准备新版本，按上述步骤安装锁定依赖、构建前端。在 API 和索引进程统一设置 `DOCUMENT_PARSER_VERSION=document-loader-v3` 和 `DOCUMENT_CHUNKER_VERSION=three-level-800-100-v3`。保留原有自定义版本命名时也需递增。旧版文档可继续检索，需重新解析时逐份重新上传。
+5. 为离线迁移预留维护窗口。`0020` 到 `0023` 会锁定事件和待投递记录，检查退役表是否有数据，清除重复索引，合并投递状态。数据保留规则见[存储决策](../adr/0027-storage-and-replay.md)。执行第三节的迁移及检查命令。
+6. 先启动索引进程，再启动 API。验证健康状态、登录和旧对话。先执行一次旧文档混合检索，核对版本和原文，再测试新文档发布。确认旧的等待澄清对话可以继续，事件从指定序号恢复。若存在 `legacy_transaction_outbox`，检查归档的来源与数量，避免盲目重发。
+7. 确认无误后重新开放入口。迁移只支持前向升级。需要回退时暂停所有写入，恢复升级前同一时间点的备份、应用与配置，核对版本指针后再恢复服务。
 
 ## 周期清理
 
