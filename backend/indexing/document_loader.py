@@ -6,7 +6,6 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -124,31 +123,20 @@ class DocumentLoader:
         self.max_page_characters = (
             max_page_characters or storage_settings.max_page_characters
         )
-        level_1_size = max(2000, chunk_size * 3)
-        level_1_overlap = max(400, chunk_overlap * 3)
-        level_2_size = max(1000, chunk_size * 2)
-        level_2_overlap = max(200, chunk_overlap * 2)
-        level_3_size = max(600, chunk_size)
-        level_3_overlap = max(100, chunk_overlap)
-
-        self._splitter_level_1 = RecursiveCharacterTextSplitter(
-            chunk_size=level_1_size,
-            chunk_overlap=level_1_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
+        # 大段保留上下文，中段供自动合并，叶子参与向量与全文检索。
+        levels = (
+            (max(2000, chunk_size * 3), max(400, chunk_overlap * 3)),
+            (max(1000, chunk_size * 2), max(200, chunk_overlap * 2)),
+            (max(600, chunk_size), max(100, chunk_overlap)),
         )
-        self._splitter_level_2 = RecursiveCharacterTextSplitter(
-            chunk_size=level_2_size,
-            chunk_overlap=level_2_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
-        )
-        self._splitter_level_3 = RecursiveCharacterTextSplitter(
-            chunk_size=level_3_size,
-            chunk_overlap=level_3_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
-        )
+        self.splitters = [
+            RecursiveCharacterTextSplitter(
+                chunk_size=size,
+                chunk_overlap=overlap,
+                separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
+            )
+            for size, overlap in levels
+        ]
 
     @staticmethod
     def _build_chunk_id(
@@ -198,109 +186,43 @@ class DocumentLoader:
         }
 
     def _split_page_to_three_levels(
-        self,
-        text: str,
-        base_doc: Dict,
-        page_global_chunk_idx: int,
-    ) -> List[Dict]:
-        if not text:
-            return []
+        self, text: str, base_doc: dict, start_index: int
+    ) -> list[dict]:
+        """按先父后子的顺序输出，ID 的序号逐页逐层计数，chunk_idx 在整份文件内连续。"""
+        chunks = []
+        counters = [0] * len(self.splitters)
 
-        root_chunks: List[Dict] = []
-        page_number = int(base_doc.get("page_number", 0))
-        filename = base_doc["filename"]
-        document_version_id = base_doc.get("document_version_id", "")
-
-        level_1_docs = self._splitter_level_1.create_documents([text], [base_doc])
-        level_1_counter = 0
-        level_2_counter = 0
-        level_3_counter = 0
-
-        for level_1_doc in level_1_docs:
-            level_1_text = (level_1_doc.page_content or "").strip()
-            if not level_1_text:
-                continue
-            level_1_id = self._build_chunk_id(
-                filename,
-                page_number,
-                1,
-                level_1_counter,
-                document_version_id,
-            )
-            level_1_counter += 1
-
-            level_1_chunk = {
-                **base_doc,
-                "text": level_1_text,
-                "chunk_id": level_1_id,
-                "parent_chunk_id": "",
-                "root_chunk_id": level_1_id,
-                "chunk_level": 1,
-                "chunk_idx": page_global_chunk_idx,
-                "content_hash": self._content_hash(level_1_text),
-            }
-            page_global_chunk_idx += 1
-            root_chunks.append(level_1_chunk)
-
-            level_2_docs = self._splitter_level_2.create_documents(
-                [level_1_text], [base_doc]
-            )
-            for level_2_doc in level_2_docs:
-                level_2_text = (level_2_doc.page_content or "").strip()
-                if not level_2_text:
+        def visit(source: str, depth: int, parent_id: str, root_id: str) -> None:
+            level = depth + 1
+            for part in self.splitters[depth].split_text(source):
+                part = part.strip()
+                if not part:
                     continue
-                level_2_id = self._build_chunk_id(
-                    filename,
-                    page_number,
-                    2,
-                    level_2_counter,
-                    document_version_id,
+                chunk_id = self._build_chunk_id(
+                    base_doc["filename"],
+                    base_doc["page_number"],
+                    level,
+                    counters[depth],
+                    base_doc["document_version_id"],
                 )
-                level_2_counter += 1
-
-                level_2_chunk = {
-                    **base_doc,
-                    "text": level_2_text,
-                    "chunk_id": level_2_id,
-                    "parent_chunk_id": level_1_id,
-                    "root_chunk_id": level_1_id,
-                    "chunk_level": 2,
-                    "chunk_idx": page_global_chunk_idx,
-                    "content_hash": self._content_hash(level_2_text),
-                }
-                page_global_chunk_idx += 1
-                root_chunks.append(level_2_chunk)
-
-                level_3_docs = self._splitter_level_3.create_documents(
-                    [level_2_text], [base_doc]
+                counters[depth] += 1
+                chunks.append(
+                    {
+                        **base_doc,
+                        "text": part,
+                        "chunk_id": chunk_id,
+                        "parent_chunk_id": parent_id,
+                        "root_chunk_id": root_id or chunk_id,
+                        "chunk_level": level,
+                        "chunk_idx": start_index + len(chunks),
+                        "content_hash": self._content_hash(part),
+                    }
                 )
-                for level_3_doc in level_3_docs:
-                    level_3_text = (level_3_doc.page_content or "").strip()
-                    if not level_3_text:
-                        continue
-                    level_3_id = self._build_chunk_id(
-                        filename,
-                        page_number,
-                        3,
-                        level_3_counter,
-                        document_version_id,
-                    )
-                    level_3_counter += 1
-                    root_chunks.append(
-                        {
-                            **base_doc,
-                            "text": level_3_text,
-                            "chunk_id": level_3_id,
-                            "parent_chunk_id": level_2_id,
-                            "root_chunk_id": level_1_id,
-                            "chunk_level": 3,
-                            "chunk_idx": page_global_chunk_idx,
-                            "content_hash": self._content_hash(level_3_text),
-                        }
-                    )
-                    page_global_chunk_idx += 1
+                if level < len(self.splitters):
+                    visit(part, depth + 1, chunk_id, root_id or chunk_id)
 
-        return root_chunks
+        visit(text, 0, "", "")
+        return chunks
 
     def load_document(
         self,

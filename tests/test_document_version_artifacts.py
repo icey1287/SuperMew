@@ -169,3 +169,28 @@ def test_docx_preserves_chinese_body_and_three_chunk_levels(tmp_path):
     docs = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
     assert [d["chunk_level"] for d in docs] == [1, 2, 3]
     assert all(d["text"] == "保留原始的段落" and d["file_type"] == "Word" for d in docs)
+
+
+def test_long_pages_keep_parent_links_level_numbers_and_document_order(tmp_path):
+    body = "".join(f"第{i}段介绍计算机网络的常见结构。" for i in range(420))
+    path = _write_html(tmp_path, f"<h2>甲</h2><p>{body}</p><h2>乙</h2><p>{body}</p>")
+    docs = _loader().load_document(str(path), path.name, metadata=_metadata("v1"))
+    assert [d["chunk_idx"] for d in docs] == list(range(len(docs)))
+    seen = {}
+    counters = {}
+    for doc in docs:
+        level = doc["chunk_level"]
+        scope = doc["page_number"], level
+        number = counters.get(scope, 0)
+        assert doc["chunk_id"] == f"v1::guide.html::p{scope[0]}::l{level}::{number}"
+        counters[scope] = number + 1
+        if level == 1:
+            assert doc["parent_chunk_id"] == ""
+            assert doc["root_chunk_id"] == doc["chunk_id"]
+        else:
+            parent = seen[doc["parent_chunk_id"]]
+            assert parent["chunk_level"] == level - 1
+            assert parent["root_chunk_id"] == doc["root_chunk_id"]
+            assert doc["text"] in parent["text"]
+        seen[doc["chunk_id"]] = doc
+    assert all(counters[page, level] > 1 for page in (1, 2) for level in (1, 2, 3))
