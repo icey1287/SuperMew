@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -16,51 +15,18 @@ from backend.db.models import Message, Thread, Run, RunCheckpoint, User, utcnow
 from backend.events.generated.run_event_v1 import RunEventType
 from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
+from backend.rag.checkpoint_state import (
+    compact_hitl_state,
+    compact_resume_result,
+    jsonable,
+    read_resume_state,
+    restore_resume_result,
+)
 from backend.rag.runtime_context import bind_rag_runtime_context
 from backend.runs.state import RunStatus
-from backend.schemas.rag import TRACE_CHUNK_FIELDS
 
 
 SessionFactory = Callable[[], Session]
-
-
-_RAG_TRACE_BULK_FIELDS = {*TRACE_CHUNK_FIELDS, "sub_traces"}
-
-
-def _jsonable(value):
-    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
-
-
-def _compact_hitl_state(state: dict) -> dict:
-    compact = dict(state)
-    for key in ("docs", "context", "sub_results"):
-        compact.pop(key, None)
-    trace = state.get("rag_trace")
-    if isinstance(trace, dict):
-        compact["rag_trace"] = {
-            key: value
-            for key, value in trace.items()
-            if key not in _RAG_TRACE_BULK_FIELDS
-        }
-    return _jsonable(compact)
-
-
-def _compact_resume_result(state: dict) -> dict:
-    compact = _compact_hitl_state(state)
-    compact["docs"] = _jsonable(state.get("docs") or [])
-    return compact
-
-
-def _restore_resume_result(state: dict) -> dict:
-    restored = dict(state)
-    docs = list(restored.get("docs") or [])
-    if docs:
-        trace = dict(restored.get("rag_trace") or {})
-        trace.setdefault("retrieved_chunks", docs)
-        if trace.get("hitl_resumed"):
-            trace.setdefault("hitl_targeted_retrieved_chunks", docs)
-        restored["rag_trace"] = trace
-    return restored
 
 
 def _assert_checkpoint_tenant(
@@ -234,7 +200,7 @@ class HitlCheckpointRepository:
                     checkpoint_id=checkpoint_id,
                     hitl_token=hitl_token,
                     interrupt_id=interrupt_id,
-                    state_json=_jsonable(state),
+                    state_json=jsonable(state),
                     next_nodes_json=list(next_nodes),
                     created_at=utcnow(),
                     updated_at=utcnow(),
@@ -268,7 +234,7 @@ class HitlCheckpointRepository:
                     data={
                         "hitl_token": hitl_token,
                         "checkpoint_id": checkpoint_id,
-                        **_jsonable(interrupt_value),
+                        **jsonable(interrupt_value),
                     },
                 )
                 return CheckpointPause(
@@ -411,7 +377,7 @@ class HitlCheckpointRepository:
                         checkpoint_id=checkpoint.checkpoint_id,
                         thread_id=thread.thread_id,
                         answer=clean_answer,
-                        state=_jsonable(checkpoint.state_json),
+                        state=read_resume_state(db, run, checkpoint),
                         next_nodes=tuple(checkpoint.next_nodes_json or ()),
                         fencing_token=run.fencing_token,
                         already_consumed=True,
@@ -476,7 +442,7 @@ class HitlCheckpointRepository:
                     checkpoint_id=checkpoint.checkpoint_id,
                     thread_id=thread.thread_id,
                     answer=clean_answer,
-                    state=_jsonable(checkpoint.state_json),
+                    state=jsonable(checkpoint.state_json),
                     next_nodes=tuple(checkpoint.next_nodes_json or ()),
                     fencing_token=run.fencing_token,
                     already_consumed=False,
@@ -535,7 +501,7 @@ class HitlCheckpointRepository:
                         "当前 worker 不再拥有该 Run",
                         status_code=409,
                     )
-                checkpoint.state_json = _compact_resume_result(state)
+                checkpoint.state_json = compact_resume_result(state)
                 checkpoint.next_nodes_json = []
                 checkpoint.updated_at = utcnow()
         finally:
@@ -626,7 +592,7 @@ class CheckpointedRagRunner:
                 checkpoint_id=checkpoint_id,
                 interrupt_id=interrupt_id,
                 interrupt_value=interrupt_value,
-                state=_compact_hitl_state(result),
+                state=compact_hitl_state(result),
                 next_nodes=("await_hitl",),
             )
         if resumed_checkpoint_id is not None:
@@ -714,7 +680,7 @@ class CheckpointedRagRunner:
         _assert_checkpoint_tenant(state, context)
         if not consumed.should_resume or not consumed.next_nodes:
             return RagRunOutcome(
-                result=_restore_resume_result(state),
+                result=restore_resume_result(state),
                 fencing_token=consumed.fencing_token,
             )
         runtime_context_id = state.get("runtime_context_id")

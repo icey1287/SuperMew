@@ -622,6 +622,35 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-resume",
                     preflight=lambda _state: None,
                 )
+                # 回答流完成前，重启必须能从 checkpoint 取回完整证据。
+                self.assertEqual(resumed.result["docs"], replayed.result["docs"])
+                with self.Session() as db:
+                    state = db.query(RunCheckpoint).one().state_json
+                    self.assertEqual(resumed.result["docs"], state["docs"])
+
+                final = self.run_service.complete_run(
+                    run_id=claimed.id,
+                    content="完成后的回答",
+                    fencing_token=resumed.fencing_token,
+                    rag_trace=resumed.result["rag_trace"],
+                )
+                with self.Session() as db:
+                    state = db.query(RunCheckpoint).one().state_json
+                    self.assertEqual(
+                        final.assistant_message_id, state["evidence_message_id"]
+                    )
+                    self.assertNotIn("text", state["docs"][0])
+                after_final = runner3.resume(
+                    username="alice",
+                    run_id=claimed.id,
+                    hitl_token=paused.pause.hitl_token,
+                    answer="丹瑾",
+                    idempotency_key="resume-runner",
+                    context=context,
+                    worker_id="worker-resume",
+                    preflight=lambda _state: None,
+                )
+                self.assertEqual(resumed.result["docs"], after_final.result["docs"])
         finally:
             context.close()
 

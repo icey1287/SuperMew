@@ -37,6 +37,7 @@ from backend.model_control import (
     EMPTY_MODEL_CATALOG_SNAPSHOT,
     ModelCatalogSnapshot,
 )
+from backend.rag.checkpoint_state import link_final_evidence
 from backend.runs.state import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -1206,6 +1207,8 @@ class RunRepository:
                     assistant.status = self._message_status(target, partial)
                     assistant.rag_trace = rag_trace
                     assistant.updated_at = now
+                    if target == RunStatus.SUCCEEDED.value:
+                        link_final_evidence(db, assistant)
                 thread.updated_at = now
                 if input_tokens or output_tokens or Decimal(str(cost)) != Decimal("0"):
                     append_event_in_session(
