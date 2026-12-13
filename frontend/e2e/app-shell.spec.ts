@@ -152,7 +152,7 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
               chunk_id: 'source-' + index,
               filename: index === 5 ? '手册6.html' : '手册' + (index + 1) + '.pdf',
               ...(index === 5 && { file_type: 'HTML', section_id: '续航与充电', page_number: 3 }),
-              text: '第' + (index + 1) + '份文件的原段落',
+              text: '第' + (index + 1) + '份文件的原段落\n\n型号\t功率\nMini\t45 W',
             })),
             sub_agent_count: 2,
             sub_traces: [
@@ -232,6 +232,9 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   const focused = page.locator('.references-list .source-item.highlight-chunk');
   await expect(focused.last()).toContainText('第6份文件的原段落');
   await expect(focused.last()).toContainText('章节 续航与充电');
+  expect(await focused.last().locator('.source-excerpt').innerText()).toContain(
+    '原段落\n\n型号\t功率\nMini\t45 W'
+  );
   await page.locator('.references-title').click();
   await page.locator('.context-source-card').last().click();
   await expect(page.locator('.references-details[open] .source-item').last()).toContainText(

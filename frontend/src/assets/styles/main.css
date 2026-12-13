@@ -2466,6 +2466,8 @@ html[data-theme='light'] .context-source-card:hover {
 
 .source-excerpt {
   margin-top: 8px;
+  white-space: pre-wrap;
+  tab-size: 4;
   color: var(--muted);
   font-size: 8px;
   line-height: 1.58;
