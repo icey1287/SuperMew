@@ -74,6 +74,47 @@ def test_sandbox_retirement_preserves_custom_skills_and_other_tools(tmp_path):
     engine.dispose()
 
 
+RETIRED_TABLES = {
+    "rag_evaluation_datasets",
+    "rag_evaluation_cases",
+    "rag_evaluation_jobs",
+    "checkpoint_migrations",
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+}
+
+
+def test_retired_schema_groups_with_historical_data_are_preserved(tmp_path):
+    url = f"sqlite:///{tmp_path / 'legacy.db'}"
+    config = alembic_config(url)
+    command.upgrade(config, "0021_retire_sandbox")
+    engine = create_engine(url)
+    with engine.begin() as db:
+        db.execute(
+            text("""
+            INSERT INTO rag_evaluation_datasets
+                (id, name, fingerprint, payload_json, case_count, created_at, updated_at)
+            VALUES ('ds', 'retired', :digest, '{}', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """),
+            {"digest": "d" * 64},
+        )
+        db.execute(
+            text("""
+            INSERT INTO checkpoint_blobs
+                (thread_id, checkpoint_ns, channel, version, type, blob)
+            VALUES ('t', '', 'old', '1', 'bytes', :data)
+        """),
+            {"data": b"history"},
+        )
+    command.upgrade(config, "head")
+    assert RETIRED_TABLES.issubset(inspect(engine).get_table_names())
+    with engine.connect() as db:
+        assert db.scalar(text("SELECT blob FROM checkpoint_blobs")) == b"history"
+        assert db.scalar(text("SELECT id FROM rag_evaluation_datasets")) == "ds"
+    engine.dispose()
+
+
 class MigrationTests(unittest.TestCase):
     def test_empty_database_upgrades_to_canonical_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -97,9 +138,9 @@ class MigrationTests(unittest.TestCase):
                     "index_jobs",
                     "model_profiles",
                     "model_assignments",
-                    "rag_evaluation_datasets",
-                    "rag_evaluation_jobs",
-                    "rag_evaluation_cases",
+                    "document_cleanup_jobs",
+                    "document_retirement_jobs",
+                    "index_manifests",
                 }.issubset(tables)
             )
             self.assertTrue({"chat_sessions", "chat_messages"}.isdisjoint(tables))
@@ -114,28 +155,20 @@ class MigrationTests(unittest.TestCase):
                     {column["name"] for column in inspector.get_columns("threads")}
                 )
             )
-            self.assertIn(
-                "provider_error_stage",
-                {
-                    column["name"]
-                    for column in inspector.get_columns("rag_evaluation_cases")
-                },
-            )
-            self.assertTrue(
-                {
-                    "dataset_id",
-                    "status",
-                    "completed_cases",
-                    "total_cases",
-                    "model_catalog_hash",
-                    "model_snapshot_json",
-                    "report_json",
-                }.issubset(
-                    {
-                        column["name"]
-                        for column in inspector.get_columns("rag_evaluation_jobs")
-                    }
+            self.assertFalse(RETIRED_TABLES & tables)
+            for table, name in [
+                ("users", "id"),
+                ("threads", "id"),
+                ("messages", "id"),
+                ("index_jobs", "document_version_id"),
+            ]:
+                self.assertNotIn(
+                    f"ix_{table}_{name}",
+                    {i["name"] for i in inspector.get_indexes(table)},
                 )
+            self.assertIn(
+                "uq_index_job_document_version",
+                {c["name"] for c in inspector.get_unique_constraints("index_jobs")},
             )
             self.assertTrue(
                 {
