@@ -47,10 +47,7 @@
           <RetrievalTraceDetails :msg="msg" />
         </template>
 
-        <div
-          v-if="msg.runId"
-          :class="['message-run-inspector', { 'is-pre-delta': msg.isThinking && !msg.text }]"
-        >
+        <div v-if="msg.runId && (!msg.isThinking || msg.text)" class="message-run-inspector">
           <details :open="msg.isThinking" @toggle="loadInspector">
             <summary>
               <span><i class="fa-solid fa-route"></i> 任务执行记录</span>
@@ -158,10 +155,6 @@ const loadInspector = async (event: Event) => {
   margin-top: 12px;
 }
 
-.message-run-inspector.is-pre-delta {
-  display: none;
-}
-
 .message-run-inspector details {
   padding: 10px;
   border: 1px solid var(--line);
@@ -203,11 +196,5 @@ const loadInspector = async (event: Event) => {
 
 .message-inspector-state.is-error {
   color: var(--danger);
-}
-
-@media (max-width: 1180px) {
-  .message-run-inspector.is-pre-delta {
-    display: grid;
-  }
 }
 </style>

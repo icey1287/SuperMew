@@ -473,24 +473,4 @@ watch(
   cursor: wait;
   opacity: 0.58;
 }
-
-@media (max-width: 640px) {
-  .approval-backdrop {
-    align-items: end;
-    padding: 10px;
-  }
-
-  .approval-dialog {
-    border-radius: 18px;
-  }
-
-  .approval-policy-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .approval-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-  }
-}
 </style>

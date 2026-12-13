@@ -531,19 +531,4 @@ watch(resultItems, resetActiveIndex);
   align-items: center;
   gap: 4px;
 }
-
-@media (max-width: 640px) {
-  .command-palette-backdrop {
-    align-items: end;
-    padding: 12px;
-  }
-
-  .command-palette {
-    border-radius: 18px;
-  }
-
-  .command-palette-results {
-    max-height: 58vh;
-  }
-}
 </style>

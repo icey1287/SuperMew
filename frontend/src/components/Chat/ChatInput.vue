@@ -489,16 +489,4 @@ onUnmounted(() => window.removeEventListener('capability-selected', focusTextare
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   tab-size: 2;
 }
-
-@media (max-width: 620px) {
-  .mode-trigger kbd,
-  .mode-center-link,
-  .sandbox-language small {
-    display: none;
-  }
-
-  .mode-trigger-copy small {
-    max-width: 190px;
-  }
-}
 </style>

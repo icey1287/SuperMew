@@ -836,43 +836,4 @@ const rolesLabel = (roles: string[]) =>
 .capability-state.is-compact {
   min-height: 220px;
 }
-
-@media (max-width: 760px) {
-  .capability-backdrop {
-    padding: 8px;
-  }
-
-  .capability-center {
-    height: calc(100vh - 16px);
-    border-radius: 18px;
-  }
-
-  .capability-center-header,
-  .capability-content {
-    padding-inline: 16px;
-  }
-
-  .capability-toolbar {
-    grid-template-columns: 1fr;
-    padding-inline: 16px;
-  }
-
-  .capability-filter-row {
-    padding-inline: 16px;
-  }
-
-  .skill-grid,
-  .tool-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .skill-card.is-general {
-    grid-template-columns: 38px minmax(0, 1fr);
-  }
-
-  .skill-card.is-general > button {
-    grid-column: 2;
-    justify-self: start;
-  }
-}
 </style>

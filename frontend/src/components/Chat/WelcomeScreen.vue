@@ -143,10 +143,4 @@ const unavailableLabel = (skill: CapabilitySkill) =>
   cursor: pointer;
   font-size: var(--font-caption);
 }
-
-@media (max-width: 720px) {
-  .welcome-mode-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
 </style>

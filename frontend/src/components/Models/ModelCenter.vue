@@ -1443,39 +1443,4 @@ html[data-theme='light'] .primary-button {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-
-@media (max-width: 760px) {
-  .model-center-page {
-    padding: 17px 13px;
-  }
-
-  .workspace-header,
-  .profiles-heading {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .workspace-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .profile-search {
-    width: 100%;
-  }
-
-  .control-summary,
-  .assignment-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .form-grid,
-  .capability-fieldset {
-    grid-template-columns: 1fr;
-  }
-
-  .secret-boundary {
-    min-height: 41px;
-  }
-}
 </style>

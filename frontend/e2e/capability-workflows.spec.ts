@@ -369,12 +369,10 @@ test('opens the command palette and binds Sandbox approval to the created Run', 
   expect(String(createRequest?.message)).toContain('"source": "print(6 * 7)"');
 });
 
-test('keeps the live Tool timeline reachable on a narrow screen before message output', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1181, height: 900 });
+test('shows a live Tool in the desktop knowledge panel before message output', async ({ page }) => {
+  await page.setViewportSize({ width: 1180, height: 900 });
   await mockAuthenticatedShell(page, 'user');
-  const runId = 'run_web_mobile_live';
+  const runId = 'run_web_live';
 
   await page.route('**/v1/threads/*/runs/stream', async (route) => {
     const threadId = decodeURIComponent(new URL(route.request().url()).pathname.split('/')[3]);
@@ -388,7 +386,7 @@ test('keeps the live Tool timeline reachable on a narrow screen before message o
       body: sseBody(runId, threadId, [
         ['run.created', { status: 'queued', user_message_id: 401, assistant_message_id: 402 }],
         ['run.started', {}],
-        ['tool.started', { tool_name: 'web_search', tool_call_id: 'call_mobile_web' }],
+        ['tool.started', { tool_name: 'web_search', tool_call_id: 'call_web_live' }],
       ]),
     });
   });
@@ -401,15 +399,7 @@ test('keeps the live Tool timeline reachable on a narrow screen before message o
   await page.getByPlaceholder(/描述要调研的公开问题/).fill('持续观察公开发布');
   await page.getByRole('button', { name: '发送消息' }).click();
 
-  const liveInspector = page.locator('.message-run-inspector.is-pre-delta');
   await expect(page.locator('.knowledge-context')).toBeVisible();
-  await expect(liveInspector).toBeHidden();
-
-  for (const width of [1180, 720, 480]) {
-    await page.setViewportSize({ width, height: 900 });
-    await expect(page.locator('.knowledge-context')).toBeHidden();
-    await expect(liveInspector).toBeVisible();
-    await expect(liveInspector.getByText('web_search开始执行')).toBeVisible();
-  }
+  await expect(page.locator('.knowledge-context').getByText('web_search开始执行')).toBeVisible();
   await expect(page.locator('.bot-message .thinking-content')).toBeVisible();
 });

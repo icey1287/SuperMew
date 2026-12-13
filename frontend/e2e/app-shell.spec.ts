@@ -216,8 +216,9 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
 
   await page.locator('.reasoning-details > summary').click();
-  await page.locator('.references-title').click();
-  for (const width of [1280, 390]) {
+  await page.locator('.context-source-card').click();
+  await expect(page.locator('.references-list .source-item')).toBeVisible();
+  for (const width of [1180, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     const traceCards = page.locator('.reasoning-details .source-item');
     await expect(traceCards).toHaveCount(2);
