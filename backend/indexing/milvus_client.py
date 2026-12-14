@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 import re
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cache
 from threading import Lock
@@ -21,6 +20,7 @@ from pymilvus import (
     Function,
     FunctionType,
 )
+from backend.indexing.manifest import IndexVersionVerification, expected_chunk_set
 from backend.security.milvus_filters import version_scope_filter
 
 QUERY_MAX_LIMIT = 16384
@@ -81,20 +81,6 @@ class MilvusSettings:
             uri=f"http://{host}:{port}",
             timeout=timeout,
         )
-
-
-@dataclass(frozen=True)
-class IndexVersionVerification:
-    """候选索引版本与预期 manifest 的精确核验结果。"""
-
-    expected_ids: tuple[str, ...]
-    actual_ids: tuple[str, ...]
-    missing_ids: tuple[str, ...]
-    unexpected_ids: tuple[str, ...]
-    duplicate_ids: tuple[str, ...]
-    expected_count: int
-    actual_count: int
-    exact: bool
 
 
 class _Connection:
@@ -411,48 +397,15 @@ class MilvusStore:
     ) -> IndexVersionVerification:
         """同时核验 ID 集合、物理 count 与重复 ID。"""
 
-        expected_ids = tuple(expected_chunk_ids)
-        if any(not isinstance(item, str) or not item.strip() for item in expected_ids):
-            raise ValueError("expected_chunk_ids must contain non-empty strings")
-        if len(set(expected_ids)) != len(expected_ids):
-            raise ValueError("expected_chunk_ids must be unique")
-
-        actual_ids = tuple(
-            self.query_version_chunk_ids(
-                tenant_id=tenant_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                document_version_id=document_version_id,
-                index_version=index_version,
-            )
+        expected = expected_chunk_set(expected_chunk_ids)
+        actual = self.query_version_chunk_ids(
+            tenant_id=tenant_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            document_version_id=document_version_id,
+            index_version=index_version,
         )
-        expected_set = set(expected_ids)
-        actual_set = set(actual_ids)
-        duplicate_ids = tuple(
-            sorted(
-                chunk_id for chunk_id, count in Counter(actual_ids).items() if count > 1
-            )
-        )
-        missing_ids = tuple(sorted(expected_set - actual_set))
-        unexpected_ids = tuple(sorted(actual_set - expected_set))
-        expected_count = len(expected_ids)
-        actual_count = len(actual_ids)
-        exact = (
-            not missing_ids
-            and not unexpected_ids
-            and not duplicate_ids
-            and expected_count == actual_count
-        )
-        return IndexVersionVerification(
-            expected_ids=expected_ids,
-            actual_ids=actual_ids,
-            missing_ids=missing_ids,
-            unexpected_ids=unexpected_ids,
-            duplicate_ids=duplicate_ids,
-            expected_count=expected_count,
-            actual_count=actual_count,
-            exact=exact,
-        )
+        return IndexVersionVerification.compare(expected, actual)
 
     def delete_by_version(
         self,

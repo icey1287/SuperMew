@@ -304,6 +304,18 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
         self.assertEqual(3, result.expected_count)
         self.assertEqual(4, result.actual_count)
 
+    def test_invalid_manifest_is_rejected_before_querying_milvus(self):
+        self.store.query_version_chunk_ids = Mock(side_effect=AssertionError)
+        for ids in (["x", "x"], ["blank", " "], ["x", None]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                self.store.verify_version(
+                    tenant_id="tenant-1",
+                    knowledge_base_id="kb-1",
+                    document_id="doc-1",
+                    document_version_id="version-1",
+                    expected_chunk_ids=iter(ids),
+                )
+
     def test_verify_version_is_exact_only_for_unique_equal_ids_and_count(self):
         self.store.query_version_chunk_ids = lambda **_kwargs: [
             "chunk-2",

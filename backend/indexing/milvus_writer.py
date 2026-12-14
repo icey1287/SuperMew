@@ -3,19 +3,15 @@
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from backend.providers.embedding import EmbeddingService
 from backend.providers.runtime import provider_runtime
+from backend.indexing.manifest import IndexVersionVerification
 from backend.indexing.milvus_client import (
     CATALOG_METADATA_FIELDS,
     MilvusStore,
     get_milvus_store,
 )
-
-if TYPE_CHECKING:
-    from backend.indexing.milvus_client import IndexVersionVerification
-
 
 CATALOG_COLLECTION_SUFFIX = "_catalog_v1"
 _VERSION_SCOPE_FIELDS = (
@@ -283,7 +279,7 @@ class MilvusWriter:
             batch_count=batch_count,
         )
 
-    def verify_receipt(self, receipt: IndexWriteReceipt) -> "IndexVersionVerification":
+    def verify_receipt(self, receipt: IndexWriteReceipt) -> IndexVersionVerification:
         store = self._store_for_collection(receipt.collection_name)
         return store.verify_version(
             tenant_id=receipt.tenant_id,

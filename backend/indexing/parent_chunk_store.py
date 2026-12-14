@@ -1,9 +1,7 @@
 """父级分块文档存储（用于 Auto-merging Retriever）。"""
 
 import re
-from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
 from hashlib import sha256
 from itertools import batched
 
@@ -11,26 +9,12 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
 
 from backend.db.models import ParentChunk
+from backend.indexing.manifest import IndexVersionVerification, expected_chunk_set
 from backend.infra.cache import cache
 from backend.infra.database import SessionLocal
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
-
-@dataclass(frozen=True)
-class ParentVersionVerification:
-    """父块版本与预期 manifest 的精确核验结果。"""
-
-    expected_ids: tuple[str, ...]
-    actual_ids: tuple[str, ...]
-    missing_ids: tuple[str, ...]
-    unexpected_ids: tuple[str, ...]
-    duplicate_ids: tuple[str, ...]
-    metadata_mismatch_ids: tuple[str, ...]
-    expected_count: int
-    actual_count: int
-    exact: bool
 
 
 def _scope_value(field: str, value: str) -> str:
@@ -336,15 +320,10 @@ class ParentChunkStore:
         document_version_id: str,
         expected_chunk_ids: Iterable[str],
         index_version: str | None = None,
-    ) -> ParentVersionVerification:
+    ) -> IndexVersionVerification:
         """核验父块 ID、count、重复项和完整 artifact metadata。"""
 
-        expected_ids = tuple(expected_chunk_ids)
-        if any(not isinstance(item, str) or not item.strip() for item in expected_ids):
-            raise ValueError("expected_chunk_ids must contain non-empty strings")
-        if len(set(expected_ids)) != len(expected_ids):
-            raise ValueError("expected_chunk_ids must be unique")
-
+        expected = expected_chunk_set(expected_chunk_ids)
         with SessionLocal() as db:
             rows = self._version_query(
                 db,
@@ -355,14 +334,6 @@ class ParentChunkStore:
                 index_version=index_version,
             ).all()
 
-        actual_ids = tuple(row.chunk_id for row in rows)
-        expected_set = set(expected_ids)
-        actual_set = set(actual_ids)
-        duplicate_ids = tuple(
-            sorted(
-                chunk_id for chunk_id, count in Counter(actual_ids).items() if count > 1
-            )
-        )
         roots = {
             row.chunk_id: self._to_dict(row) for row in rows if row.chunk_level == 1
         }
@@ -378,28 +349,8 @@ class ParentChunkStore:
                 )
             ):
                 mismatches.append(row.chunk_id)
-        metadata_mismatch_ids = tuple(sorted(mismatches))
-        missing_ids = tuple(sorted(expected_set - actual_set))
-        unexpected_ids = tuple(sorted(actual_set - expected_set))
-        expected_count = len(expected_ids)
-        actual_count = len(actual_ids)
-        exact = (
-            not missing_ids
-            and not unexpected_ids
-            and not duplicate_ids
-            and not metadata_mismatch_ids
-            and expected_count == actual_count
-        )
-        return ParentVersionVerification(
-            expected_ids=expected_ids,
-            actual_ids=actual_ids,
-            missing_ids=missing_ids,
-            unexpected_ids=unexpected_ids,
-            duplicate_ids=duplicate_ids,
-            metadata_mismatch_ids=metadata_mismatch_ids,
-            expected_count=expected_count,
-            actual_count=actual_count,
-            exact=exact,
+        return IndexVersionVerification.compare(
+            expected, (row.chunk_id for row in rows), mismatches
         )
 
     def delete_by_version(
