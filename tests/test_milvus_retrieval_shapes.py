@@ -1,20 +1,32 @@
-import importlib.util
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import Mock
 
 from pymilvus.exceptions import ParamError
+from pymilvus.grpc_gen import schema_pb2
+
+from backend.indexing import milvus_client as milvus
 
 
-MODULE_NAME = "milvus_client_shape_under_test"
-SPEC = importlib.util.spec_from_file_location(
-    MODULE_NAME,
-    Path(__file__).resolve().parents[1] / "backend" / "indexing" / "milvus_client.py",
-)
-milvus = importlib.util.module_from_spec(SPEC)
-sys.modules[MODULE_NAME] = milvus
-SPEC.loader.exec_module(milvus)
+def versioned_entity():
+    return {
+        "text": "versioned evidence",
+        "filename": "guide.md",
+        "file_type": "markdown",
+        "page_number": 1,
+        "chunk_id": "version-1::guide.md::p1::l3::0",
+        "parent_chunk_id": "parent",
+        "root_chunk_id": "root",
+        "chunk_level": 3,
+        "chunk_idx": 0,
+        "tenant_id": "tenant-1",
+        "knowledge_base_id": "kb-1",
+        "document_id": "doc-1",
+        "document_version_id": "version-1",
+        "section_id": "section-1",
+        "acl_tags": ["team:legal"],
+        "index_version": "index-v2",
+        "content_hash": "a" * 64,
+    }
 
 
 class MilvusRetrievalShapeTests(unittest.TestCase):
@@ -65,103 +77,41 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         invoke(self._store(response))
 
-    def test_valid_hit_accepts_the_milvus_entity_envelope(self):
-        response = [
-            [
-                {
-                    "id": 7,
-                    "distance": 0.85,
-                    "entity": {
-                        "text": "evidence",
-                        "filename": "guide.md",
-                        "chunk_id": "chunk-1",
-                    },
-                }
-            ]
-        ]
+    def test_versioned_hit_preserves_only_requested_fields(self):
+        entity = versioned_entity()
+        hit = {"id": 8, "distance": 0.9, "entity": {**entity, "private": "hidden"}}
+        self.assertEqual(
+            [{**entity, "id": 8, "score": 0.9}],
+            self._hybrid(self._store([[hit]])),
+        )
 
-        for invoke in (self._hybrid, self._dense):
-            with self.subTest(invoke=invoke.__name__):
-                self.assertEqual(
-                    {
-                        "id": 7,
-                        "text": "evidence",
-                        "filename": "guide.md",
-                        "file_type": "",
-                        "page_number": 0,
-                        "chunk_id": "chunk-1",
-                        "parent_chunk_id": "",
-                        "root_chunk_id": "",
-                        "chunk_level": 0,
-                        "chunk_idx": 0,
-                        "tenant_id": "default",
-                        "knowledge_base_id": "",
-                        "document_id": "",
-                        "document_version_id": "",
-                        "section_id": "",
-                        "acl_tags": [],
-                        "index_version": "v1",
-                        "content_hash": None,
-                        "score": 0.85,
-                    },
-                    invoke(self._store(response))[0],
-                )
+    def test_milvus_array_keeps_acl_tags_as_serializable_strings(self):
+        entity = versioned_entity()
+        entity["acl_tags"] = schema_pb2.StringArray(data=["team:legal", "public"]).data
+        hit = {"id": 8, "distance": 0.9, "entity": entity}
+        result = self._hybrid(self._store([[hit]]))[0]
+        self.assertIsInstance(result["acl_tags"], list)
+        self.assertEqual(["team:legal", "public"], result["acl_tags"])
 
-    def test_versioned_hit_returns_catalog_metadata(self):
-        response = [
-            [
-                {
-                    "id": 8,
-                    "distance": 0.9,
-                    "entity": {
-                        "text": "versioned evidence",
-                        "filename": "guide.md",
-                        "chunk_id": "version-1::guide.md::p1::l3::0",
-                        "tenant_id": "tenant-1",
-                        "knowledge_base_id": "kb-1",
-                        "document_id": "doc-1",
-                        "document_version_id": "version-1",
-                        "section_id": "section-1",
-                        "acl_tags": ["team:legal"],
-                        "index_version": "index-v2",
-                        "content_hash": "a" * 64,
-                    },
-                }
-            ]
-        ]
+    def test_incomplete_identity_never_gets_synthetic_defaults(self):
+        for field in (*milvus.CATALOG_METADATA_FIELDS, "filename", "chunk_id"):
+            for value in (None, "", " "):
+                entity = versioned_entity()
+                if value is None:
+                    del entity[field]
+                else:
+                    entity[field] = value
+                hit = {"id": 8, "distance": 0.9, "entity": entity}
+                with (
+                    self.subTest(field=field, value=value),
+                    self.assertRaises(ValueError),
+                ):
+                    self._hybrid(self._store([[hit]]))
 
-        hit = self._dense(self._store(response))[0]
-
-        self.assertEqual("tenant-1", hit["tenant_id"])
-        self.assertEqual("kb-1", hit["knowledge_base_id"])
-        self.assertEqual("doc-1", hit["document_id"])
-        self.assertEqual("version-1", hit["document_version_id"])
-        self.assertEqual("section-1", hit["section_id"])
-        self.assertEqual(["team:legal"], hit["acl_tags"])
-        self.assertEqual("index-v2", hit["index_version"])
-        self.assertEqual("a" * 64, hit["content_hash"])
-
-    def test_versioned_hit_rejects_missing_or_invalid_content_hash(self):
-        for content_hash in (None, "", "not-a-sha256"):
-            response = [
-                [
-                    {
-                        "id": 8,
-                        "distance": 0.9,
-                        "entity": {
-                            "text": "versioned evidence",
-                            "filename": "guide.md",
-                            "chunk_id": "version-1::guide.md::p1::l3::0",
-                            "document_version_id": "version-1",
-                            "content_hash": content_hash,
-                        },
-                    }
-                ]
-            ]
-
-            with self.subTest(content_hash=content_hash):
-                with self.assertRaises(ValueError):
-                    self._dense(self._store(response))
+    def test_invalid_content_hash_cannot_be_used_as_evidence(self):
+        entity = {**versioned_entity(), "content_hash": "not-a-sha256"}
+        with self.assertRaises(ValueError):
+            self._hybrid(self._store([[{"id": 8, "distance": 0.9, "entity": entity}]]))
 
     def test_generic_param_error_is_not_misclassified_as_hybrid_capability(self):
         store = self._store([[]])

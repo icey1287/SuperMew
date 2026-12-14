@@ -6,7 +6,7 @@ import math
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Callable, Iterator, TypeVar
@@ -56,6 +56,10 @@ RETRIEVAL_OUTPUT_FIELDS = [
     "chunk_idx",
     *CATALOG_METADATA_FIELDS,
 ]
+_HIT_FIELDS = frozenset(RETRIEVAL_OUTPUT_FIELDS)
+_HIT_TEXT_FIELDS = {"text", "filename", "chunk_id", *CATALOG_METADATA_FIELDS} - {
+    "acl_tags"
+}
 _CATALOG_SCHEMA_FIELDS = {
     "id",
     "dense_embedding",
@@ -158,55 +162,31 @@ def _single_query_hits(results) -> list[Mapping]:
 
 
 def _format_retrieval_hit(hit: Mapping) -> dict:
-    entity_value = hit.get("entity")
-    entity = entity_value if entity_value is not None else hit
-    if not isinstance(entity, Mapping):
+    entity = hit.get("entity")
+    if not isinstance(entity, Mapping) or "id" not in hit:
         raise ValueError("invalid Milvus hit entity")
-    text = entity.get("text")
-    chunk_id = entity.get("chunk_id")
+    if not _HIT_FIELDS.issubset(entity):
+        raise ValueError("Milvus hit is missing versioned fields")
+    for field in _HIT_TEXT_FIELDS:
+        if not isinstance(entity[field], str) or not entity[field].strip():
+            raise ValueError(f"Milvus hit is missing {field}")
+    # PyMilvus 的 ARRAY 可能是 Protobuf RepeatedScalarContainer。
+    tags = entity["acl_tags"]
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
+        raise ValueError("invalid Milvus acl_tags")
+    if not _SHA256_RE.fullmatch(entity["content_hash"]):
+        raise ValueError("Milvus hit has an invalid content_hash")
     distance = hit.get("distance")
-    if "id" not in hit or not isinstance(text, str) or not text.strip():
-        raise ValueError("Milvus hit is missing required fields")
-    if not isinstance(chunk_id, str) or not chunk_id.strip():
-        raise ValueError("Milvus hit is missing chunk_id")
     if (
         isinstance(distance, bool)
         or not isinstance(distance, (int, float))
-        or not math.isfinite(float(distance))
+        or not math.isfinite(distance)
     ):
         raise ValueError("Milvus hit has an invalid distance")
-    acl_tags = entity.get("acl_tags", [])
-    if not isinstance(acl_tags, list):
-        acl_tags = []
-    document_version_id = entity.get("document_version_id", "")
-    content_hash_value = entity.get("content_hash")
-    content_hash = (
-        content_hash_value.lower()
-        if isinstance(content_hash_value, str)
-        and _SHA256_RE.fullmatch(content_hash_value)
-        else None
-    )
-    if document_version_id and content_hash is None:
-        raise ValueError("versioned Milvus hit is missing a valid content_hash")
     return {
-        "id": hit.get("id"),
-        "text": text,
-        "filename": entity.get("filename", ""),
-        "file_type": entity.get("file_type", ""),
-        "page_number": entity.get("page_number", 0),
-        "chunk_id": chunk_id,
-        "parent_chunk_id": entity.get("parent_chunk_id", ""),
-        "root_chunk_id": entity.get("root_chunk_id", ""),
-        "chunk_level": entity.get("chunk_level", 0),
-        "chunk_idx": entity.get("chunk_idx", 0),
-        "tenant_id": entity.get("tenant_id", "default"),
-        "knowledge_base_id": entity.get("knowledge_base_id", ""),
-        "document_id": entity.get("document_id", ""),
-        "document_version_id": document_version_id,
-        "section_id": entity.get("section_id", ""),
-        "acl_tags": acl_tags,
-        "index_version": entity.get("index_version", "v1"),
-        "content_hash": content_hash,
+        "id": hit["id"],
+        **{field: entity[field] for field in RETRIEVAL_OUTPUT_FIELDS},
+        "acl_tags": list(tags),
         "score": float(distance),
     }
 

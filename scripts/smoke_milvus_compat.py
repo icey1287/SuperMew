@@ -140,6 +140,9 @@ def main() -> int:
         if not hybrid or hybrid[0]["chunk_id"] != "chunk-alpha":
             raise AssertionError(f"unexpected hybrid result: {hybrid!r}")
 
+        if any(hit["acl_tags"] != ["public"] for hit in hybrid):
+            raise AssertionError("Milvus ARRAY tags were lost")
+
         deleted = store.delete_by_version(
             tenant_id="default",
             knowledge_base_id="kb-smoke",
