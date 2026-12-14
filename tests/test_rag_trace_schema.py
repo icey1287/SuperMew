@@ -38,22 +38,17 @@ class RagTraceSchemaTests(unittest.TestCase):
             {
                 "retrieval_index_id": "a" * 64,
                 "retrieval_target_count": 2,
-                "retrieval_required_target_count": 1,
-                "retrieval_optional_target_count": 1,
-                "retrieval_optional_missing_count": 1,
                 "deduplicated_recall_count": 3,
                 "retrieval_target_results": [
                     {
                         "collection_name": "embeddings_collection_catalog_v1",
-                        "required": True,
                         "mode": "hybrid",
                         "hit_count": 3,
                         "raw_filter": "must-not-persist",
                     },
                     {
                         "collection_name": "archive_catalog_v1",
-                        "required": False,
-                        "mode": "missing_optional",
+                        "mode": "hybrid",
                         "hit_count": 0,
                     },
                 ],

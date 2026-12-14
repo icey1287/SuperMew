@@ -45,8 +45,7 @@ class RetrievalTargetTrace(StrictSchema):
         max_length=160,
         pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,159}$",
     )
-    required: bool
-    mode: Literal["hybrid", "dense_fallback", "missing_optional"]
+    mode: Literal["hybrid", "dense_fallback"]
     hit_count: int = Field(ge=0)
 
 
@@ -111,7 +110,6 @@ class RagSubTrace(StrictSchema):
     retrieval_pipeline: Optional[str] = None
     candidate_k: Optional[int] = None
     candidate_k_source: Optional[str] = None
-    candidate_k_config_error: Optional[str] = None
     retrieval_candidate_multiplier: Optional[int] = None
     retrieval_top_k: Optional[int] = None
     recall_count: Optional[int] = None
@@ -120,9 +118,6 @@ class RagSubTrace(StrictSchema):
         default=None, min_length=1, max_length=128
     )
     retrieval_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_required_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_optional_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_optional_missing_count: Optional[int] = Field(default=None, ge=0)
     retrieval_target_results: Optional[List[RetrievalTargetTrace]] = None
     post_merge_candidate_count: Optional[int] = None
     candidate_count: Optional[int] = None

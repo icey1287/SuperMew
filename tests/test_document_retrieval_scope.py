@@ -60,7 +60,7 @@ def test_candidate_is_invisible_and_snapshot_keeps_old_current():
 
     before = scope.resolve(tenant_id="default")
     before_target = before.targets[0]
-    assert before_target.document_version_ids == ("version-v1",)
+    assert "version-v1" in before_target.filter_expr
     assert "version-v2" not in before_target.filter_expr
 
     document.current_version = _version("version-v2")
@@ -69,8 +69,9 @@ def test_candidate_is_invisible_and_snapshot_keeps_old_current():
     after = scope.resolve(tenant_id="default")
 
     assert before.index_id == "index-v1"
-    assert before_target.document_version_ids == ("version-v1",)
-    assert after.targets[0].document_version_ids == ("version-v2",)
+    assert "version-v1" in before_target.filter_expr
+    assert "version-v2" in after.targets[0].filter_expr
+    assert "version-v1" not in after.targets[0].filter_expr
     assert after.index_id == "index-v2"
 
 
@@ -104,8 +105,10 @@ def test_targets_are_grouped_by_collection_and_exact_version_identity():
         "embeddings_collection_catalog_v1",
     ]
     archive, current = snapshot.targets
-    assert archive.document_version_ids == ("version-3",)
-    assert current.document_version_ids == ("version-1", "version-2")
+    assert "version-3" in archive.filter_expr
+    assert "version-1" not in archive.filter_expr
+    assert "version-1" in current.filter_expr and "version-2" in current.filter_expr
+    assert "version-3" not in current.filter_expr
     assert 'tenant_id == "tenant-a"' in current.filter_expr
     assert "chunk_level == 3" in current.filter_expr
     assert "version-4" not in current.filter_expr
@@ -122,8 +125,9 @@ def test_catalog_scope_and_index_identity_come_from_one_atomic_snapshot():
     snapshot = DocumentRetrievalScope(catalog).resolve(tenant_id="default")
 
     assert catalog.snapshot_calls == 1
-    assert snapshot.catalog_document_count == 3
-    assert snapshot.current_document_count == 3
+    assert snapshot.index_id == catalog.index_id
+    assert len(snapshot.targets) == 1
+    assert all(f"version-{i}" in snapshot.targets[0].filter_expr for i in range(3))
 
 
 def test_catalog_failure_is_not_converted_to_empty_scope():

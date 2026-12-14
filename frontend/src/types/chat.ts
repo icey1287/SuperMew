@@ -25,8 +25,7 @@ export interface RetrievedChunk {
 
 export interface RetrievalTargetTrace {
   collection_name: string;
-  required: boolean;
-  mode: 'hybrid' | 'dense_fallback' | 'missing_optional';
+  mode: 'hybrid' | 'dense_fallback';
   hit_count: number;
 }
 
@@ -58,16 +57,12 @@ export interface RagTraceFields {
   retrieval_pipeline?: string;
   retrieval_mode?: string;
   candidate_k?: number;
-  candidate_k_config_error?: string;
   candidate_k_source?: string;
   retrieval_candidate_multiplier?: number;
   recall_count?: number | null;
   deduplicated_recall_count?: number | null;
   retrieval_index_id?: string;
   retrieval_target_count?: number;
-  retrieval_required_target_count?: number;
-  retrieval_optional_target_count?: number;
-  retrieval_optional_missing_count?: number;
   retrieval_target_results?: RetrievalTargetTrace[];
   post_merge_candidate_count?: number | null;
   candidate_count?: number | null;

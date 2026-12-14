@@ -97,8 +97,6 @@ def load_utils(env):
                 tenant_id=kwargs["tenant_id"],
                 index_id="test-index",
                 targets=(RetrievalTarget("test_collection", "chunk_level == 3"),),
-                current_document_count=1,
-                catalog_document_count=1,
             )
 
     module_name = f"rag_utils_under_test_{id(embedding_service)}"

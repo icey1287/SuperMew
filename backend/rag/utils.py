@@ -47,9 +47,6 @@ RETRIEVAL_TRACE_FIELDS = (
     "deduplicated_recall_count",
     "retrieval_index_id",
     "retrieval_target_count",
-    "retrieval_required_target_count",
-    "retrieval_optional_target_count",
-    "retrieval_optional_missing_count",
     "retrieval_target_results",
     "post_merge_candidate_count",
     "candidate_count",
@@ -405,16 +402,14 @@ def _retrieve_target(
     candidate_k: int,
     vector_deadline: float,
     cancellation: Callable[[], bool] | None,
-) -> tuple[bool, str, List[dict]]:
+) -> tuple[str, List[dict]]:
     """读取单个 target；hybrid capability 降级只影响这个 target。"""
 
-    def _call() -> tuple[bool, str, List[dict]]:
+    def _call() -> tuple[str, List[dict]]:
         store = _milvus_manager.with_collection(target.collection_name)
         with store.search_session() as search:
             if not search.has_collection():
-                if target.required:
-                    raise RuntimeError("required Milvus target collection is missing")
-                return True, "missing_optional", []
+                raise RuntimeError("Milvus target collection is missing")
             try:
                 documents = search.hybrid_retrieve(
                     dense_embedding=dense_embedding,
@@ -432,7 +427,7 @@ def _retrieve_target(
                     timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
                 )
                 mode = "dense_fallback"
-            return False, mode, _validate_retrieved_documents(documents)
+            return mode, _validate_retrieved_documents(documents)
 
     return _provider_executor.call(
         _call,
@@ -546,9 +541,6 @@ def retrieve_documents(
             retrieval_context={
                 "retrieval_index_id": snapshot.index_id,
                 "retrieval_target_count": 0,
-                "retrieval_required_target_count": 0,
-                "retrieval_optional_target_count": 0,
-                "retrieval_optional_missing_count": 0,
                 "retrieval_target_results": [],
             },
         )
@@ -588,9 +580,8 @@ def retrieve_documents(
     target_groups: List[List[dict]] = []
     target_results: list[dict[str, Any]] = []
     active_modes: list[str] = []
-    optional_missing_count = 0
     for target in snapshot.targets:
-        missing, mode, documents = _retrieve_target(
+        mode, documents = _retrieve_target(
             target,
             dense_embedding=dense_embedding,
             query=query,
@@ -598,15 +589,11 @@ def retrieve_documents(
             vector_deadline=vector_deadline,
             cancellation=cancellation,
         )
-        if missing:
-            optional_missing_count += 1
-        else:
-            active_modes.append(mode)
-            target_groups.append(documents)
+        active_modes.append(mode)
+        target_groups.append(documents)
         target_results.append(
             {
                 "collection_name": target.collection_name,
-                "required": bool(target.required),
                 "mode": mode,
                 "hit_count": len(documents),
             }
@@ -614,9 +601,7 @@ def retrieve_documents(
 
     retrieved = _interleave_target_documents(target_groups)
     mode_set = set(active_modes)
-    if not active_modes:
-        retrieval_mode = "catalog_empty"
-    elif mode_set == {"hybrid"}:
+    if mode_set == {"hybrid"}:
         retrieval_mode = "hybrid"
     elif mode_set == {"dense_fallback"}:
         retrieval_mode = "dense_fallback"
@@ -628,13 +613,6 @@ def retrieve_documents(
     retrieval_context = {
         "retrieval_index_id": snapshot.index_id,
         "retrieval_target_count": len(snapshot.targets),
-        "retrieval_required_target_count": sum(
-            1 for target in snapshot.targets if target.required
-        ),
-        "retrieval_optional_target_count": sum(
-            1 for target in snapshot.targets if not target.required
-        ),
-        "retrieval_optional_missing_count": optional_missing_count,
         "retrieval_target_results": target_results,
     }
 

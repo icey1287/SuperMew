@@ -60,10 +60,7 @@
           检索模式：{{ msg.ragTrace.retrieval_mode }}
         </div>
         <div v-if="msg.ragTrace.retrieval_target_count !== undefined" class="trace-line">
-          检索目标：{{ msg.ragTrace.retrieval_target_count }} 个 （必需
-          {{ msg.ragTrace.retrieval_required_target_count ?? 0 }}，可选
-          {{ msg.ragTrace.retrieval_optional_target_count ?? 0 }}，缺失
-          {{ msg.ragTrace.retrieval_optional_missing_count ?? 0 }}）
+          检索目标 {{ msg.ragTrace.retrieval_target_count }} 个
         </div>
         <div
           v-for="target in msg.ragTrace.retrieval_target_results || []"
@@ -286,9 +283,6 @@ const formatCandidateKLabel = (trace: RagTrace) => {
     return '';
   }
   const k = trace.candidate_k;
-  if (trace.candidate_k_config_error) {
-    return `Milvus 候选池：${k}（${trace.candidate_k_config_error}，已回退倍数计算）`;
-  }
   if (trace.candidate_k_source === 'env') {
     return `Milvus 候选池：${k}（环境变量 RETRIEVAL_CANDIDATE_K）`;
   }

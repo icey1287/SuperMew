@@ -25,13 +25,11 @@ def _utils(**overrides):
 def _target(
     collection: str,
     *,
-    required: bool = True,
     filter_expr: str = "chunk_level == 3",
 ):
     return RetrievalTarget(
         collection_name=collection,
         filter_expr=filter_expr,
-        required=required,
     )
 
 
@@ -40,8 +38,6 @@ def _snapshot(*targets, index_id="index-current", tenant_id="tenant-a"):
         tenant_id=tenant_id,
         index_id=index_id,
         targets=tuple(targets),
-        current_document_count=len(targets),
-        catalog_document_count=len(targets),
     )
 
 
@@ -248,7 +244,7 @@ def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
 def test_multiple_catalog_collections_are_routed_and_deduplicated():
     utils = _utils()
     primary = _target("catalog_v1")
-    archive = _target("archive_catalog_v1", required=False)
+    archive = _target("archive_catalog_v1")
     utils._document_retrieval_scope = Scope(_snapshot(primary, archive))
     utils._embedding_service = Embedding()
     utils._milvus_manager = RoutedStore(
@@ -277,8 +273,11 @@ def test_multiple_catalog_collections_are_routed_and_deduplicated():
     ]
     assert result["meta"]["recall_count"] == 4
     assert result["meta"]["deduplicated_recall_count"] == 3
-    assert result["meta"]["retrieval_optional_target_count"] == 1
-    assert result["meta"]["retrieval_optional_missing_count"] == 0
+    assert result["meta"]["retrieval_target_results"] == [
+        {"collection_name": "catalog_v1", "mode": "hybrid", "hit_count": 2},
+        {"collection_name": "archive_catalog_v1", "mode": "hybrid", "hit_count": 2},
+    ]
+    assert len(utils._embedding_service.calls) == 1
 
 
 def test_multi_collection_hybrid_fallback_is_isolated_to_one_target():
@@ -317,23 +316,6 @@ def test_required_missing_collection_is_typed_provider_failure():
 
     assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
     assert store.has_calls == 2
-
-
-def test_optional_missing_catalog_collection_is_a_healthy_skip():
-    utils = _utils()
-    archive = _target("archive_catalog_v1", required=False)
-    utils._document_retrieval_scope = Scope(_snapshot(archive))
-    utils._embedding_service = Embedding()
-    utils._milvus_manager = RoutedStore(
-        {"archive_catalog_v1": TargetStore(exists=False)}
-    )
-
-    result = utils.retrieve_documents("question", top_k=1, tenant_id="tenant-a")
-
-    assert result["docs"] == []
-    assert result["meta"]["retrieval_mode"] == "catalog_empty"
-    assert result["meta"]["retrieval_optional_missing_count"] == 1
-    assert result["meta"]["retrieval_empty"] is True
 
 
 def test_catalog_failure_is_typed_before_embedding_and_never_becomes_empty():
