@@ -12,7 +12,8 @@ from uuid import uuid4
 
 from sqlalchemy import Select, and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
+from sqlalchemy.orm.query import RowReturningQuery
 
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
@@ -510,7 +511,7 @@ class DocumentCatalog:
         tenant_id: str,
         canonical_name: str,
         knowledge_base_id: str | None,
-    ):
+    ) -> Query[Document]:
         query = db.query(Document).filter(
             Document.tenant_id == tenant_id,
             Document.canonical_name == canonical_name,
@@ -650,7 +651,9 @@ class DocumentCatalog:
         return records
 
     @staticmethod
-    def _index_jobs(db: Session):
+    def _index_jobs(
+        db: Session,
+    ) -> RowReturningQuery[tuple[IndexJob, DocumentVersion, Document]]:
         return (
             db.query(IndexJob, DocumentVersion, Document)
             .join(DocumentVersion, DocumentVersion.id == IndexJob.document_version_id)

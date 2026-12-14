@@ -569,7 +569,7 @@ def _job_message(job: IndexJobRecord, active: str) -> str:
     code = job.error_code
     if not code:
         return action
-    reason = {
+    reasons: dict[str, str] = {
         ErrorCode.EMBEDDING_TIMEOUT: "单个片段的向量计算超时",
         ErrorCode.EMBEDDING_UNAVAILABLE: "向量编码服务不可用",
         ErrorCode.PROVIDER_TIMEOUT: f"{_STEP_LABELS[active]}超时",
@@ -577,7 +577,8 @@ def _job_message(job: IndexJobRecord, active: str) -> str:
         ErrorCode.VECTOR_STORE_UNAVAILABLE: "向量存储不可用",
         ErrorCode.DOCUMENT_PARSE_FAILED: "无法解析文档或提取有效文字",
         ErrorCode.STORAGE_UNAVAILABLE: "存储服务不可用",
-    }.get(code, _STEP_LABELS[active] + "未完成")
+    }
+    reason = reasons.get(code, _STEP_LABELS[active] + "未完成")
     return f"{action}，{reason}（{code}）"
 
 
