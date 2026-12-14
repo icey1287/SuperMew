@@ -13,8 +13,6 @@ SuperMew 是一个桌面端知识库助手。上传一份产品手册，试着�
 
 准备 Python 3.12+、[uv](https://docs.astral.sh/uv/)、Node.js 20.19.x 或 22.12+、npm 10+ 和 Docker Compose。以下命令在仓库根目录执行。
 
-> **首次运行需要空库。** 本分支从 `0001_initial` 开始，不读取以前版本的账号、对话或知识库。已有部署请先按[新存储初始化步骤](docs/runbooks/deployment.md#使用新存储初始化)隔离数据。新创建的对话可以重放，文档换版后仍能查看回答当时的段落。
-
 ### 1. 配置本地环境
 
 ```bash
@@ -24,11 +22,11 @@ openssl rand -hex 32
 
 编辑本机 `.env`。把刚生成的随机值填给 `JWT_SECRET_KEY`，再单独生成一个值作为 `ADMIN_INVITE_CODE`，用于注册管理知识库的账号。留空会关闭管理员注册。模型密钥填入 `ARK_API_KEY`，不要把密钥写进前端、示例文件或 Git。
 
-[配置模板](.env.example)中的模型名均留空。对话只需指定 `MODEL`。规划和改写使用 `FAST_MODEL`，证据评分使用 `GRADE_MODEL`，两项分别留空时都使用主模型。下面是使用 Intern 服务的例子。
+[配置模板](.env.example)中的模型名均留空。对话只需指定 `MODEL`。规划和改写使用 `FAST_MODEL`，证据评分使用 `GRADE_MODEL`，两项分别留空时都使用主模型。
 
 ```dotenv
-BASE_URL=https://discovery-api.intern-ai.org.cn/v1
-MODEL=deepseek-v4.1-flash-1017
+BASE_URL=
+MODEL=
 FAST_MODEL=
 GRADE_MODEL=
 SYSTEM_ONE_MODEL=
@@ -64,26 +62,6 @@ uv run --locked python -m backend.tools.registry_cli validate
 
 更新同名文件期间，当前内容仍可查询。更新成功会替换当前内容并清理旧文件和索引。最终失败只清理本次上传，刷新后仍能查看失败原因。已有回答中的引用保留当时的原文。详见[替换流程](docs/adr/0015-document-version-publication.md)和[本机编码与检索对照](docs/adr/0013-async-provider-runtime.md#本机编码与检索对照)。
 
-## 用一份手册看懂检索
-
-把下列内容以 UTF-8 存成 `星野投影仪.html`。这是一个虚构的产品示例。
-
-```html
-<!doctype html>
-<meta charset="utf-8">
-<title>星野投影仪使用说明</title>
-<h1>星野系列</h1>
-<h2>P2 续航与充电</h2>
-<p>星野 P2 在节能模式下最长续航 135 分钟，标准模式可连续播放 90 分钟。请使用随附的 65 W 适配器。</p>
-<h2>Mini 电池信息</h2>
-<p>星野 Mini 在节能模式下最长续航 180 分钟，标准模式可连续播放 110 分钟。请使用 45 W 适配器。</p>
-```
-
-1. 在「知识库」中上传文件，等索引发布完成。进入「智能对话」，在欢迎页点击「知识库」进入「知识库问答」。
-2. 问 **星野 P2 在节能模式下最长续航多久？请引用原文。** 点击引用编号，在「P2 续航与充电」里核对 135 分钟。
-3. 新开对话，问 **星野 P2 和星野 Mini 的节能续航和适配器功率分别是多少？** 如果发生拆题，展开检索过程，查看各分支找到的段落。再单独问 **我的星野投影仪能用多久？** 若助手请求澄清，刷新页面后补充「Mini，节能模式」，观察同一轮对话继续执行。
-4. 将 135 改为 150，以相同文件名重新上传。发布后新开对话再问 P2。新回答应引用 150 分钟，第一轮对话仍能展开当时的 135 分钟原文。模型是否拆题或追问取决于问题、历史和命中的证据。
-
 ## 从一次提问读源码
 
 用户明确选择内置知识库模式，且首问没有历史、长期记忆或超长输入时，直接把原问题交给知识库工具。这省去一次让模型选择工具和改写查询的请求。工具仍通过 LangChain 的调用限制、权限检查和审计。普通聊天、带历史的追问以及改过指令的 Skill 继续由模型选择工具。
@@ -113,7 +91,7 @@ uv run --locked python -m backend.tools.registry_cli validate
 
 有些状态需要独立保存。用于检索的新版本可以替换旧索引，但旧消息需要保留当时的原文。投递失败的事件需要重试，已经完成的对话无需再写一份完整回答。为什么索引、清理和退役分开管理，以及怎样减少重复存储，见[数据库表与实测数据](docs/adr/0027-storage-and-replay.md)。
 
-[![SuperMew 系统架构](docs/architecture/assets/supermew-system-architecture.png)](docs/architecture/supermew-system-architecture.html)
+![SuperMew 系统架构](docs/architecture/assets/supermew-system-architecture.png)
 
 [本地打开交互图](docs/architecture/supermew-system-architecture.html) · [架构图源文件](docs/architecture/supermew-system-architecture.archify.json) · [领域术语](CONTEXT.md)
 
