@@ -23,10 +23,6 @@ from backend.rag.checkpoint_state import (
     restore_resume_result,
 )
 from backend.rag.outcomes import needs_human_input
-from backend.rag.runtime_context import (
-    assert_checkpoint_tenant,
-    bind_rag_runtime_context,
-)
 from backend.runs.state import RunStatus
 
 
@@ -487,6 +483,35 @@ class HitlCheckpointRepository:
             return [PendingResume(**row) for row in db.execute(statement).mappings()]
 
 
+def assert_checkpoint_tenant(
+    state: dict,
+    context: RunRequestContext,
+) -> str:
+    checkpoint_tenant = state.get("tenant_id")
+    if not isinstance(checkpoint_tenant, str) or not checkpoint_tenant.strip():
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint 缺少 tenant 上下文",
+            status_code=409,
+        )
+    checkpoint_tenant = checkpoint_tenant.strip()
+    try:
+        context_tenant = context.require_tenant_id()
+    except ValueError as exc:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL 恢复缺少 tenant 上下文",
+            status_code=409,
+        ) from exc
+    if checkpoint_tenant != context_tenant:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint tenant 不匹配",
+            status_code=409,
+        )
+    return checkpoint_tenant
+
+
 class CheckpointedRagRunner:
     def __init__(
         self,
@@ -593,8 +618,7 @@ class CheckpointedRagRunner:
                 result=restore_resume_result(state) if "docs" in state else state,
                 fencing_token=consumed.fencing_token,
             )
-        with bind_rag_runtime_context(context):
-            result = resume_rag_state(state, consumed.answer)
+        result = resume_rag_state(state, consumed.answer, context)
         return self._outcome(
             result=result,
             run_id=run_id,

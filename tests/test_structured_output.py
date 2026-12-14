@@ -17,7 +17,6 @@ from backend.model_control import (
 )
 from backend.providers import ProviderError
 from backend.rag import pipeline
-from backend.rag.runtime_context import bind_rag_runtime_context
 from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
 
@@ -94,13 +93,13 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
         model = registry.get(ModelRole.GRADER, snapshot=snapshot)
 
         def invoke():
-            with bind_rag_runtime_context(ctx):
-                return pipeline._invoke_structured_model(
-                    model,
-                    snapshot.require(ModelRole.GRADER),
-                    Decision,
-                    "Is this relevant?",
-                )
+            return pipeline._invoke_structured_model(
+                ctx,
+                model,
+                snapshot.require(ModelRole.GRADER),
+                Decision,
+                "Is this relevant?",
+            )
 
         ctx = RunRequestContext.for_sync(
             user_id="u", thread_id="test", model_snapshot=snapshot
@@ -160,8 +159,7 @@ def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
         return Model()
 
     monkeypatch.setattr(pipeline.model_registry, "get", get_model)
-    with bind_rag_runtime_context(ctx):
-        result = pipeline.rewrite_query_once("How do I deploy?")
+    result = pipeline.rewrite_query_once("How do I deploy?", ctx)
     assert result["rewrite_method"] == "step_back"
     assert observed == [method]
 
@@ -173,7 +171,6 @@ def test_rag_model_calls_require_the_run_snapshot(monkeypatch):
     monkeypatch.setattr(pipeline.model_registry, "get", unexpected_model)
     ctx = RunRequestContext.for_sync(user_id="u", thread_id="test")
     with (
-        bind_rag_runtime_context(ctx),
         pytest.raises(ValueError, match="model_snapshot"),
     ):
-        pipeline.rewrite_query_once("How do I deploy?")
+        pipeline.rewrite_query_once("How do I deploy?", ctx)

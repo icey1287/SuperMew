@@ -8,12 +8,12 @@ import pytest
 from langchain_openai import ChatOpenAI
 
 from backend.rag import pipeline
-from backend.rag.runtime_context import bind_rag_runtime_context
+from langgraph.runtime import Runtime
 from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def request_context():
     ctx = RunRequestContext.for_sync(
         user_id="alice",
@@ -21,13 +21,13 @@ def request_context():
         tenant_id="a",
         model_snapshot=TEST_MODEL_SNAPSHOT,
     )
-    with bind_rag_runtime_context(ctx):
-        yield ctx
+    yield ctx
     ctx.close()
 
 
 def decide(
     monkeypatch,
+    request_context,
     payload,
     *,
     question="月光蓝外壳保修多久？",
@@ -78,7 +78,8 @@ def decide(
                 "docs": [{"filename": "手册", "text": "月光蓝外壳的保修期为三年。"}],
                 "question": question,
                 **state,
-            }
+            },
+            Runtime(context=request_context),
         )
     return result, requests, slow
 
@@ -87,8 +88,10 @@ def scores(covered=0.99, clear=0.98):
     return {"answers": {"covered": {"noul": covered}, "clear": {"noul": clear}}}
 
 
-def test_system_one_accepts_only_confident_unambiguous_evidence(monkeypatch):
-    result, requests, slow = decide(monkeypatch, scores())
+def test_system_one_accepts_only_confident_unambiguous_evidence(
+    monkeypatch, request_context
+):
+    result, requests, slow = decide(monkeypatch, request_context, scores())
     assert result["route"] == "answer"
     assert result["retrieval_status"] == "answerable"
     assert "System One" in result["rag_trace"]["evidence_reason"]
@@ -113,8 +116,10 @@ def test_system_one_accepts_only_confident_unambiguous_evidence(monkeypatch):
         {"rewrite_count": 1},
     ],
 )
-def test_existing_grader_keeps_ownership_of_ambiguity_and_followups(monkeypatch, args):
-    result, requests, slow = decide(monkeypatch, scores(), **args)
+def test_existing_grader_keeps_ownership_of_ambiguity_and_followups(
+    monkeypatch, args, request_context
+):
+    result, requests, slow = decide(monkeypatch, request_context, scores(), **args)
     assert not requests
     slow.assert_called_once()
     assert result["route"] == "clarify"
@@ -132,8 +137,10 @@ def test_existing_grader_keeps_ownership_of_ambiguity_and_followups(monkeypatch,
         503,
     ],
 )
-def test_uncertainty_or_failure_uses_normal_grader_once(monkeypatch, payload):
-    result, requests, slow = decide(monkeypatch, payload)
+def test_uncertainty_or_failure_uses_normal_grader_once(
+    monkeypatch, payload, request_context
+):
+    result, requests, slow = decide(monkeypatch, request_context, payload)
     assert len(requests) == 1
     slow.assert_called_once()
     assert result["route"] == "clarify"
@@ -146,10 +153,10 @@ def test_provider_failure_is_visible_and_cancellation_is_not_retried(
     ctx = request_context
     warning = Mock()
     monkeypatch.setattr(ctx, "emit_rag_warning", warning)
-    decide(monkeypatch, 503)
+    decide(monkeypatch, request_context, 503)
     warning.assert_called_once()
     assert warning.call_args.kwargs["stage"] == "system_one"
     assert warning.call_args.kwargs["fallback_applied"] is True
     ctx.configure_provider_runtime(cancellation_probe=lambda: True)
     with pytest.raises(asyncio.CancelledError):
-        decide(monkeypatch, scores())
+        decide(monkeypatch, request_context, scores())

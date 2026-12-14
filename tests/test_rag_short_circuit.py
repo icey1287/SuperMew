@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Barrier, Lock
 from unittest.mock import Mock
 
-from backend.rag import runtime_context
+from langgraph.runtime import Runtime
 from tests.support import TEST_MODEL_SNAPSHOT
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
@@ -93,7 +93,7 @@ def load_pipeline(
             "rewritten_query": f"rewritten {query}",
         }
     )
-    module.rewrite_query_once = rewrite_impl
+    module.rewrite_query_once = lambda query, ctx: rewrite_impl(query)
     module.retrieval_trace_fields = dict
     return module
 
@@ -127,7 +127,7 @@ class RagShortCircuitTests(unittest.TestCase):
     def setUp(self):
         context = self._ctx()
         self.addCleanup(context.close)
-        self.enterContext(runtime_context.bind_rag_runtime_context(context))
+        self.runtime = Runtime(context=context)
 
     def _ctx(self):
         return RunRequestContext.for_sync(
@@ -248,8 +248,7 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
-            with pipeline.bind_rag_runtime_context(ctx_a):
-                resumed = pipeline.resume_rag_state(paused, "丹瑾")
+            resumed = pipeline.resume_rag_state(paused, "丹瑾", ctx_a)
         finally:
             ctx_a.close()
 
@@ -377,7 +376,9 @@ class RagShortCircuitTests(unittest.TestCase):
             "设备量程是多少？",
         ):
             with self.subTest(question=question):
-                result = pipeline.classify_complexity({"question": question})
+                result = pipeline.classify_complexity(
+                    {"question": question}, self.runtime
+                )
                 self.assertEqual("simple", result["complexity"])
                 self.assertIn("fast_path", result["complexity_reason"])
         pipeline.model_registry.fast.assert_not_called()
@@ -405,7 +406,9 @@ class RagShortCircuitTests(unittest.TestCase):
                 pipeline.model_registry.fast = Mock(
                     return_value=FakeStructuredModel(plan)
                 )
-                result = pipeline.classify_complexity({"question": question})
+                result = pipeline.classify_complexity(
+                    {"question": question}, self.runtime
+                )
                 pipeline.model_registry.fast.assert_called_once()
                 self.assertEqual("complex", result["complexity"])
                 self.assertEqual(sub_questions, result["sub_questions"])
@@ -598,7 +601,7 @@ class RagShortCircuitTests(unittest.TestCase):
         rag = settings.rag.model_copy(update={"max_subqueries": 1})
         pipeline.get_settings = lambda: types.SimpleNamespace(rag=rag)
         planned = pipeline.classify_complexity(
-            {"question": "比较两款投影仪的续航和充电功率"}
+            {"question": "比较两款投影仪的续航和充电功率"}, self.runtime
         )
         self.assertEqual("simple", planned["complexity"])
         self.assertEqual([], planned["sub_questions"])
@@ -610,7 +613,7 @@ class RagShortCircuitTests(unittest.TestCase):
             lambda *_: {"complexity": "complex", "sub_questions": ["续航", " 续航 "]}
         )
         planned = pipeline.classify_complexity(
-            {"question": "比较两款投影仪的续航和功率"}
+            {"question": "比较两款投影仪的续航和功率"}, self.runtime
         )
         self.assertEqual("simple", planned["complexity"])
         self.assertEqual([], planned["sub_questions"])
@@ -1046,7 +1049,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
                 pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
                 result = pipeline.grade_documents_node(
-                    {"question": question, "docs": [_doc(evidence)]}
+                    {"question": question, "docs": [_doc(evidence)]}, self.runtime
                 )
                 self.assertEqual("clarify", result["route"])
                 self.assertEqual([slot], result["missing_slots"])
@@ -1072,7 +1075,9 @@ class RagShortCircuitTests(unittest.TestCase):
                 }
             )
 
-        result = pipeline.synthesis({"question": "compare", "sub_results": branches})
+        result = pipeline.synthesis(
+            {"question": "compare", "sub_results": branches}, self.runtime
+        )
         pack = pack_evidence(result["docs"], maximum_characters=410)
         self.assertEqual(["A1", "B1", "C1"], [d["chunk_id"] for d in pack.documents])
         self.assertEqual(list(range(1, 10)), [d["rrf_rank"] for d in result["docs"]])

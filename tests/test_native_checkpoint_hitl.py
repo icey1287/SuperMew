@@ -16,9 +16,9 @@ from backend.db.models import Base, Message, Run, RunCheckpoint, RunEvent, User
 from backend.rag.checkpoint_runner import (
     CheckpointedRagRunner,
     HitlCheckpointRepository,
+    assert_checkpoint_tenant,
 )
 from backend.agent.factory import runtime_factory
-from backend.rag.runtime_context import assert_checkpoint_tenant
 from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator

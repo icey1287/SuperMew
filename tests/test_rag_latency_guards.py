@@ -7,7 +7,6 @@ from unittest.mock import patch
 from backend.core.settings import EmbeddingSettings, RagSettings, RerankSettings
 from backend.providers.runtime import provider_runtime
 from backend.rag import pipeline
-from backend.rag.runtime_context import bind_rag_runtime_context
 from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
 from backend.documents import retrieval as retrieval_module
@@ -187,7 +186,6 @@ class RagLatencyGuardTests(unittest.TestCase):
             user_id="u", thread_id="t", model_snapshot=TEST_MODEL_SNAPSHOT
         )
         self.addCleanup(ctx.close)
-        self.enterContext(bind_rag_runtime_context(ctx))
 
         class Model:
             def __init__(self, payload):
@@ -227,7 +225,7 @@ class RagLatencyGuardTests(unittest.TestCase):
             with self.subTest(method=expected_method):
                 model = Model(payload)
                 with patch.object(pipeline.model_registry, "get", return_value=model):
-                    result = pipeline.rewrite_query_once("具体问题")
+                    result = pipeline.rewrite_query_once("具体问题", ctx)
 
                 self.assertEqual(1, model.calls)
                 self.assertEqual(expected_method, result["rewrite_method"])
