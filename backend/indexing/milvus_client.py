@@ -333,7 +333,9 @@ class MilvusStore:
         self.ensure_collection(self.client(), self.collection_name, dense_dim)
 
     def insert(self, data: list[dict]):
-        return self.client().insert(self.collection_name, data)
+        return self.client().insert(
+            self.collection_name, data, timeout=self._settings.timeout
+        )
 
     def _version_chunk_ids(self, expression: str, expected_count: int) -> Iterable[str]:
         client = self.client()
@@ -409,7 +411,9 @@ class MilvusStore:
 
     def delete(self, filter_expr: str):
         return self.client().delete(
-            collection_name=self.collection_name, filter=filter_expr
+            collection_name=self.collection_name,
+            filter=filter_expr,
+            timeout=self._settings.timeout,
         )
 
     def drop_collection(self) -> None:

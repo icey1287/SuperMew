@@ -1,5 +1,6 @@
 import time
 import unittest
+from contextlib import contextmanager
 
 from backend.core.errors import AppError, ErrorCode
 from backend.providers.core import ProviderCallContext, ProviderError, ProviderOperation
@@ -214,19 +215,47 @@ class MilvusWriterTests(unittest.TestCase):
         self.assertTrue(caught.exception.retryable)
         self.assertFalse(any(event[0] == "versioned_insert" for event in store.events))
 
+    def test_only_storage_mutations_hold_the_write_lock(self):
+        events = []
+
+        @contextmanager
+        def guard():
+            events.append(("enter",))
+            try:
+                yield
+            finally:
+                events.append(("leave",))
+
+        writer = module.MilvusWriter(
+            FakeEmbeddingService(events), VersionedStore(events)
+        )
+        writer.write_versioned_documents(
+            [versioned_document(0), versioned_document(1)],
+            batch_size=1,
+            write_guard=guard,
+            progress_callback=lambda *_: events.append(("progress",)),
+        )
+        steps = [event[0] for event in events]
+        self.assertEqual(
+            ["versioned_init", "enter", "delete_version", "leave"]
+            + ["embed", "progress", "enter", "versioned_insert", "leave", "progress"]
+            * 2,
+            steps,
+        )
+
     def test_lost_lease_during_encoding_does_not_allow_an_insert(self):
         events = []
         store = VersionedStore(events)
 
+        @contextmanager
         def guard():
             if any(event[0] == "embed" for event in events):
                 raise RuntimeError("lease lost")
+            yield
 
         writer = module.MilvusWriter(FakeEmbeddingService(events), store)
         with self.assertRaisesRegex(RuntimeError, "lease lost"):
-            writer.write_versioned_documents(
-                [versioned_document(0)], ownership_guard=guard
-            )
+            writer.write_versioned_documents([versioned_document(0)], write_guard=guard)
         self.assertFalse(any(event[0] == "versioned_insert" for event in events))
 
     def test_versioned_write_uses_configured_collection_and_returns_receipt(self):

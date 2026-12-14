@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
@@ -84,6 +85,7 @@ class FakeCatalog:
     def __init__(self, build=None) -> None:
         self.build = build or _build()
         self.current_id = "version-v1"
+        self.writing = False
         self.updates: list[dict] = []
         self.manifests: list[dict] = []
         self.lease_assertions: list[dict] = []
@@ -96,10 +98,17 @@ class FakeCatalog:
         self.load_calls.append(kwargs)
         return self.build
 
-    def assert_index_lease(self, **kwargs):
+    @contextmanager
+    def index_write(self, **kwargs):
         self.lease_assertions.append(kwargs)
+        self.writing = True
+        try:
+            yield
+        finally:
+            self.writing = False
 
     def record_progress(self, **kwargs):
+        assert not self.writing
         self.updates.append(kwargs)
         self.build.job.status = IndexJobStatus.RUNNING
         return self.build.job
@@ -178,8 +187,11 @@ class FakeWriter:
             index_version=kwargs["index_version"],
         )
 
-    def write_versioned_documents(self, documents, *, progress_callback, **_kwargs):
-        self.write_calls += 1
+    def write_versioned_documents(
+        self, documents, *, progress_callback, write_guard, **_kwargs
+    ):
+        with write_guard():
+            self.write_calls += 1
         if self.write_error:
             raise self.write_error
         progress_callback(len(documents), len(documents))
@@ -418,9 +430,29 @@ def test_retry_after_verify_never_caps_vector_progress_below_high_water(tmp_path
     assert min(vector_progress) >= 85
 
 
+def test_parent_cleanup_cannot_run_ahead_of_an_unfinished_write(tmp_path):
+    catalog = FakeCatalog()
+
+    class Parents(FakeParentStore):
+        def delete_by_version(self, **kwargs):
+            assert catalog.writing
+            return super().delete_by_version(**kwargs)
+
+        def upsert_documents(self, documents):
+            assert catalog.writing
+            return super().upsert_documents(documents)
+
+        def verify_version(self, **kwargs):
+            assert not catalog.writing
+            return super().verify_version(**kwargs)
+
+    publication = _publication(tmp_path, catalog=catalog, parent=Parents())
+    assert publication.run(catalog.build, execution=EXECUTION).published
+
+
 def test_rejected_claim_cannot_touch_the_source_or_artifacts(tmp_path):
     class ExpiredCatalog(FakeCatalog):
-        def assert_index_lease(self, **kwargs):
+        def record_progress(self, **kwargs):
             raise AppError(ErrorCode.CONFLICT, "lease lost", status_code=409)
 
     catalog = ExpiredCatalog()

@@ -377,6 +377,14 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
 
         self.assertTrue(result.exact)
 
+    def test_mutations_respect_the_storage_timeout(self):
+        client = Mock()
+        self.store.client = Mock(return_value=client)
+        self.store.insert([{"chunk_id": "chunk-1"}])
+        self.store.delete("document_id == 'doc-1'")
+        self.assertEqual(client.insert.call_args.kwargs["timeout"], 1.0)
+        self.assertEqual(client.delete.call_args.kwargs["timeout"], 1.0)
+
     def test_delete_by_version_returns_count_and_keeps_scope_isolated(self):
         captured = {}
 

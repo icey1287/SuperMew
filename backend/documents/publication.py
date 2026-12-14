@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -226,8 +227,9 @@ class DocumentPublication:
         job_id = build.job.id
         fence = build.job.publication_fence
 
-        def check_owner() -> None:
-            self.catalog.assert_index_lease(job_id=job_id, execution=execution)
+        write_guard = partial(
+            self.catalog.index_write, job_id=job_id, execution=execution
+        )
 
         def report(
             step: str,
@@ -267,7 +269,6 @@ class DocumentPublication:
             report(stage, 100, "文件已准备就绪", vectors=_VectorProgress(0))
             stage = "parse"
             report(stage, 5, "正在解析文件并生成三级分块", progress=12)
-            check_owner()
             source_path = _source_path(
                 self.config.upload_dir,
                 build.version.source_object_key,
@@ -292,7 +293,6 @@ class DocumentPublication:
                     "文档处理失败",
                     status_code=422,
                 ) from exc
-            check_owner()
             parent_documents = [
                 document
                 for document in documents
@@ -319,17 +319,15 @@ class DocumentPublication:
             stage = "parent_store"
             report(stage, 10, "正在写入父块", progress=32)
             # 重试只覆盖当前任务可能写到一半的临时数据。
-            check_owner()
-            self.parent_store.delete_by_version(
-                tenant_id=scope.tenant_id,
-                knowledge_base_id=scope.knowledge_base_id,
-                document_id=scope.document_id,
-                document_version_id=scope.document_version_id,
-                index_version=scope.index_version,
-            )
-            check_owner()
-            parent_count = self.parent_store.upsert_documents(parent_documents)
-            check_owner()
+            with write_guard():
+                self.parent_store.delete_by_version(
+                    tenant_id=scope.tenant_id,
+                    knowledge_base_id=scope.knowledge_base_id,
+                    document_id=scope.document_id,
+                    document_version_id=scope.document_version_id,
+                    index_version=scope.index_version,
+                )
+                parent_count = self.parent_store.upsert_documents(parent_documents)
             if parent_count != len(parent_documents):
                 raise RuntimeError("parent chunk write count mismatch")
             parent_verification = self.parent_store.verify_version(
@@ -342,7 +340,6 @@ class DocumentPublication:
                     str(document["chunk_id"]) for document in parent_documents
                 ],
             )
-            check_owner()
             if not parent_verification.exact:
                 raise RuntimeError("parent chunk exact verification failed")
             report(stage, 100, f"已核对 {parent_count} 个父块")
@@ -365,19 +362,15 @@ class DocumentPublication:
                 )
 
             on_vector_progress(0, 0)
-            check_owner()
             receipt = self.writer.write_versioned_documents(
                 leaf_documents,
                 collection_name=scope.collection_name,
                 progress_callback=on_vector_progress,
-                ownership_guard=check_owner,
+                write_guard=write_guard,
             )
-            check_owner()
             stage = "verify"
             report(stage, 25, "正在核对分块与向量清单", progress=85, vectors=vectors)
-            check_owner()
             vector_verification = self.writer.verify_receipt(receipt)
-            check_owner()
             if not vector_verification.exact:
                 raise RuntimeError("Milvus exact verification failed")
             manifest = [

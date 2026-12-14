@@ -13,7 +13,8 @@ from alembic.util import CommandError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from backend.db.models import Base, ModelProfile, RunEvent, User
+from backend.db.models import Base, DocumentVersion, ModelProfile, RunEvent, User
+from backend.documents.catalog import DocumentCatalog, IndexJobExecution
 from backend.events.journal import RunEventJournal
 from backend.infra.database import alembic_config, schema_revisions
 from backend.rag.checkpoint_runner import HitlCheckpointRepository
@@ -129,6 +130,8 @@ def _exercise_baseline(url):
             )
         with pytest.raises(sa.exc.IntegrityError), sessions.begin() as db:
             db.add(User(username="alice", password_hash="duplicate"))
+        if engine.dialect.name == "postgresql":
+            _check_index_write_lock(sessions)
         _check_pause_and_replay(sessions, config)
         command.downgrade(config, "base")
         assert set(sa.inspect(engine).get_table_names()) <= {"alembic_version"}
@@ -136,6 +139,37 @@ def _exercise_baseline(url):
         command.check(config)
     finally:
         engine.dispose()
+
+
+def _check_index_write_lock(sessions):
+    """清理进程用 SKIP LOCKED 领取任务。实际写入结束前不能锁定同一份文件。"""
+    catalog = DocumentCatalog(sessions)
+    with sessions() as db:
+        owner = db.scalar(sa.select(User.id).where(User.username == "alice"))
+    kb = catalog.ensure_knowledge_base(tenant_id="test", name="docs", owner_id=owner)
+    upload = catalog.reserve_upload(
+        tenant_id="test",
+        knowledge_base_id=kb.id,
+        canonical_name="guide.pdf",
+        owner_id=owner,
+        content_sha256="1" * 64,
+        source_object_key="object.pdf",
+        media_type="application/pdf",
+        size_bytes=1,
+        index_version="catalog-v1",
+        vector_collection="docs",
+    )
+    build = catalog.claim_index_job(worker_id="builder", lease_seconds=30)
+    execution = IndexJobExecution("builder", build.job.execution_fence)
+    claim = (
+        sa.select(DocumentVersion.id)
+        .where(DocumentVersion.id == upload.version.id)
+        .with_for_update(skip_locked=True)
+    )
+    with sessions() as cleaner:
+        with catalog.index_write(job_id=upload.job.id, execution=execution):
+            assert cleaner.scalar(claim) is None
+        assert cleaner.scalar(claim) == upload.version.id
 
 
 def _check_pause_and_replay(sessions, config):

@@ -3,6 +3,7 @@
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from itertools import batched
 
@@ -217,7 +218,7 @@ class MilvusWriter:
         collection_name: str | None = None,
         batch_size: int | None = None,
         progress_callback: VectorProgressCallback | None = None,
-        ownership_guard: Callable[[], None] | None = None,
+        write_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> IndexWriteReceipt:
         """写入候选版本。回调依次报告已编码数、已确认写入数和可选的缩批大小。"""
 
@@ -274,17 +275,14 @@ class MilvusWriter:
             document_version_id=version_id,
             index_version=index_version,
         )
-        if ownership_guard:
-            ownership_guard()
-        store.delete_by_version(
-            tenant_id=scope.tenant_id,
-            knowledge_base_id=scope.knowledge_base_id,
-            document_id=scope.document_id,
-            document_version_id=scope.document_version_id,
-            index_version=scope.index_version,
-        )
-        if ownership_guard:
-            ownership_guard()
+        with write_guard():
+            store.delete_by_version(
+                tenant_id=scope.tenant_id,
+                knowledge_base_id=scope.knowledge_base_id,
+                document_id=scope.document_id,
+                document_version_id=scope.document_version_id,
+                index_version=scope.index_version,
+            )
 
         embedding_scope = EmbeddingScope(
             namespace=self.embedding_settings.cache_namespace,
@@ -301,9 +299,6 @@ class MilvusWriter:
                 written=inserted_count,
                 progress=progress_callback,
             )
-            # 小批进度已在同一事务里核对租约。对外写入前再次核对，防止慢计算越权写入。
-            if ownership_guard:
-                ownership_guard()
             insert_data = [
                 {
                     "dense_embedding": vectors[document["chunk_id"]],
@@ -320,9 +315,9 @@ class MilvusWriter:
                 }
                 for document in batch
             ]
-            response = store.insert(insert_data)
-            if ownership_guard:
-                ownership_guard()
+            # 编码和进度上报都在锁外。写入期间不能让清理任务越过这一批。
+            with write_guard():
+                response = store.insert(insert_data)
             inserted_count += _insert_count(response, len(batch))
             batch_count += 1
             if progress_callback:

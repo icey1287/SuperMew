@@ -5,7 +5,8 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -1706,9 +1707,14 @@ class DocumentCatalog:
         )
         return job, version, document, clock
 
-    def assert_index_lease(self, *, job_id: str, execution: IndexJobExecution) -> None:
+    @contextmanager
+    def index_write(
+        self, *, job_id: str, execution: IndexJobExecution
+    ) -> Iterator[None]:
+        """持有行锁直到本次写入返回，避免替换或清理抢在写入之前完成。"""
         with self._session_factory() as db:
             self._lock_owned_job(db, job_id, execution)
+            yield
 
     def heartbeat_index_job(
         self,

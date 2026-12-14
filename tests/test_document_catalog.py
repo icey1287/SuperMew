@@ -360,8 +360,8 @@ class DocumentCatalogTests(unittest.TestCase):
             if sql.lstrip().upper().startswith("SELECT"):
                 queries.append(sql)
 
-        self.catalog.assert_index_lease(**args)
-        self.assertEqual(1, len(queries))
+        with self.catalog.index_write(**args):
+            self.assertEqual(1, len(queries))
         self.catalog.record_progress(
             **args,
             publication_fence=reservation.publication_fence,
@@ -374,7 +374,8 @@ class DocumentCatalogTests(unittest.TestCase):
 
         self.reserve("replacement")
         with self.assertRaises(AppError) as lost:
-            self.catalog.assert_index_lease(**args)
+            with self.catalog.index_write(**args):
+                self.fail("a superseded worker cannot start a write")
         self.assertEqual(ErrorCode.CONFLICT, lost.exception.code)
 
     def test_durable_progress_and_job_queries_are_fencing_aware(self):
