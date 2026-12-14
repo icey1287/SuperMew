@@ -564,7 +564,7 @@ class DocumentVersion(Base):
     __tablename__ = "document_versions"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('uploaded', 'parsing', 'indexing', 'staged', "
+            "status IN ('building', 'staged', "
             "'ready', 'failed', 'superseded')",
             name="ck_document_versions_status",
         ),
@@ -582,7 +582,7 @@ class DocumentVersion(Base):
         String(160), default="", nullable=False
     )
     status: Mapped[str] = mapped_column(
-        String(32), default="uploaded", nullable=False, index=True
+        String(32), default="building", nullable=False, index=True
     )
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     parent_chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

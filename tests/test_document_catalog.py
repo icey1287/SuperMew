@@ -381,7 +381,7 @@ class DocumentCatalogTests(unittest.TestCase):
     def test_durable_progress_and_job_queries_are_fencing_aware(self):
         reservation = self.reserve("version-one")
         execution = self.claim(reservation)
-        running = self.catalog.record_progress(
+        self.catalog.record_progress(
             execution=execution,
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
@@ -389,10 +389,10 @@ class DocumentCatalogTests(unittest.TestCase):
             progress=20,
             step_state_patch={"page": 2},
         )
+        running = self.catalog.get_job(job_id=reservation.job.id)
         self.assertEqual(IndexJobStatus.RUNNING, running.status)
         self.assertEqual(1, running.attempts)
         self.assertEqual(2, running.step_state["page"])
-        self.assertEqual(running.id, self.catalog.get_job(job_id=running.id).id)
         self.assertEqual(running.id, self.catalog.load_build(job_id=running.id).job.id)
         self.assertEqual(
             [running.id],

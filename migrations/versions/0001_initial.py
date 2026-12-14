@@ -396,7 +396,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint(
-            "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready', 'failed', 'superseded')",
+            "status IN ('building', 'staged', 'ready', 'failed', 'superseded')",
             name="ck_document_versions_status",
         ),
         sa.ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),

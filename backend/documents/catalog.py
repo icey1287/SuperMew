@@ -34,9 +34,7 @@ SessionFactory = Callable[[], Session]
 
 
 class DocumentVersionStatus(StrEnum):
-    UPLOADED = "uploaded"
-    PARSING = "parsing"
-    INDEXING = "indexing"
+    BUILDING = "building"
     STAGED = "staged"
     READY = "ready"
     FAILED = "failed"
@@ -44,9 +42,7 @@ class DocumentVersionStatus(StrEnum):
 
 
 _ACTIVE_VERSION_STATUSES = {
-    DocumentVersionStatus.UPLOADED,
-    DocumentVersionStatus.PARSING,
-    DocumentVersionStatus.INDEXING,
+    DocumentVersionStatus.BUILDING,
     DocumentVersionStatus.STAGED,
     DocumentVersionStatus.READY,
 }
@@ -789,7 +785,7 @@ class DocumentCatalog:
                         size_bytes=size_bytes,
                         index_version=index_version,
                         vector_collection=collection,
-                        status=DocumentVersionStatus.UPLOADED,
+                        status=DocumentVersionStatus.BUILDING,
                         chunk_count=0,
                         parent_chunk_count=0,
                     )
@@ -1150,14 +1146,14 @@ class DocumentCatalog:
         current_step: str,
         progress: int,
         step_state_patch: Mapping | None = None,
-    ) -> IndexJobRecord:
+    ) -> None:
         if not 0 <= progress <= 100:
             raise AppError(
                 ErrorCode.INVALID_REQUEST, "progress 必须位于 0-100", status_code=400
             )
         step = _required_text(current_step, "current_step", 64)
         with self._session_factory() as db, db.begin():
-            job, version, document, now = self._lock_owned_job(
+            job, _, _, now = self._lock_owned_job(
                 db, job_id, execution, publication_fence=publication_fence
             )
             if job.status != IndexJobStatus.RUNNING or progress < job.progress:
@@ -1170,16 +1166,6 @@ class DocumentCatalog:
             job.progress = progress
             job.step_state_json = {**job.step_state_json, **(step_state_patch or {})}
             job.updated_at = now
-            status = (
-                DocumentVersionStatus.PARSING
-                if step == "parse"
-                else DocumentVersionStatus.INDEXING
-            )
-            if version.status != status:
-                version.status = status
-                version.updated_at = now
-            db.flush()
-            return self._job_record(job, document=document)
 
     def get_job(
         self,
@@ -1388,12 +1374,8 @@ class DocumentCatalog:
                         )
                         db.flush()
                         continue
-                    preserve_staged = job.status == IndexJobStatus.STAGED
-                    job.status = (
-                        IndexJobStatus.STAGED
-                        if preserve_staged
-                        else IndexJobStatus.RUNNING
-                    )
+                    if job.status != IndexJobStatus.STAGED:
+                        job.status = IndexJobStatus.RUNNING
                     job.owner_worker_id = worker
                     job.execution_fence += 1
                     job.attempts += 1
@@ -1404,13 +1386,6 @@ class DocumentCatalog:
                     job.error_code = None
                     job.error_detail_redacted = None
                     job.updated_at = clock
-                    if not preserve_staged:
-                        version.status = (
-                            DocumentVersionStatus.PARSING
-                            if job.current_step in {"upload", "reserve", "parse"}
-                            else DocumentVersionStatus.INDEXING
-                        )
-                        version.updated_at = clock
                     db.flush()
                     return self._version_build(
                         db,
@@ -1870,7 +1845,7 @@ class DocumentCatalog:
         execution: CleanupJobExecution,
         lease_seconds: int,
         now: datetime | None = None,
-    ) -> CleanupJobRecord:
+    ) -> None:
         if lease_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -1888,8 +1863,6 @@ class DocumentCatalog:
                 job.heartbeat_at = clock
                 job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                 job.updated_at = clock
-                db.flush()
-                return self._cleanup_job_record(job)
         finally:
             db.close()
 
@@ -1900,7 +1873,7 @@ class DocumentCatalog:
         execution: CleanupJobExecution,
         current_step: str,
         step_state_patch: Mapping | None = None,
-    ) -> CleanupJobRecord:
+    ) -> None:
         step = _required_text(current_step, "current_step", 64)
         db = self._session_factory()
         try:
@@ -1916,8 +1889,6 @@ class DocumentCatalog:
                     **dict(step_state_patch or {}),
                 }
                 job.updated_at = clock
-                db.flush()
-                return self._cleanup_job_record(job)
         finally:
             db.close()
 
