@@ -658,10 +658,11 @@ class DocumentVersion(Base):
     __tablename__ = "document_versions"
     __table_args__ = (
         Index(
-            "uq_document_content_build_active",
+            "uq_document_content_index_active",
             "document_id",
             "content_sha256",
-            "build_fingerprint",
+            "index_version",
+            "vector_collection",
             unique=True,
             postgresql_where=text(
                 "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
@@ -682,19 +683,9 @@ class DocumentVersion(Base):
         ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    build_fingerprint: Mapped[str] = mapped_column(CHAR(64), default="", nullable=False)
     source_object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     media_type: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    parser_version: Mapped[str] = mapped_column(
-        String(64), default="v1", nullable=False
-    )
-    chunker_version: Mapped[str] = mapped_column(
-        String(64), default="v1", nullable=False
-    )
-    embedding_model: Mapped[str] = mapped_column(
-        String(160), default="", nullable=False
-    )
     index_version: Mapped[str] = mapped_column(String(64), default="v1", nullable=False)
     vector_collection: Mapped[str] = mapped_column(
         String(160), default="", nullable=False

@@ -9,7 +9,6 @@ import pytest
 
 from backend.core.errors import AppError, ErrorCode
 from backend.documents.catalog import (
-    BuildProfile,
     IndexJobExecution,
     IndexJobRecord,
     IndexJobStatus,
@@ -51,12 +50,6 @@ EXECUTION = IndexJobExecution(worker_id="index-worker-a", execution_fence=7)
 
 
 def _build(*, status: str = IndexJobStatus.RUNNING):
-    profile = BuildProfile(
-        parser_version="parser-v1",
-        chunker_version="chunker-v1",
-        embedding_model="embedding-v1",
-        index_version="catalog-v1",
-    )
     current = SimpleNamespace(id="version-v1")
     document = SimpleNamespace(
         id="doc-1",
@@ -68,10 +61,6 @@ def _build(*, status: str = IndexJobStatus.RUNNING):
     version = SimpleNamespace(
         id="version-v2",
         source_object_key="object.pdf",
-        build_fingerprint=profile.fingerprint,
-        parser_version=profile.parser_version,
-        chunker_version=profile.chunker_version,
-        embedding_model=profile.embedding_model,
         index_version="catalog-v1",
         vector_collection="embeddings_collection_catalog_v1",
         parent_chunk_count=0,
@@ -217,9 +206,6 @@ def _publication(tmp_path, *, catalog=None, loader=None, parent=None, writer=Non
         config=DocumentPublicationConfig(
             tenant_id="default",
             knowledge_base_name="default",
-            parser_version="parser-v1",
-            chunker_version="chunker-v1",
-            embedding_model="embedding-v1",
             index_version="catalog-v1",
             vector_collection="embeddings_collection_catalog_v1",
             upload_dir=tmp_path,
@@ -457,13 +443,6 @@ def test_publication_uses_the_exact_configured_collection(monkeypatch):
     assert (
         DocumentPublicationConfig.from_runtime().vector_collection == "named_collection"
     )
-
-
-def test_default_loader_identity_does_not_reuse_previous_parser_build(monkeypatch):
-    monkeypatch.delenv("DOCUMENT_PARSER_VERSION", raising=False)
-    current = DocumentPublicationConfig.from_runtime()
-    previous = replace(current, parser_version="document-loader-v2")
-    assert current.build_profile.fingerprint != previous.build_profile.fingerprint
 
 
 def test_vector_steps_report_encoded_and_confirmed_counts_separately(

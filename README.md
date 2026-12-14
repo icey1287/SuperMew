@@ -32,8 +32,6 @@ MODEL=deepseek-v4.1-flash-1017
 FAST_MODEL=deepseek-v4.1-flash-1017
 GRADE_MODEL=deepseek-v4.1-flash-1017
 SYSTEM_ONE_MODEL=intern-decision-4b
-DOCUMENT_PARSER_VERSION=document-loader-v3
-DOCUMENT_CHUNKER_VERSION=three-level-800-100-v3
 ```
 
 已有模型分配请在「模型中心」切换。一次 Run 开始时会固定模型快照，澄清恢复和重试继续使用该快照。如果换到不支持 `/v1/systemone` 的服务，请将 `SYSTEM_ONE_MODEL` 留空。[模型分工与调用条件](docs/adr/0024-model-control.md)

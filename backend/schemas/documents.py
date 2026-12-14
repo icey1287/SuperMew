@@ -14,10 +14,6 @@ class DocumentInfo(BaseModel):
     parent_chunk_count: int = 0
     size_bytes: int = 0
     uploaded_at: str | None = None
-    build_fingerprint: str | None = None
-    parser_version: str | None = None
-    chunker_version: str | None = None
-    embedding_model: str | None = None
     index_version: str | None = None
     vector_collection: str | None = None
 

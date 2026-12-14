@@ -14,7 +14,6 @@ from uuid import uuid4
 from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import get_settings
 from backend.documents.catalog import (
-    BuildProfile,
     DocumentCatalog,
     DocumentRecord,
     DocumentVersionRecord,
@@ -107,9 +106,6 @@ class _VectorProgress:
 class DocumentPublicationConfig:
     tenant_id: str
     knowledge_base_name: str
-    parser_version: str
-    chunker_version: str
-    embedding_model: str
     index_version: str
     vector_collection: str
     upload_dir: Path
@@ -118,23 +114,12 @@ class DocumentPublicationConfig:
     @classmethod
     def from_runtime(cls) -> DocumentPublicationConfig:
         settings = get_settings()
-        embedding_identity = (
-            f"{settings.embedding.model}@{settings.embedding.revision}"
-        )[:160]
         return cls(
             tenant_id=os.getenv("DEFAULT_TENANT_ID", "default").strip() or "default",
             knowledge_base_name=(
                 os.getenv("DEFAULT_KNOWLEDGE_BASE_NAME", "默认知识库").strip()
                 or "默认知识库"
             ),
-            parser_version=(
-                os.getenv("DOCUMENT_PARSER_VERSION", "").strip() or "document-loader-v3"
-            ),
-            chunker_version=(
-                os.getenv("DOCUMENT_CHUNKER_VERSION", "").strip()
-                or "three-level-800-100-v3"
-            ),
-            embedding_model=embedding_identity,
             index_version=(
                 os.getenv("DOCUMENT_INDEX_VERSION", "catalog-v1").strip()
                 or "catalog-v1"
@@ -142,15 +127,6 @@ class DocumentPublicationConfig:
             vector_collection=MilvusSettings.from_env().collection_name,
             upload_dir=settings.storage.upload_dir,
             max_attempts=settings.worker.max_attempts,
-        )
-
-    @property
-    def build_profile(self) -> BuildProfile:
-        return BuildProfile(
-            parser_version=self.parser_version,
-            chunker_version=self.chunker_version,
-            embedding_model=self.embedding_model,
-            index_version=self.index_version,
         )
 
 
@@ -217,7 +193,7 @@ class DocumentPublication:
                 source_object_key=stored_upload.object_key,
                 media_type=stored_upload.media_type,
                 size_bytes=stored_upload.size_bytes,
-                processing_profile=self.config.build_profile,
+                index_version=self.config.index_version,
                 vector_collection=self.config.vector_collection,
                 max_attempts=self.config.max_attempts,
             )
@@ -248,47 +224,10 @@ class DocumentPublication:
             for document in documents
         ]
 
-    @staticmethod
-    def _assert_recorded_profile(build: VersionBuild) -> None:
-        recorded = BuildProfile(
-            parser_version=build.version.parser_version,
-            chunker_version=build.version.chunker_version,
-            embedding_model=build.version.embedding_model,
-            index_version=build.version.index_version,
-        )
-        if recorded.fingerprint != build.version.build_fingerprint:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "候选版本 build profile 完整性校验失败",
-                status_code=409,
-                safe_details={
-                    "job_build_fingerprint": build.version.build_fingerprint,
-                    "recorded_build_fingerprint": recorded.fingerprint,
-                },
-                stage="build_profile_integrity",
-            )
-
-    def _assert_worker_build_profile(self, build: VersionBuild) -> None:
-        configured = self.config.build_profile
-        if configured.fingerprint != build.version.build_fingerprint:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "当前 worker 构建能力与候选版本 profile 不匹配",
-                status_code=409,
-                retryable=True,
-                safe_details={
-                    "job_build_fingerprint": build.version.build_fingerprint,
-                    "worker_build_fingerprint": configured.fingerprint,
-                },
-                stage="worker_capability",
-            )
-
     def run(self, job_id: str, *, execution: IndexJobExecution) -> PublicationResult:
         build = self.catalog.assert_index_lease(job_id=job_id, execution=execution)
-        self._assert_recorded_profile(build)
         # 已核验的任务崩溃后只需提交发布事务。
         if build.job.status != IndexJobStatus.STAGED:
-            self._assert_worker_build_profile(build)
             self._stage(build, execution)
         return self._publish_with_reconciliation(build, execution)
 

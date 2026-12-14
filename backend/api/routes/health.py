@@ -60,9 +60,6 @@ async def ready() -> JSONResponse:
             document_catalog.worker_readiness,
             worker_kind="indexing",
             stale_after_seconds=worker_settings.indexing_readiness_ttl_seconds,
-            expected_build_fingerprint=(
-                document_publication.config.build_profile.fingerprint
-            ),
         )
         worker_available = True
     except Exception:
@@ -119,14 +116,6 @@ async def ready() -> JSONResponse:
                 "available": worker_available,
                 "ready": bool(worker_state and worker_state.ready),
                 "fresh_workers": (worker_state.fresh_workers if worker_state else 0),
-                "incompatible_fresh_workers": (
-                    worker_state.incompatible_fresh_workers if worker_state else 0
-                ),
-                "expected_build_fingerprint": (
-                    worker_state.expected_build_fingerprint
-                    if worker_state
-                    else document_publication.config.build_profile.fingerprint
-                ),
                 "latest_heartbeat_at": (
                     worker_state.latest_heartbeat_at.isoformat()
                     if worker_state and worker_state.latest_heartbeat_at

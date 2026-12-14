@@ -1,5 +1,4 @@
 from backend.documents.catalog import (
-    BuildProfile,
     CleanupBuild,
     CleanupJobExecution,
     CleanupJobRecord,
@@ -34,7 +33,6 @@ from backend.documents.retrieval import (
 
 
 __all__ = [
-    "BuildProfile",
     "CleanupBuild",
     "CleanupJobExecution",
     "CleanupJobRecord",

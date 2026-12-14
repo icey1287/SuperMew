@@ -461,13 +461,9 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("document_id", sa.String(length=64), nullable=False),
         sa.Column("content_sha256", sa.String(length=64), nullable=False),
-        sa.Column("build_fingerprint", sa.CHAR(length=64), nullable=False),
         sa.Column("source_object_key", sa.String(length=512), nullable=False),
         sa.Column("media_type", sa.String(length=160), nullable=False),
         sa.Column("size_bytes", sa.Integer(), nullable=False),
-        sa.Column("parser_version", sa.String(length=64), nullable=False),
-        sa.Column("chunker_version", sa.String(length=64), nullable=False),
-        sa.Column("embedding_model", sa.String(length=160), nullable=False),
         sa.Column("index_version", sa.String(length=64), nullable=False),
         sa.Column("vector_collection", sa.String(length=160), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
@@ -495,9 +491,9 @@ def upgrade() -> None:
         op.f("ix_document_versions_status"), "document_versions", ["status"]
     )
     op.create_index(
-        "uq_document_content_build_active",
+        "uq_document_content_index_active",
         "document_versions",
-        ["document_id", "content_sha256", "build_fingerprint"],
+        ["document_id", "content_sha256", "index_version", "vector_collection"],
         unique=True,
         postgresql_where=sa.text(
             "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"

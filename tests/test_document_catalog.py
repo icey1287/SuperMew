@@ -18,7 +18,6 @@ from backend.db.models import (
     User,
 )
 from backend.documents.catalog import (
-    BuildProfile,
     CleanupJobExecution,
     CleanupJobStatus,
     DocumentCatalog,
@@ -60,7 +59,7 @@ class DocumentCatalogTests(unittest.TestCase):
         content: str,
         *,
         name: str = "guide.pdf",
-        profile: BuildProfile | None = None,
+        collection: str = "documents_v2",
         max_attempts: int = 3,
     ):
         return self.catalog.reserve_upload(
@@ -72,8 +71,8 @@ class DocumentCatalogTests(unittest.TestCase):
             source_object_key=f"objects/{digest(content)}",
             media_type="application/pdf",
             size_bytes=len(content),
-            processing_profile=profile or BuildProfile(embedding_model="embed-v1"),
-            vector_collection="documents_v2",
+            index_version="catalog-v1",
+            vector_collection=collection,
             max_attempts=max_attempts,
         )
 
@@ -127,7 +126,7 @@ class DocumentCatalogTests(unittest.TestCase):
             expected_current_version_id=reservation.expected_current_version_id,
         )
 
-    def test_same_content_and_build_is_idempotent_but_new_build_is_new_version(self):
+    def test_idempotent_upload_only_reuses_the_index_in_the_requested_collection(self):
         first = self.reserve("version-one")
         repeated = self.reserve("version-one")
 
@@ -137,15 +136,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertEqual(first.job.id, repeated.job.id)
         self.assertEqual(first.publication_fence, repeated.publication_fence)
 
-        rebuilt = self.reserve(
-            "version-one",
-            profile=BuildProfile(
-                parser_version="v2",
-                chunker_version="v1",
-                embedding_model="embed-v1",
-                index_version="v1",
-            ),
-        )
+        rebuilt = self.reserve("version-one", collection="second_collection")
         self.assertNotEqual(first.version.id, rebuilt.version.id)
         with self.Session() as db:
             self.assertEqual(2, db.query(DocumentVersion).count())
@@ -194,7 +185,7 @@ class DocumentCatalogTests(unittest.TestCase):
             source_object_key="objects/new-upload-copy",
             media_type="application/octet-stream",
             size_bytes=99,
-            processing_profile=BuildProfile(embedding_model="embed-v1"),
+            index_version="catalog-v1",
             vector_collection="documents_v2_recreated",
         )
         self.assertTrue(requeued.created)

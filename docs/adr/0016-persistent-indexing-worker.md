@@ -17,7 +17,7 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 3. 领取任务时增加尝试次数。`record_progress` 只记录执行中的步骤与进度。可重试故障写入 `next_retry_at`，确定性失败和重试耗尽共用一次失败事务。只有上传任务保存错误，临时文件记录可随清理任务一起释放。
 4. `DocumentPublication.submit()` 只创建 durable reservation，`run()` 只执行 publication。retry/dead-letter 策略由 Worker Module 决定。
 5. `document_cleanup_jobs` 对每个 Document Version 只有一个 ledger。supersede、failed、cancelled、dead-letter 和 retire 在同一 PostgreSQL 事务内幂等 enqueue；cleanup claim、heartbeat、retry、dead-letter 和 finalize 使用独立 execution fence。
-6. `worker_heartbeats` 在空闲时也持续写入。API readiness 只接受近期且 build fingerprint 匹配的 running heartbeat；backlog 与 dead-letter 只作为诊断数据。
+6. `worker_heartbeats` 在空闲时也持续写入。就绪检查只统计近期仍在运行的进程。积压和重试耗尽的任务数作为诊断数据。
 7. `backend.workers.indexing` 是独立进程入口，自行校验 migration、启动 Provider Runtime、响应 SIGTERM 停止领取新任务，并在当前同步阶段返回后退出。
 8. 上传与删除 HTTP Adapter 只执行短事务：保存 source、reserve candidate，或撤销 Catalog scope 并 enqueue cleanup；不解析、不生成 Embedding、不写 Milvus，也不保存进程内 job 状态。
 9. 每次删除独立记录待清理的构建 ID。撤销检索范围、提交清理任务和记录删除请求在同一事务中完成。每清理一项，将它从待办列表中移除并增加完成数。若待办项缺失对应任务，接口报告错误。
@@ -25,8 +25,7 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 11. worker identity 强制包含 host、PID 与随机后缀。API 与 worker 必须共享同一 `UPLOAD_DIR`，相对路径统一锚定项目根目录。
 12. 清理重试耗尽后，通过 worker CLI 重新排队。命令会确认清理对象仍然存在且没有用于发布或构建，并记录操作。
 13. 替换成功、用户删除、失败、取消和候选覆盖都立即提交清理任务。只有失败重试需要按 `next_retry_at` 等待。
-14. worker capability 由 Document Version `build_fingerprint` 表示。非 STAGED job 只分配给 fingerprint 匹配的 worker；STAGED 可由其它 profile 执行 publish-only，但 stored profile 自身 hash 必须一致。
-15. 生产 ledger 固定使用 PostgreSQL；SQLite 只作为单元测试 Adapter。
+14. 生产环境使用 PostgreSQL。SQLite 只用于单元测试。
 
 ## 不变量
 
@@ -40,7 +39,7 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 - 每个待清理的构建恰好有一条清理任务。确认外部数据已删除后，清单、构建记录与清理任务一起删除。
 - `next_retry_at` 必须从数据库时钟加相对 delay 生成。
 - SIGTERM 后 worker 在每次 claim 前检查 drain gate。
-- 只有 heartbeat capability 与当前 API submit profile 匹配的 worker 才能满足 readiness。
+- API 和索引进程使用相同配置。领取任务只检查任务状态、租约和重试时间。
 
 ## 结果
 

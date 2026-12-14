@@ -73,7 +73,7 @@ INDEX_WORKER_READINESS_TTL_SECONDS=45
 
 `INDEX_WORKER_ID` 只是可读前缀；进程入口会追加 host、PID 与随机后缀。两个活跃进程不能共享完整 worker identity。
 
-worker heartbeat 携带当前 Document build fingerprint。API readiness 只统计 fingerprint 匹配的 worker；不匹配的进程不能满足 readiness，也不能领取非 STAGED Index Job。
+API 和索引进程共用同一套模型与索引配置，部署时一起重启。就绪检查统计心跳未过期且状态为 `running` 的进程。
 
 ## 正常停止与恢复验证
 

@@ -95,9 +95,6 @@ class IndexingWorker:
         self.config = config or IndexingWorkerConfig.from_settings()
         self._random = random_source or random.Random()
         self._prefer_cleanup = False
-        publication_config = getattr(self.publication, "config", None)
-        build_profile = getattr(publication_config, "build_profile", None)
-        self.build_fingerprint = getattr(build_profile, "fingerprint", None)
 
     def _record_heartbeat(
         self,
@@ -111,8 +108,6 @@ class IndexingWorker:
             metadata["current_job_id"] = current_job_id
         if current_job_kind:
             metadata["current_job_kind"] = current_job_kind
-        if self.build_fingerprint:
-            metadata["build_fingerprint"] = self.build_fingerprint
         self.catalog.record_worker_heartbeat(
             worker_id=self.worker_id,
             worker_kind=self.worker_kind,
@@ -314,14 +309,8 @@ class IndexingWorker:
         for kind, claim, runner in claimers:
             if stop_event is not None and stop_event.is_set():
                 return False
-            claim_kwargs = {
-                "worker_id": self.worker_id,
-                "lease_seconds": self.config.lease_seconds,
-            }
-            if kind == "index" and self.build_fingerprint:
-                claim_kwargs["build_fingerprint"] = self.build_fingerprint
             build = claim(
-                **claim_kwargs,
+                worker_id=self.worker_id, lease_seconds=self.config.lease_seconds
             )
             if build is None:
                 continue

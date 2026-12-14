@@ -63,10 +63,6 @@ def _catalog(
                 "cleanup_running": 0,
             },
             oldest_ready_at=None,
-            incompatible_fresh_workers=0,
-            expected_build_fingerprint=(
-                health.document_publication.config.build_profile.fingerprint
-            ),
         ),
     )
 
@@ -152,43 +148,6 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(response.body)
         self.assertEqual(503, response.status_code)
         self.assertFalse(payload["indexing_worker"]["ready"])
-
-    async def test_ready_requires_a_worker_with_the_current_build_profile(self):
-        expected = health.document_publication.config.build_profile.fingerprint
-        captured: list[dict] = []
-
-        def worker_readiness(**kwargs):
-            captured.append(kwargs)
-            matching = len(captured) > 1
-            return SimpleNamespace(
-                worker_kind="indexing",
-                ready=matching,
-                fresh_workers=1 if matching else 0,
-                incompatible_fresh_workers=0 if matching else 1,
-                expected_build_fingerprint=expected,
-                latest_heartbeat_at=None,
-                queue_counts={},
-                oldest_ready_at=None,
-            )
-
-        catalog = _catalog()
-        catalog.worker_readiness = worker_readiness
-        with (
-            patch.object(
-                health,
-                "provider_runtime",
-                _runtime(running=True, embedding_ready=True, warmup=True),
-            ),
-            patch.object(health, "document_catalog", catalog),
-        ):
-            incompatible = await health.ready()
-            matching = await health.ready()
-
-        self.assertEqual(503, incompatible.status_code)
-        self.assertEqual(200, matching.status_code)
-        self.assertEqual(expected, captured[0]["expected_build_fingerprint"])
-        payload = json.loads(incompatible.body)
-        self.assertEqual(1, payload["indexing_worker"]["incompatible_fresh_workers"])
 
     async def test_ready_can_explicitly_disable_the_indexing_worker_gate(self):
         with (

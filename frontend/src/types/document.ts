@@ -9,10 +9,6 @@ export interface DocumentItem {
   parent_chunk_count?: number;
   size_bytes?: number;
   uploaded_at?: string | null;
-  build_fingerprint?: string;
-  parser_version?: string;
-  chunker_version?: string;
-  embedding_model?: string;
   index_version?: string;
   vector_collection?: string;
 }

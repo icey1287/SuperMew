@@ -80,26 +80,6 @@ class WorkerStatus(StrEnum):
 
 
 @dataclass(frozen=True)
-class BuildProfile:
-    parser_version: str = "v1"
-    chunker_version: str = "v1"
-    embedding_model: str = ""
-    index_version: str = "v1"
-
-    @property
-    def fingerprint(self) -> str:
-        return _payload_hash(
-            {
-                "schema_version": 1,
-                "parser_version": self.parser_version,
-                "chunker_version": self.chunker_version,
-                "embedding_model": self.embedding_model,
-                "index_version": self.index_version,
-            }
-        )
-
-
-@dataclass(frozen=True)
 class ManifestEntry:
     chunk_id: str
     content_hash: str
@@ -123,13 +103,9 @@ class DocumentVersionRecord:
     id: str
     document_id: str
     content_sha256: str
-    build_fingerprint: str
     source_object_key: str
     media_type: str
     size_bytes: int
-    parser_version: str
-    chunker_version: str
-    embedding_model: str
     index_version: str
     vector_collection: str
     status: str
@@ -251,8 +227,6 @@ class WorkerReadiness:
     latest_heartbeat_at: datetime | None
     queue_counts: dict[str, int]
     oldest_ready_at: datetime | None
-    incompatible_fresh_workers: int
-    expected_build_fingerprint: str | None
 
 
 @dataclass(frozen=True)
@@ -374,13 +348,9 @@ class DocumentCatalog:
             id=row.id,
             document_id=row.document_id,
             content_sha256=row.content_sha256,
-            build_fingerprint=row.build_fingerprint,
             source_object_key=row.source_object_key,
             media_type=row.media_type,
             size_bytes=row.size_bytes,
-            parser_version=row.parser_version,
-            chunker_version=row.chunker_version,
-            embedding_model=row.embedding_model,
             index_version=row.index_version,
             vector_collection=row.vector_collection,
             status=row.status,
@@ -876,8 +846,8 @@ class DocumentCatalog:
         source_object_key: str,
         media_type: str,
         size_bytes: int,
-        processing_profile: BuildProfile,
-        vector_collection: str = "",
+        index_version: str,
+        vector_collection: str,
         max_attempts: int = 3,
     ) -> UploadReservation:
         tenant = _required_text(tenant_id, "tenant_id", 64)
@@ -892,19 +862,8 @@ class DocumentCatalog:
                 "size_bytes 和 max_attempts 必须为有效正数",
                 status_code=400,
             )
-        profile = BuildProfile(
-            parser_version=_required_text(
-                processing_profile.parser_version, "parser_version", 64
-            ),
-            chunker_version=_required_text(
-                processing_profile.chunker_version, "chunker_version", 64
-            ),
-            embedding_model=str(processing_profile.embedding_model or "").strip()[:160],
-            index_version=_required_text(
-                processing_profile.index_version, "index_version", 64
-            ),
-        )
-        collection = str(vector_collection or "").strip()[:160]
+        index_version = _required_text(index_version, "index_version", 64)
+        collection = _required_text(vector_collection, "vector_collection", 160)
         for attempt in range(2):
             db = self._session_factory()
             try:
@@ -943,13 +902,14 @@ class DocumentCatalog:
                         db.flush()
                     else:
                         self._discard_failure_report(db, document.id)
-                    # 同一文档、内容和构建参数至多有一个当前或在建的索引。
+                    # 只复用目标集合中同一文件的当前或在建索引。
                     match = (
                         db.query(DocumentVersion)
                         .filter(
                             DocumentVersion.document_id == document.id,
                             DocumentVersion.content_sha256 == digest,
-                            DocumentVersion.build_fingerprint == profile.fingerprint,
+                            DocumentVersion.index_version == index_version,
+                            DocumentVersion.vector_collection == collection,
                             DocumentVersion.status.in_(_ACTIVE_VERSION_STATUSES),
                         )
                         .one_or_none()
@@ -1002,14 +962,10 @@ class DocumentCatalog:
                         id=_new_id("docver"),
                         document_id=document.id,
                         content_sha256=digest,
-                        build_fingerprint=profile.fingerprint,
                         source_object_key=source_key,
                         media_type=media,
                         size_bytes=size_bytes,
-                        parser_version=profile.parser_version,
-                        chunker_version=profile.chunker_version,
-                        embedding_model=profile.embedding_model,
-                        index_version=profile.index_version,
+                        index_version=index_version,
                         vector_collection=collection,
                         status=DocumentVersionStatus.UPLOADED,
                         chunk_count=0,
@@ -1045,7 +1001,6 @@ class DocumentCatalog:
                     job.error_detail_redacted = None
                     job.finished_at = None
                     job.step_state_json = {
-                        "build_fingerprint": profile.fingerprint,
                         "message": "文件已保存，候选版本等待持久化 worker 构建",
                         "active_step": "upload",
                         "active_step_percent": 100,
@@ -1614,13 +1569,9 @@ class DocumentCatalog:
         *,
         worker_id: str,
         lease_seconds: int,
-        build_fingerprint: str | None = None,
         now: datetime | None = None,
     ) -> VersionBuild | None:
         worker = _required_text(worker_id, "worker_id", 128)
-        capability = (
-            _content_hash(build_fingerprint) if build_fingerprint is not None else None
-        )
         if lease_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -1643,13 +1594,6 @@ class DocumentCatalog:
                         KnowledgeBase.id == Document.knowledge_base_id,
                     )
                 )
-                if capability is not None:
-                    graph = graph.filter(
-                        or_(
-                            IndexJob.status == IndexJobStatus.STAGED,
-                            DocumentVersion.build_fingerprint == capability,
-                        )
-                    )
                 owned = (
                     graph.filter(
                         IndexJob.owner_worker_id == worker,
@@ -2831,15 +2775,9 @@ class DocumentCatalog:
         *,
         worker_kind: str = "indexing",
         stale_after_seconds: int = 45,
-        expected_build_fingerprint: str | None = None,
         now: datetime | None = None,
     ) -> WorkerReadiness:
         kind = _required_text(worker_kind, "worker_kind", 64)
-        expected_capability = (
-            _content_hash(expected_build_fingerprint)
-            if expected_build_fingerprint is not None
-            else None
-        )
         if stale_after_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -2850,26 +2788,17 @@ class DocumentCatalog:
         try:
             clock = _lease_clock(db, now)
             cutoff = clock - timedelta(seconds=stale_after_seconds)
-            fresh_candidates = (
-                db.query(WorkerHeartbeat)
+            fresh, latest = (
+                db.query(
+                    func.count(WorkerHeartbeat.worker_id),
+                    func.max(WorkerHeartbeat.heartbeat_at),
+                )
                 .filter(
                     WorkerHeartbeat.worker_kind == kind,
                     WorkerHeartbeat.status == WorkerStatus.RUNNING,
                     WorkerHeartbeat.heartbeat_at >= cutoff,
                 )
-                .all()
-            )
-            fresh = [
-                row
-                for row in fresh_candidates
-                if expected_capability is None
-                or (row.metadata_json or {}).get("build_fingerprint")
-                == expected_capability
-            ]
-            incompatible_fresh_workers = len(fresh_candidates) - len(fresh)
-            latest = max(
-                (row.heartbeat_at for row in fresh),
-                default=None,
+                .one()
             )
             queue_counts: dict[str, int] = {}
             for status_value, count in db.query(
@@ -2881,60 +2810,46 @@ class DocumentCatalog:
                 func.count(DocumentCleanupJob.id),
             ).group_by(DocumentCleanupJob.status):
                 queue_counts[f"cleanup_{status_value}"] = int(count)
-            index_oldest_query = (
-                db.query(func.min(IndexJob.created_at))
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == IndexJob.document_version_id,
-                )
-                .filter(
-                    or_(
-                        and_(
-                            IndexJob.status == IndexJobStatus.PENDING,
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
+            index_oldest_query = db.query(func.min(IndexJob.created_at)).filter(
+                or_(
+                    and_(
+                        IndexJob.status == IndexJobStatus.PENDING,
+                        or_(
+                            IndexJob.owner_worker_id.is_(None),
+                            IndexJob.lease_expires_at.is_(None),
+                            IndexJob.lease_expires_at <= clock,
                         ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.RETRY_WAIT,
+                    ),
+                    and_(
+                        IndexJob.status == IndexJobStatus.RETRY_WAIT,
+                        IndexJob.next_retry_at <= clock,
+                        or_(
+                            IndexJob.owner_worker_id.is_(None),
+                            IndexJob.lease_expires_at.is_(None),
+                            IndexJob.lease_expires_at <= clock,
+                        ),
+                    ),
+                    and_(
+                        IndexJob.status == IndexJobStatus.STAGED,
+                        or_(
+                            IndexJob.next_retry_at.is_(None),
                             IndexJob.next_retry_at <= clock,
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
                         ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.STAGED,
-                            or_(
-                                IndexJob.next_retry_at.is_(None),
-                                IndexJob.next_retry_at <= clock,
-                            ),
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
+                        or_(
+                            IndexJob.owner_worker_id.is_(None),
+                            IndexJob.lease_expires_at.is_(None),
+                            IndexJob.lease_expires_at <= clock,
                         ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.RUNNING,
-                            or_(
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
+                    ),
+                    and_(
+                        IndexJob.status == IndexJobStatus.RUNNING,
+                        or_(
+                            IndexJob.lease_expires_at.is_(None),
+                            IndexJob.lease_expires_at <= clock,
                         ),
-                    )
+                    ),
                 )
             )
-            if expected_capability is not None:
-                index_oldest_query = index_oldest_query.filter(
-                    or_(
-                        IndexJob.status == IndexJobStatus.STAGED,
-                        DocumentVersion.build_fingerprint == expected_capability,
-                    )
-                )
             index_oldest = index_oldest_query.scalar()
             cleanup_oldest = (
                 db.query(func.min(DocumentCleanupJob.created_at))
@@ -2992,12 +2907,10 @@ class DocumentCatalog:
             return WorkerReadiness(
                 worker_kind=kind,
                 ready=bool(fresh),
-                fresh_workers=len(fresh),
+                fresh_workers=fresh,
                 latest_heartbeat_at=latest,
                 queue_counts=queue_counts,
                 oldest_ready_at=oldest,
-                incompatible_fresh_workers=incompatible_fresh_workers,
-                expected_build_fingerprint=expected_capability,
             )
         finally:
             db.close()
@@ -3021,7 +2934,6 @@ class DocumentCatalog:
                 "canonical_name": record.canonical_name,
                 "version_id": version.id,
                 "content_sha256": version.content_sha256,
-                "build_fingerprint": version.build_fingerprint,
                 "index_version": version.index_version,
                 "vector_collection": version.vector_collection,
                 "chunk_count": version.chunk_count,

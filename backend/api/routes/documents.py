@@ -74,10 +74,6 @@ def _document_info(record: DocumentRecord) -> DocumentInfo:
             if version
             else None
         ),
-        build_fingerprint=(version.build_fingerprint if version else None),
-        parser_version=(version.parser_version if version else None),
-        chunker_version=(version.chunker_version if version else None),
-        embedding_model=(version.embedding_model if version else None),
         index_version=(version.index_version if version else None),
         vector_collection=(version.vector_collection if version else None),
     )
