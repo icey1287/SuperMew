@@ -68,6 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     skills = _load_skills()
     tool_access, skill_access = _access(args)
 
+    payload: dict[str, object]
     if args.command == "validate":
         payload = {
             "valid": True,

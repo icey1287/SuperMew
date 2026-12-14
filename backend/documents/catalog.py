@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Callable
 from uuid import uuid4
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import Select, and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -2711,7 +2711,7 @@ class DocumentCatalog:
             db.close()
 
     @staticmethod
-    def _published_versions_query(tenant_id: str):
+    def _published_versions_query(tenant_id: str) -> Select[tuple[str, str]]:
         # 一条语句同时读取已发布指针和集合，避免分次读取跨过文档替换事务。
         return (
             select(DocumentVersion.vector_collection, DocumentVersion.id)
