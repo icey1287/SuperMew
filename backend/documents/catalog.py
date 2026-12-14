@@ -684,7 +684,17 @@ class DocumentCatalog:
         return records
 
     @staticmethod
+    def _index_jobs(db: Session):
+        return (
+            db.query(IndexJob, DocumentVersion, Document)
+            .join(DocumentVersion, DocumentVersion.id == IndexJob.document_version_id)
+            .join(Document, Document.id == DocumentVersion.document_id)
+            .filter(IndexJob.document_id == Document.id)
+        )
+
+    @classmethod
     def _job_graph(
+        cls,
         db: Session,
         *,
         job_id: str,
@@ -692,14 +702,10 @@ class DocumentCatalog:
         lock: bool,
     ) -> tuple[IndexJob, DocumentVersion, Document, KnowledgeBase]:
         query = (
-            db.query(IndexJob, DocumentVersion, Document, KnowledgeBase)
-            .join(
-                DocumentVersion,
-                DocumentVersion.id == IndexJob.document_version_id,
-            )
-            .join(Document, Document.id == DocumentVersion.document_id)
+            cls._index_jobs(db)
+            .add_entity(KnowledgeBase)
             .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(IndexJob.id == job_id, IndexJob.document_id == Document.id)
+            .filter(IndexJob.id == job_id)
         )
         if tenant_id is not None:
             query = query.filter(Document.tenant_id == tenant_id)
@@ -1399,13 +1405,8 @@ class DocumentCatalog:
             )
         step = _required_text(current_step, "current_step", 64)
         with self._session_factory() as db, db.begin():
-            job, version, document, _ = self._job_graph(
-                db, job_id=job_id, tenant_id=None, lock=True
-            )
-            now = _database_now(db)
-            self._assert_index_execution(job, execution, now=now)
-            self._assert_candidate(
-                document, job, version, publication_fence=publication_fence
+            job, version, document, now = self._lock_owned_job(
+                db, job_id, execution, publication_fence=publication_fence
             )
             if job.status != IndexJobStatus.RUNNING or progress < job.progress:
                 raise AppError(
@@ -1509,16 +1510,9 @@ class DocumentCatalog:
             with db.begin():
                 clock = _lease_clock(db, now)
                 graph = (
-                    db.query(IndexJob, DocumentVersion, Document, KnowledgeBase)
-                    .join(
-                        DocumentVersion,
-                        DocumentVersion.id == IndexJob.document_version_id,
-                    )
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(
-                        KnowledgeBase,
-                        KnowledgeBase.id == Document.knowledge_base_id,
-                    )
+                    self._index_jobs(db)
+                    .add_entity(KnowledgeBase)
+                    .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
                 )
                 owned = (
                     graph.filter(
@@ -1680,35 +1674,41 @@ class DocumentCatalog:
         finally:
             db.close()
 
-    def assert_index_lease(
+    def _lock_owned_job(
         self,
-        *,
+        db: Session,
         job_id: str,
         execution: IndexJobExecution,
+        *,
+        publication_fence: int | None = None,
         now: datetime | None = None,
-    ) -> VersionBuild:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, _knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                clock = _lease_clock(db, now)
-                self._assert_index_execution(job, execution, now=clock)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=job.publication_fence,
-                )
-                return self._version_build(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                )
-        finally:
-            db.close()
+    ) -> tuple[IndexJob, DocumentVersion, Document, datetime]:
+        # 进度和续租只用这一行，随查询一起取得数据库时间。
+        row = (
+            self._index_jobs(db)
+            .add_columns(func.current_timestamp())
+            .filter(IndexJob.id == job_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            raise AppError(ErrorCode.NOT_FOUND, "索引任务不存在", status_code=404)
+        job, version, document, db_time = row
+        clock = _utc_naive(now or db_time)
+        self._assert_index_execution(job, execution, now=clock)
+        self._assert_candidate(
+            document,
+            job,
+            version,
+            publication_fence=job.publication_fence
+            if publication_fence is None
+            else publication_fence,
+        )
+        return job, version, document, clock
+
+    def assert_index_lease(self, *, job_id: str, execution: IndexJobExecution) -> None:
+        with self._session_factory() as db:
+            self._lock_owned_job(db, job_id, execution)
 
     def heartbeat_index_job(
         self,
@@ -1724,27 +1724,15 @@ class DocumentCatalog:
                 "lease_seconds 必须大于 0",
                 status_code=400,
             )
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, _knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                clock = _lease_clock(db, now)
-                self._assert_index_execution(job, execution, now=clock)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=job.publication_fence,
-                )
-                job.heartbeat_at = clock
-                job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                job.updated_at = clock
-                db.flush()
-                return self._job_record(job, document=document)
-        finally:
-            db.close()
+        with self._session_factory() as db, db.begin():
+            job, _, document, clock = self._lock_owned_job(
+                db, job_id, execution, now=now
+            )
+            job.heartbeat_at = clock
+            job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
+            job.updated_at = clock
+            db.flush()
+            return self._job_record(job, document=document)
 
     def schedule_index_retry(
         self,

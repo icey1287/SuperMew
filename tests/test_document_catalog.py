@@ -349,6 +349,34 @@ class DocumentCatalogTests(unittest.TestCase):
                 parent_chunk_count=0,
             )
 
+    def test_lease_and_progress_each_read_the_current_job_once(self):
+        reservation = self.reserve("version-one")
+        execution = self.claim(reservation)
+        args = dict(job_id=reservation.job.id, execution=execution)
+        queries = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def count_selects(connection, cursor, sql, params, context, many):
+            if sql.lstrip().upper().startswith("SELECT"):
+                queries.append(sql)
+
+        self.catalog.assert_index_lease(**args)
+        self.assertEqual(1, len(queries))
+        self.catalog.record_progress(
+            **args,
+            publication_fence=reservation.publication_fence,
+            current_step="vector_store",
+            progress=60,
+            step_state_patch={"encoded_chunks": 8, "processed_chunks": 0},
+        )
+        self.assertEqual(2, len(queries))
+        self.assertFalse(any("knowledge_bases" in sql for sql in queries))
+
+        self.reserve("replacement")
+        with self.assertRaises(AppError) as lost:
+            self.catalog.assert_index_lease(**args)
+        self.assertEqual(ErrorCode.CONFLICT, lost.exception.code)
+
     def test_durable_progress_and_job_queries_are_fencing_aware(self):
         reservation = self.reserve("version-one")
         execution = self.claim(reservation)

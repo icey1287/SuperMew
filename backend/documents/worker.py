@@ -195,7 +195,7 @@ class IndexingWorker:
             ownership_lost=ownership_lost,
         )
         try:
-            self.publication.run(build.job.id, execution=execution)
+            self.publication.run(build, execution=execution)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:

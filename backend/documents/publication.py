@@ -214,8 +214,9 @@ class DocumentPublication:
             for document in documents
         ]
 
-    def run(self, job_id: str, *, execution: IndexJobExecution) -> PublicationResult:
-        build = self.catalog.assert_index_lease(job_id=job_id, execution=execution)
+    def run(
+        self, build: VersionBuild, *, execution: IndexJobExecution
+    ) -> PublicationResult:
         # 已核验的任务崩溃后只需提交发布事务。
         if build.job.status != IndexJobStatus.STAGED:
             self._stage(build, execution)

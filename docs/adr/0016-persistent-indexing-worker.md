@@ -1,48 +1,37 @@
-# ADR-0016：持久化索引 Worker、执行租约与清理队列
+# ADR-0016 入库任务如何在进程重启后继续
 
-- 状态：已接受
-- 日期：2026-07-16
-- 更新：2026-12-14
+已接受，2026-07-16 提出，2026-12-14 更新。
 
-## 背景
+## 谁保存任务
 
-Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持可恢复。`publication_fence` 只保护候选版本发布次序，不能证明某个 worker 仍拥有本次执行；无锁扫描也无法阻止多个进程重复删除同一 Document Version，或为失败提供 attempt、backoff 与 dead-letter。
+[上传接口](../../backend/api/routes/documents.py)保存文件并提交任务。解析、切分、编码和写入 Milvus 在[索引进程](../../backend/workers/indexing.py)中执行。两者使用相同配置并共享 `UPLOAD_DIR`。相对路径从项目根目录开始解析。
 
-## 决策
+[文档目录](../../backend/documents/catalog.py)在 PostgreSQL 中记录任务归属和进度。API 重启或浏览器刷新后，仍然能按任务 ID 读取进度。SQLite 只用于测试。
 
-建立持久化 Indexing Worker Module，并让 `DocumentCatalog` 作为唯一 durable ledger：
+## 两个并发问题
 
-1. `publication_fence` 与 `execution_fence` 正交。前者属于候选版本，后者在每次 claim/reclaim 时单调递增；所有 worker-owned Catalog mutation 都校验 worker ID、execution fence 和未过期 lease。
-2. `claim_index_job()` 使用 `SELECT ... FOR UPDATE SKIP LOCKED` 领取 pending、到期 retry、STAGED 和过期 RUNNING。STAGED 只执行 publish；其它 crash recovery 从 deterministic version scope 幂等重建。
-3. 领取任务时增加尝试次数。`record_progress` 只记录执行中的步骤与进度。可重试故障写入 `next_retry_at`，确定性失败和重试耗尽共用一次失败事务。只有上传任务保存错误，临时文件记录可随清理任务一起释放。
-4. `DocumentPublication.submit()` 只创建 durable reservation，`run()` 只执行 publication。retry/dead-letter 策略由 Worker Module 决定。
-5. `document_cleanup_jobs` 对每个 Document Version 只有一个 ledger。supersede、failed、cancelled、dead-letter 和 retire 在同一 PostgreSQL 事务内幂等 enqueue；cleanup claim、heartbeat、retry、dead-letter 和 finalize 使用独立 execution fence。
-6. `worker_heartbeats` 在空闲时也持续写入。就绪检查只统计近期仍在运行的进程。积压和重试耗尽的任务数作为诊断数据。
-7. `backend.workers.indexing` 是独立进程入口，自行校验 migration、启动 Provider Runtime、响应 SIGTERM 停止领取新任务，并在当前同步阶段返回后退出。
-8. 上传与删除 HTTP Adapter 只执行短事务：保存 source、reserve candidate，或撤销 Catalog scope 并 enqueue cleanup；不解析、不生成 Embedding、不写 Milvus，也不保存进程内 job 状态。
-9. 每次删除独立记录待清理的构建 ID。撤销检索范围、提交清理任务和记录删除请求在同一事务中完成。每清理一项，将它从待办列表中移除并增加完成数。若待办项缺失对应任务，接口报告错误。
-10. retry delay 由 worker 计算，绝对 `next_retry_at` 由 Catalog 使用数据库时钟写入；worker 本机时钟不参与 lease、retry 或 readiness 判定。
-11. worker identity 强制包含 host、PID 与随机后缀。API 与 worker 必须共享同一 `UPLOAD_DIR`，相对路径统一锚定项目根目录。
-12. 清理重试耗尽后，通过 worker CLI 重新排队。命令会确认清理对象仍然存在且没有用于发布或构建，并记录操作。
-13. 替换成功、用户删除、失败、取消和候选覆盖都立即提交清理任务。只有失败重试需要按 `next_retry_at` 等待。
-14. 生产环境使用 PostgreSQL。SQLite 只用于单元测试。
+| 场景 | 判断依据 | 结果 |
+| --- | --- | --- |
+| 用户连续上传同名文件，前一次解析更晚结束 | 文档上的 `publication_fence` 和 `pending_version_id` | 只有最新上传能[替换当前内容](0015-document-version-publication.md) |
+| 同一份上传在进程重启后被另一个进程接手 | 任务上的 `execution_fence`、执行进程 ID 和租约截止时间 | 旧进程不能再提交进度、核验清单、发布或写入失败状态 |
 
-## 不变量
+[索引进程](../../backend/documents/worker.py)用 `SELECT ... FOR UPDATE SKIP LOCKED` 领取任务。领取时递增执行序号和尝试次数。进程标识包含主机名、进程号和随机后缀。续租、重试和就绪检查都以数据库时间为准。空闲的进程也会上报心跳，因此可以区分队列为空和进程停止。
 
-- `publication_fence` 不得由 claim/reclaim 改写；`execution_fence` 不得代替发布 CAS。
-- progress、manifest、publish、retry、fail、dead-letter、cleanup step 和 finalize 必须拒绝 stale execution。
-- STAGED transient failure 不得重复解析和向量化。
-- ownership loss 后只能停止交付结果，不能改写终态或删除候选产物。
-- 只清理任务指定的数据。当前和在建文件都不能被清理。
-- 外部删除成功而 finalize 前进程崩溃时，下一次 exact-version cleanup 必须可安全重放。
-- 队列为空不能等价于 worker 存活；readiness 只依据 heartbeat。
-- 每个待清理的构建恰好有一条清理任务。确认外部数据已删除后，清单、构建记录与清理任务一起删除。
-- `next_retry_at` 必须从数据库时钟加相对 delay 生成。
-- SIGTERM 后 worker 在每次 claim 前检查 drain gate。
-- API 和索引进程使用相同配置。领取任务只检查任务状态、租约和重试时间。
+## 如何继续未完成的工作
 
-## 结果
+- 解析或编码中断时，下次执行先清除这次上传的部分写入，再从源文件构建。已发布的内容仍可检索。
+- 索引核验通过且清单已提交时，任务处于 `staged`。接手的进程只需发布，无需再次编码。
+- 可重试的失败由进程计算退避间隔，再由数据库写入 `next_retry_at`。确定性失败和重试耗尽共用一次失败事务，撤销在建文件并安排清理。
+- 收到 `SIGTERM` 后，进程停止领取新任务。已进入底层的同步调用可能继续执行，进程会在写入和发布时再次核对归属。
 
-调用者跨越较小的 Catalog 与 Worker Interface，即获得 durable claim、lease、fencing、数据库时钟 retry、dead-letter、graceful drain、retirement snapshot 和 exact cleanup 的 Leverage。调度与失败知识集中在两个 Module 中，提高 Locality。
+## 清理如何恢复
 
-同步 parser、Milvus 和本地 Embedding 进入底层调用后仍不能硬中止。当前通过独立 heartbeat、阶段前后 ownership guard、deterministic IDs 和不可见候选 scope 限制风险。
+每份待处理的文件只有一个清理任务，单独领取和续租。替换成功即清理旧内容，最终失败或被新上传取代时只清理临时数据。主动删除时，在一个事务中撤销检索范围、提交清理任务并记录待清理项。重复删除不重置已有的退避时间。
+
+若进程在删除文件后、提交清理结果前退出，下一次可以按同一组标识重复删除。全部外部数据清理成功后，事务同步更新删除进度并移除清单、构建记录和清理任务。缺失任务会报告错误。重试耗尽后可按[操作手册](../runbooks/persistent-indexing-worker.md)重新排队，命令会再次确认清理目标没有被当前文件或在建文件使用。
+
+## 为什么不在每个小批次重新读取文档
+
+进程把领取时得到的构建信息直接传给[发布流程](../../backend/documents/publication.py)。每个小批次在上报进度的事务里核对归属，写入 Milvus 前后再独立核对。进度和续租查询只锁定对应的任务、构建和文档，数据库时间随查询一起返回。
+
+在本机 PostgreSQL 上处理同一份 238 个叶子片段的 PDF，以 `80772b6` 为对照，用 SQLAlchemy 统计这两条路径实际执行的语句数。独立检查从 445 条降到 28 条，75 次进度上报从 228 条降到 153 条。两项合计减少 73%。这里没有把模型耗时、浏览器轮询或其他数据库操作计入统计。

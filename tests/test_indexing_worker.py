@@ -637,14 +637,14 @@ def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_e
     )
 
     with pytest.raises(AppError) as stale_publish:
-        publication.run(reservation.job.id, execution=stale_execution)
+        publication.run(first, execution=stale_execution)
 
     assert stale_publish.value.code in {
         ErrorCode.CONFLICT,
         ErrorCode.STORAGE_UNAVAILABLE,
     }
     outcome = publication.run(
-        reservation.job.id,
+        reclaimed,
         execution=_index_execution(reclaimed),
     )
 
@@ -1033,8 +1033,8 @@ class _WorkerPublication:
         self.index_calls: list[dict] = []
         self.cleanup_calls: list[dict] = []
 
-    def run(self, job_id: str, *, execution: IndexJobExecution):
-        self.index_calls.append({"job_id": job_id, "execution": execution})
+    def run(self, build: VersionBuild, *, execution: IndexJobExecution):
+        self.index_calls.append({"job_id": build.job.id, "execution": execution})
         if self.index_error is not None:
             raise self.index_error
         return None

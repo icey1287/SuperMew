@@ -98,7 +98,6 @@ class FakeCatalog:
 
     def assert_index_lease(self, **kwargs):
         self.lease_assertions.append(kwargs)
-        return self.build
 
     def record_progress(self, **kwargs):
         self.updates.append(kwargs)
@@ -223,7 +222,7 @@ def test_publication_stages_exact_artifacts_then_atomically_publishes(tmp_path):
         writer=writer,
     )
 
-    outcome = publication.run("job-1", execution=EXECUTION)
+    outcome = publication.run(catalog.build, execution=EXECUTION)
 
     assert outcome.published is True
     assert catalog.current_id == "version-v2"
@@ -245,7 +244,7 @@ def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
         execution_fence=7,
     )
 
-    outcome = publication.run("job-1", execution=execution)
+    outcome = publication.run(catalog.build, execution=execution)
 
     assert outcome.published is True
     assert catalog.lease_assertions
@@ -286,7 +285,7 @@ def test_build_failure_leaves_cleanup_to_the_owning_worker(
     )
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1", execution=EXECUTION)
+        publication.run(catalog.build, execution=EXECUTION)
 
     assert caught.value.public_error.code == expected_code.value
     assert catalog.current_id == "version-v1"
@@ -324,7 +323,7 @@ def test_publish_cas_failure_never_exposes_candidate(tmp_path):
     publication = _publication(tmp_path, catalog=catalog, writer=writer)
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1", execution=EXECUTION)
+        publication.run(catalog.build, execution=EXECUTION)
 
     assert caught.value.public_error.code == ErrorCode.CONFLICT.value
     assert catalog.current_id == "version-v1"
@@ -338,7 +337,7 @@ def test_transient_publish_failure_preserves_exact_verified_candidate(tmp_path):
     publication = _publication(tmp_path, catalog=catalog, writer=writer)
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1", execution=EXECUTION)
+        publication.run(catalog.build, execution=EXECUTION)
 
     assert caught.value.public_error.retryable is True
     assert catalog.current_id == "version-v1"
@@ -355,7 +354,7 @@ def test_worker_reconciliation_uses_the_claimed_document_tenant(tmp_path):
 
     with pytest.raises(AppError) as caught:
         publication.run(
-            "job-1",
+            build,
             execution=IndexJobExecution(
                 worker_id="index-worker-a",
                 execution_fence=7,
@@ -381,7 +380,7 @@ def test_staged_job_resume_only_publishes_without_rebuilding(tmp_path):
         writer=writer,
     )
 
-    outcome = publication.run("job-1", execution=EXECUTION)
+    outcome = publication.run(catalog.build, execution=EXECUTION)
 
     assert outcome.published is True
     assert catalog.current_id == "version-v2"
@@ -395,7 +394,7 @@ def test_running_job_resume_never_moves_durable_progress_backwards(tmp_path):
     catalog = FakeCatalog(build)
     publication = _publication(tmp_path, catalog=catalog)
 
-    publication.run("job-1", execution=EXECUTION)
+    publication.run(catalog.build, execution=EXECUTION)
 
     durable_progress = [update["progress"] for update in catalog.updates]
     assert durable_progress == sorted(durable_progress)
@@ -408,7 +407,7 @@ def test_retry_after_verify_never_caps_vector_progress_below_high_water(tmp_path
     catalog = FakeCatalog(build)
     publication = _publication(tmp_path, catalog=catalog)
 
-    publication.run("job-1", execution=EXECUTION)
+    publication.run(catalog.build, execution=EXECUTION)
 
     vector_progress = [
         update["progress"]
@@ -430,7 +429,7 @@ def test_rejected_claim_cannot_touch_the_source_or_artifacts(tmp_path):
     publication = _publication(tmp_path, catalog=catalog, parent=parent, writer=writer)
 
     with pytest.raises(AppError, match="lease lost"):
-        publication.run("job-1", execution=EXECUTION)
+        publication.run(catalog.build, execution=EXECUTION)
     assert parent.calls == [] and writer.write_calls == 0 and writer.deleted == []
     assert (tmp_path / "object.pdf").exists()
 
@@ -466,7 +465,7 @@ def test_vector_steps_report_encoded_and_confirmed_counts_separately(
     publication = _publication(
         tmp_path, catalog=catalog, loader=loader, writer=ProgressWriter()
     )
-    publication.run("job-1", execution=EXECUTION)
+    publication.run(catalog.build, execution=EXECUTION)
     steps = [
         update["step_state_patch"]
         for update in catalog.updates

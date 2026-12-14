@@ -171,14 +171,11 @@ class MilvusWriter:
         size: int,
         written: int,
         progress: VectorProgressCallback | None,
-        ownership_guard: Callable[[], None] | None,
     ) -> tuple[dict[str, list[float]], int]:
         """在一次写入内按长度分组，减少补齐。按片段 ID 取回向量，保持写入顺序。"""
         ordered = sorted(batch, key=lambda doc: len(doc["text"]))
         by_id: dict[str, list[float]] = {}
         while len(by_id) < len(ordered):
-            if ownership_guard:
-                ownership_guard()
             offset = len(by_id)
             group = ordered[offset : offset + size]
             try:
@@ -303,8 +300,8 @@ class MilvusWriter:
                 size=encode_size,
                 written=inserted_count,
                 progress=progress_callback,
-                ownership_guard=ownership_guard,
             )
+            # 小批进度已在同一事务里核对租约。对外写入前再次核对，防止慢计算越权写入。
             if ownership_guard:
                 ownership_guard()
             insert_data = [
