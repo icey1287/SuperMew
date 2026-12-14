@@ -63,7 +63,6 @@ class FakeRuntime:
                             "stage": "tool.started",
                             "tool_name": "fake_tool",
                             "tool_call_id": "call-fake",
-                            "tool_audit_key": "d" * 64,
                             "elapsed_ms": 0,
                             "tool_args": {"query": "private acquisition target"},
                         },
@@ -77,7 +76,6 @@ class FakeRuntime:
                             "stage": "tool.completed",
                             "tool_name": "fake_tool",
                             "tool_call_id": "call-fake",
-                            "tool_audit_key": "d" * 64,
                             "elapsed_ms": 1,
                             "duration_ms": 1,
                             "result_size": 128,
@@ -107,7 +105,6 @@ class FakeRuntime:
                                 "decision": "ALLOW",
                                 "reason_code": "ALLOWED",
                                 "policy_version": "1.1.0",
-                                "policy_hash": "b" * 64,
                                 "safe_metadata": {
                                     "context_complete": True,
                                     "tool_name": "fake_tool",
@@ -976,7 +973,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("ALLOW", audit.decision)
             self.assertEqual("ALLOWED", audit.reason_code)
             self.assertEqual("1.1.0", audit.policy_version)
-            self.assertEqual("b" * 64, audit.policy_hash)
             self.assertTrue(audit.success)
             self.assertNotIn("先调用工具", str(audit.metadata_json))
             self.assertEqual(
@@ -1005,7 +1001,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("ALLOWED", tool_event.data["reason_code"])
         self.assertNotIn("audit_metadata", tool_event.data)
         self.assertNotIn("guardrail_audit", tool_event.data)
-        self.assertNotIn("tool_audit_key", tool_event.data)
         self.assertNotIn("tool_args", tool_event.data)
         self.assertNotIn("b" * 64, str(tool_event.data))
         self.assertNotIn("internal.example", str(tool_event.data))

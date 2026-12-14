@@ -507,15 +507,13 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("thread_id", sa.String(length=120), nullable=False),
         sa.Column("run_id", sa.String(length=64), nullable=True),
-        sa.Column("tool_call_id", sa.String(length=128), nullable=True),
-        sa.Column("audit_key", sa.CHAR(length=64), nullable=False),
+        sa.Column("tool_call_id", sa.Text(), nullable=False),
         sa.Column("tool_name", sa.String(length=128), nullable=False),
         sa.Column("tool_version", sa.String(length=64), nullable=False),
         sa.Column("skill_name", sa.String(length=64), nullable=False),
         sa.Column("decision", sa.String(length=32), nullable=False),
         sa.Column("reason_code", sa.String(length=64), nullable=True),
         sa.Column("policy_version", sa.String(length=64), nullable=True),
-        sa.Column("policy_hash", sa.CHAR(length=64), nullable=True),
         sa.Column("success", sa.Boolean(), nullable=False),
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("duration_ms", sa.Integer(), nullable=False),
@@ -525,7 +523,9 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["run_id"], ["runs.id"], ondelete="SET NULL"),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("run_id", "audit_key", name="uq_tool_audit_run_key"),
+        sa.UniqueConstraint(
+            "run_id", "tool_name", "tool_call_id", name="uq_tool_audit_run_call"
+        ),
     )
     op.create_index(op.f("ix_tool_audits_run_id"), "tool_audits", ["run_id"])
     op.create_index(

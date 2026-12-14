@@ -33,7 +33,6 @@ from backend.agent.middleware import (
     RuntimeTracingMiddleware,
     TerminalResponseMiddleware,
     ToolPolicyMiddleware,
-    _tool_audit_key,
     build_default_middleware,
     estimate_request_tokens,
     trim_messages_to_budget,
@@ -74,23 +73,22 @@ DEFAULT_MIDDLEWARE_ORDER = (
 )
 
 
-def test_tool_audit_key_never_fingerprints_argument_values():
-    first = _tool_audit_key(
-        {
-            "id": "call-private",
-            "name": "web_search",
-            "args": {"query": "private acquisition target"},
-        }
-    )
-    second = _tool_audit_key(
-        {
-            "id": "call-private",
-            "name": "web_search",
-            "args": {"query": "different low entropy query"},
-        }
-    )
-
-    assert first == second
+def test_loop_detection_respects_argument_order_and_keeps_values_out_of_traces():
+    request_context, context = _context()
+    try:
+        a = {"query": "private question", "page": 1}
+        b = {"query": "different", "page": 1}
+        assert context.register_tool_call("search", a) == (1, False)
+        assert context.register_tool_call("search", b) == (1, False)
+        assert context.register_tool_call(
+            "search", dict(reversed(list(a.items())))
+        ) == (2, False)
+        assert context.register_tool_call("search", b) == (2, True)
+        assert context.register_tool_call("other", b) == (1, False)
+        assert "private question" not in repr(context)
+        assert "private question" not in repr(context.trace_events)
+    finally:
+        request_context.close()
 
 
 def _budget(**overrides):

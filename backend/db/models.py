@@ -887,7 +887,9 @@ class ParentChunk(Base):
 class ToolAudit(Base):
     __tablename__ = "tool_audits"
     __table_args__ = (
-        UniqueConstraint("run_id", "audit_key", name="uq_tool_audit_run_key"),
+        UniqueConstraint(
+            "run_id", "tool_name", "tool_call_id", name="uq_tool_audit_run_call"
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -898,17 +900,13 @@ class ToolAudit(Base):
     run_id: Mapped[str | None] = mapped_column(
         ForeignKey("runs.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    tool_call_id: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, index=True
-    )
-    audit_key: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    tool_call_id: Mapped[str] = mapped_column(Text, nullable=False, index=True)
     tool_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     tool_version: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     skill_name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     decision: Mapped[str] = mapped_column(String(32), nullable=False)
     reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    policy_hash: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     success: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

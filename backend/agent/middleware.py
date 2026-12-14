@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from collections.abc import Sequence
@@ -166,19 +165,6 @@ def _typed_artifact_descriptors(result: ToolResultV1 | None) -> list[dict[str, A
     return descriptors
 
 
-def _tool_audit_key(tool_call: dict) -> str:
-    payload = json.dumps(
-        {
-            "id": str(tool_call.get("id") or ""),
-            "name": str(tool_call.get("name") or ""),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 def _guardrail_trace_fields(
     result: ToolGuardrailResult | None,
 ) -> dict[str, Any]:
@@ -189,7 +175,6 @@ def _guardrail_trace_fields(
             "decision": result.decision.value,
             "reason_code": result.reason_code.value,
             "policy_version": result.policy_version,
-            "policy_hash": result.policy_hash,
             "safe_metadata": dict(result.safe_metadata),
         }
     }
@@ -618,13 +603,11 @@ class RuntimeTracingMiddleware(AgentMiddleware):
         context.check_deadline()
         started = time.monotonic()
         tool_name = str(request.tool_call.get("name") or "unknown")
-        tool_call_id = str(request.tool_call.get("id") or "")
-        tool_audit_key = _tool_audit_key(dict(request.tool_call))
+        tool_call_id = str(request.tool_call.get("id") or "unknown")
         context.record_trace(
             "tool.started",
             tool_name=tool_name,
             tool_call_id=tool_call_id,
-            tool_audit_key=tool_audit_key,
         )
         try:
             response = await handler(request)
@@ -634,16 +617,17 @@ class RuntimeTracingMiddleware(AgentMiddleware):
                 "tool.failed",
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
-                tool_audit_key=tool_audit_key,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 error_code=str(public.code),
                 retryable=public.retryable,
                 fallback_applied=False,
-                **_guardrail_trace_fields(context.guardrail_result(tool_audit_key)),
+                **_guardrail_trace_fields(
+                    context.guardrail_result((tool_name, tool_call_id))
+                ),
             )
             raise
         guardrail_fields = _guardrail_trace_fields(
-            context.guardrail_result(tool_audit_key)
+            context.guardrail_result((tool_name, tool_call_id))
         )
         typed_result = _typed_tool_result(response)
         if typed_result is not None and not typed_result.success:
@@ -657,7 +641,6 @@ class RuntimeTracingMiddleware(AgentMiddleware):
                 "tool.failed",
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
-                tool_audit_key=tool_audit_key,
                 duration_ms=typed_result.duration_ms,
                 error_code=typed_result.error_code,
                 retryable=typed_result.retryable,
@@ -672,7 +655,6 @@ class RuntimeTracingMiddleware(AgentMiddleware):
             "tool.completed",
             tool_name=tool_name,
             tool_call_id=tool_call_id,
-            tool_audit_key=tool_audit_key,
             duration_ms=int((time.monotonic() - started) * 1000),
             result_size=_typed_result_size(typed_result),
             artifacts=_typed_artifact_descriptors(typed_result),
@@ -853,9 +835,6 @@ class AuditedToolCallLimitMiddleware(ToolCallLimitMiddleware):
                 "tool.denied",
                 tool_name=message.name,
                 tool_call_id=message.tool_call_id,
-                tool_audit_key=_tool_audit_key(
-                    {"id": message.tool_call_id, "name": message.name}
-                ),
                 error_code="TOOL_CALL_LIMIT_REACHED",
                 guardrail_audit={
                     "decision": "DENY",
@@ -896,7 +875,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
         tool_name = str(request.tool_call.get("name") or "")
         tool_call = dict(request.tool_call)
         tool_call_id = str(tool_call.get("id") or "unknown")
-        tool_audit_key = _tool_audit_key(tool_call)
         if context.is_tool_allowed(tool_name):
             descriptor = context.tool_descriptor(tool_name)
             arguments = tool_call.get("args")
@@ -933,7 +911,7 @@ class ToolPolicyMiddleware(AgentMiddleware):
                 else None
             )
             if result is not None:
-                context.record_guardrail_result(tool_audit_key, result)
+                context.record_guardrail_result((tool_name, tool_call_id), result)
             if result is not None and result.decision is GuardrailDecision.ALLOW:
                 return None
             decision = result.decision if result is not None else GuardrailDecision.DENY
@@ -946,7 +924,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
                 "tool.denied",
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
-                tool_audit_key=tool_audit_key,
                 error_code=error_code,
                 **_guardrail_trace_fields(result),
             )
@@ -970,7 +947,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
             "tool.denied",
             tool_name=tool_name,
             tool_call_id=tool_call_id,
-            tool_audit_key=tool_audit_key,
             error_code="TOOL_POLICY_DENIED",
             **_guardrail_trace_fields(
                 ToolGuardrailResult(
@@ -980,11 +956,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
                         context.guardrail.policy.version
                         if context.guardrail is not None
                         else "unavailable"
-                    ),
-                    policy_hash=(
-                        context.guardrail.policy.policy_hash
-                        if context.guardrail is not None
-                        else "0" * 64
                     ),
                     safe_metadata={
                         "active_skill": context.active_skill_name() or "inactive",
@@ -1020,36 +991,21 @@ class ToolPolicyMiddleware(AgentMiddleware):
         return denied if denied is not None else await handler(request)
 
 
-def _tool_fingerprint(tool_call: dict) -> str:
-    payload = json.dumps(
-        {
-            "name": tool_call.get("name"),
-            "args": tool_call.get("args") or {},
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        default=str,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 class LoopDetectionMiddleware(AgentMiddleware):
     @staticmethod
     def _check(request: ToolCallRequest) -> ToolMessage | None:
         context = _runtime_context(request.runtime)
         context.check_deadline()
-        count, alternating = context.register_tool_fingerprint(
-            _tool_fingerprint(dict(request.tool_call))
+        tool_name = str(request.tool_call.get("name") or "unknown")
+        count, alternating = context.register_tool_call(
+            tool_name, request.tool_call.get("args") or {}
         )
         if count <= context.budget.max_repeated_tool_calls and not alternating:
             return None
-        tool_name = str(request.tool_call.get("name") or "unknown")
         context.record_trace(
             "tool.loop_blocked",
             tool_name=tool_name,
             tool_call_id=str(request.tool_call.get("id") or ""),
-            tool_audit_key=_tool_audit_key(dict(request.tool_call)),
             repeat_count=count,
             alternating=alternating,
         )

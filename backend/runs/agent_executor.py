@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
 import re
@@ -857,21 +856,12 @@ class RunAgentExecutor:
         guardrail_metadata = guardrail_audit.get("safe_metadata")
         if isinstance(guardrail_metadata, dict):
             metadata["guardrail_context"] = dict(guardrail_metadata)
-        audit_key = str(item.get("tool_audit_key") or "")
-        if len(audit_key) != 64:
-            audit_key = hashlib.sha256(
-                (
-                    f"{run.id}\x00{run.fencing_token}\x00{stage}\x00"
-                    f"{tool_name}\x00{item.get('tool_call_id') or ''}"
-                ).encode("utf-8")
-            ).hexdigest()
         await asyncio.to_thread(
             self.repository.record_tool_audit,
             run_id=run.id,
             worker_id=self.worker_id,
             fencing_token=run.fencing_token,
-            audit_key=audit_key,
-            tool_call_id=str(item.get("tool_call_id") or "") or None,
+            tool_call_id=str(item.get("tool_call_id") or "unknown"),
             tool_name=tool_name,
             tool_version=descriptor.version if descriptor is not None else "",
             decision=str(
@@ -883,7 +873,6 @@ class RunAgentExecutor:
                 or ("REGISTRY_POLICY_DENIED" if stage == "tool.denied" else "ALLOWED")
             ),
             policy_version=(str(guardrail_audit.get("policy_version") or "") or None),
-            policy_hash=(str(guardrail_audit.get("policy_hash") or "") or None),
             success=stage == "tool.completed",
             error_code=(
                 str(item.get("error_code") or "TOOL_POLICY_DENIED")

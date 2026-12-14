@@ -7,8 +7,6 @@ this Seam.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
 from collections.abc import Mapping
@@ -18,7 +16,6 @@ from types import MappingProxyType
 from typing import Any, Final
 
 
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _STABLE_ID_RE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
 _POLICY_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
 _SECRET_KEY_PARTS: Final = frozenset(
@@ -89,17 +86,6 @@ _SAFE_METADATA_BOOLEAN_KEYS: Final = frozenset(
 SafeMetadataValue = str | int | bool | None
 
 
-def _canonical_fingerprint(payload: object) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _non_negative_int(value: int, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{field_name} must be an integer")
@@ -111,12 +97,6 @@ def _non_negative_int(value: int, *, field_name: str) -> int:
 def _stable_identifier(value: str, *, field_name: str) -> str:
     if not isinstance(value, str) or _STABLE_ID_RE.fullmatch(value) is None:
         raise ValueError(f"{field_name} must be a stable identifier")
-    return value
-
-
-def _sha256(value: str, *, field_name: str) -> str:
-    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
-        raise ValueError(f"{field_name} must be a lowercase SHA-256 digest")
     return value
 
 
@@ -178,7 +158,6 @@ class ToolArgsSummary:
     body_field_count: int
     unknown_value_count: int
     max_depth: int
-    shape_hash: str = field(repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.complete, bool):
@@ -193,7 +172,6 @@ class ToolArgsSummary:
             "max_depth",
         ):
             _non_negative_int(getattr(self, field_name), field_name=field_name)
-        _sha256(self.shape_hash, field_name="shape_hash")
 
     @classmethod
     def unavailable(cls) -> ToolArgsSummary:
@@ -206,9 +184,6 @@ class ToolArgsSummary:
             body_field_count=0,
             unknown_value_count=1,
             max_depth=0,
-            shape_hash=_canonical_fingerprint(
-                {"schema_version": 1, "state": "unavailable"}
-            ),
         )
 
     @classmethod
@@ -234,12 +209,12 @@ class ToolArgsSummary:
         complete = True
         active_objects: set[int] = set()
 
-        def classify_key(key: object) -> str:
+        def classify_key(key: object) -> None:
             nonlocal complete
             if not isinstance(key, str):
                 complete = False
                 counters["unknown_value_count"] += 1
-                return "invalid-key"
+                return
             parts = {part.casefold() for part in _KEY_PART_RE.findall(key)}
             compact = "".join(parts)
             if parts.intersection(_SECRET_KEY_PARTS) or any(
@@ -247,13 +222,11 @@ class ToolArgsSummary:
                 for marker in ("apikey", "accesstoken", "refreshtoken")
             ):
                 counters["secret_field_count"] += 1
-                return "secret-field"
+                return
             if parts.intersection(_BODY_KEY_PARTS):
                 counters["body_field_count"] += 1
-                return "body-field"
-            return "ordinary-field"
 
-        def visit(value: object, depth: int) -> object:
+        def visit(value: object, depth: int) -> None:
             nonlocal complete
             counters["node_count"] += 1
             counters["max_depth"] = max(counters["max_depth"], depth)
@@ -263,61 +236,37 @@ class ToolArgsSummary:
             ):
                 complete = False
                 counters["unknown_value_count"] += 1
-                return "limit-exceeded"
-            if value is None:
-                counters["scalar_count"] += 1
-                return "null"
-            if isinstance(value, bool):
-                counters["scalar_count"] += 1
-                return "boolean"
-            if isinstance(value, (int, float)):
+                return
+            if value is None or isinstance(
+                value, (str, int, float, bytes, bytearray, memoryview)
+            ):
                 counters["scalar_count"] += 1
                 if isinstance(value, float) and not math.isfinite(value):
                     complete = False
                     counters["unknown_value_count"] += 1
-                    return "invalid-number"
-                return "number"
-            if isinstance(value, str):
-                counters["scalar_count"] += 1
-                return "string"
-            if isinstance(value, (bytes, bytearray, memoryview)):
-                counters["scalar_count"] += 1
-                return "binary"
-            if isinstance(value, Mapping):
-                identity = id(value)
-                if identity in active_objects:
-                    complete = False
-                    counters["unknown_value_count"] += 1
-                    return "cycle"
-                counters["collection_count"] += 1
-                active_objects.add(identity)
-                try:
-                    entries = [
-                        (classify_key(key), visit(item, depth + 1))
-                        for key, item in value.items()
-                    ]
-                finally:
-                    active_objects.discard(identity)
-                return ["object", sorted(entries, key=lambda item: repr(item))]
-            if isinstance(value, (list, tuple)):
-                identity = id(value)
-                if identity in active_objects:
-                    complete = False
-                    counters["unknown_value_count"] += 1
-                    return "cycle"
-                counters["collection_count"] += 1
-                active_objects.add(identity)
-                try:
-                    items = [visit(item, depth + 1) for item in value]
-                finally:
-                    active_objects.discard(identity)
-                return ["array", items]
-            complete = False
-            counters["unknown_value_count"] += 1
-            return "unknown"
+                return
+            if (
+                not isinstance(value, (Mapping, list, tuple))
+                or id(value) in active_objects
+            ):
+                complete = False
+                counters["unknown_value_count"] += 1
+                return
+            counters["collection_count"] += 1
+            active_objects.add(id(value))
+            try:
+                if isinstance(value, Mapping):
+                    for key, item in value.items():
+                        classify_key(key)
+                        visit(item, depth + 1)
+                else:
+                    for item in value:
+                        visit(item, depth + 1)
+            finally:
+                active_objects.remove(id(value))
 
         try:
-            shape = visit(arguments, 0)
+            visit(arguments, 0)
             argument_count = len(arguments)
         except Exception:
             return cls.unavailable()
@@ -331,7 +280,6 @@ class ToolArgsSummary:
             body_field_count=counters["body_field_count"],
             unknown_value_count=counters["unknown_value_count"],
             max_depth=counters["max_depth"],
-            shape_hash=_canonical_fingerprint({"schema_version": 1, "shape": shape}),
         )
 
 
@@ -495,7 +443,6 @@ class ToolGuardrailResult:
     decision: GuardrailDecision
     reason_code: GuardrailReasonCode
     policy_version: str
-    policy_hash: str
     safe_metadata: Mapping[str, SafeMetadataValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -507,7 +454,6 @@ class ToolGuardrailResult:
             or _POLICY_VERSION_RE.fullmatch(self.policy_version) is None
         ):
             raise ValueError("policy_version must be a stable version")
-        _sha256(self.policy_hash, field_name="policy_hash")
         metadata = dict(self.safe_metadata)
         unknown_keys = set(metadata).difference(_SAFE_METADATA_KEYS)
         if unknown_keys:

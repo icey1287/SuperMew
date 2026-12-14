@@ -178,14 +178,12 @@ class RunServiceTests(unittest.TestCase):
             "run_id": claimed.id,
             "worker_id": "worker-1",
             "fencing_token": claimed.fencing_token,
-            "audit_key": "a" * 64,
             "tool_call_id": "call-1",
             "tool_name": "search_knowledge_base",
             "tool_version": "1.0.0",
             "decision": "allowed",
             "reason_code": "ALLOWED",
             "policy_version": "1.1.0",
-            "policy_hash": "c" * 64,
             "success": True,
             "error_code": None,
             "duration_ms": 12,
@@ -199,7 +197,7 @@ class RunServiceTests(unittest.TestCase):
         with self.Session() as db:
             rows = db.query(ToolAudit).filter(ToolAudit.run_id == claimed.id).all()
             self.assertEqual(1, len(rows))
-            self.assertEqual("a" * 64, rows[0].audit_key)
+            self.assertEqual("call-1", rows[0].tool_call_id)
             self.assertEqual(42, rows[0].result_size)
             self.assertEqual("", rows[0].metadata_json["skill_name"])
 
@@ -219,6 +217,20 @@ class RunServiceTests(unittest.TestCase):
                 db.query(ToolAudit).filter(ToolAudit.run_id == claimed.id).count(),
             )
 
+        # 同一工具的两个独立调用与不同工具复用调用 ID 都是合法的。
+        for name, call_id in (
+            ("other", "call-1"),
+            ("search_knowledge_base", "p" * 128 + "1"),
+            ("search_knowledge_base", "p" * 128 + "2"),
+        ):
+            self.repository.record_tool_audit(
+                **{**audit, "tool_name": name, "tool_call_id": call_id}
+            )
+        with self.Session() as db:
+            self.assertEqual(
+                4, db.query(ToolAudit).filter_by(run_id=claimed.id).count()
+            )
+
     def test_tool_audit_rejects_stale_owner_fence_before_writing(self):
         reservation = self.create()
         claimed = self.service.claim_run(
@@ -231,14 +243,12 @@ class RunServiceTests(unittest.TestCase):
                 run_id=claimed.id,
                 worker_id="worker-1",
                 fencing_token=claimed.fencing_token - 1,
-                audit_key="b" * 64,
                 tool_call_id="call-stale",
                 tool_name="search_knowledge_base",
                 tool_version="1.0.0",
                 decision="allowed",
                 reason_code="ALLOWED",
                 policy_version="1.1.0",
-                policy_hash="c" * 64,
                 success=True,
                 error_code=None,
                 duration_ms=1,

@@ -9,8 +9,6 @@ authorization decision.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
@@ -45,17 +43,6 @@ def _stable_set(values: frozenset[str], *, field_name: str) -> frozenset[str]:
     return normalized
 
 
-def _canonical_fingerprint(payload: object) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 @dataclass(frozen=True, slots=True)
 class SkillToolScope:
     """Tools and risk groups admitted by one active Skill."""
@@ -82,13 +69,6 @@ class SkillToolScope:
     def allows(self, *, tool_name: str, tool_group: str) -> bool:
         return tool_name in self.allowed_tools or tool_group in self.allowed_groups
 
-    def canonical_record(self) -> dict[str, object]:
-        return {
-            "skill_name": self.skill_name,
-            "allowed_tools": sorted(self.allowed_tools),
-            "allowed_groups": sorted(self.allowed_groups),
-        }
-
 
 _DEFAULT_HIGH_RISK_DENY_GROUPS = frozenset(
     {"shell", "code", "process", "network-private", "high-risk"}
@@ -98,7 +78,7 @@ _DEFAULT_APPROVAL_GROUPS = frozenset({"file-write"})
 
 @dataclass(frozen=True, slots=True)
 class GuardrailPolicy:
-    """Immutable deterministic policy snapshot with canonical identity."""
+    """Versioned tool permissions for a single run."""
 
     version: str = "1.2.0"
     known_channels: frozenset[str] = frozenset({"api", "run", "web", "worker"})
@@ -254,38 +234,6 @@ class GuardrailPolicy:
         return next(
             (scope for scope in self.skill_scopes if scope.skill_name == skill_name),
             None,
-        )
-
-    @property
-    def policy_hash(self) -> str:
-        return _canonical_fingerprint(
-            {
-                "schema_version": 1,
-                "version": self.version,
-                "known_channels": sorted(self.known_channels),
-                "known_network_policies": sorted(self.known_network_policies),
-                "known_resource_scopes": sorted(self.known_resource_scopes),
-                "known_tool_groups": sorted(self.known_tool_groups),
-                "skill_scopes": [
-                    scope.canonical_record() for scope in self.skill_scopes
-                ],
-                "resident_tools": sorted(self.resident_tools),
-                "control_tools": sorted(self.control_tools),
-                "control_groups": sorted(self.control_groups),
-                "hard_deny_groups": sorted(self.hard_deny_groups),
-                "approval_groups": sorted(self.approval_groups),
-                "restricted_web_tools": sorted(self.restricted_web_tools),
-                "restricted_network_policy": self.restricted_network_policy,
-                "private_network_policy": self.private_network_policy,
-                "public_web_scope": self.public_web_scope,
-                "web_group": self.web_group,
-                "web_skill": self.web_skill,
-                "sql_group": self.sql_group,
-                "sql_skill": self.sql_skill,
-                "sql_admin_role": self.sql_admin_role,
-                "sql_read_scope": self.sql_read_scope,
-                "sql_read_only_tools": sorted(self.sql_read_only_tools),
-            }
         )
 
 
@@ -535,7 +483,6 @@ class ToolGuardrail:
             decision=directive.decision,
             reason_code=directive.reason_code,
             policy_version=self.policy.version,
-            policy_hash=self.policy.policy_hash,
             safe_metadata=_safe_metadata(request),
         )
 

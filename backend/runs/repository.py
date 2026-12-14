@@ -698,14 +698,12 @@ class RunRepository:
         run_id: str,
         worker_id: str,
         fencing_token: int,
-        audit_key: str,
-        tool_call_id: str | None,
+        tool_call_id: str,
         tool_name: str,
         tool_version: str,
         decision: str,
         reason_code: str | None,
         policy_version: str | None,
-        policy_hash: str | None,
         success: bool,
         error_code: str | None,
         duration_ms: int,
@@ -716,10 +714,6 @@ class RunRepository:
 
         db = self._session_factory()
         try:
-            if len(audit_key) != 64 or any(
-                character not in "0123456789abcdef" for character in audit_key
-            ):
-                raise ValueError("audit_key must be a lowercase SHA-256 digest")
             row = (
                 db.query(Run, Thread)
                 .join(Thread, Thread.id == Run.thread_ref_id)
@@ -744,75 +738,33 @@ class RunRepository:
                     "当前 worker 不再拥有该 Run",
                     status_code=409,
                 )
-            normalized_tool_call_id = tool_call_id[:128] if tool_call_id else None
-            normalized_tool_name = tool_name[:128]
-            normalized_tool_version = tool_version[:64]
-            normalized_decision = decision[:32]
-            normalized_reason_code = reason_code[:64] if reason_code else None
-            normalized_policy_version = policy_version[:64] if policy_version else None
-            normalized_policy_hash = policy_hash or None
-            if normalized_policy_hash is not None and (
-                len(normalized_policy_hash) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in normalized_policy_hash
-                )
-            ):
-                raise ValueError("policy_hash must be a lowercase SHA-256 digest")
-            normalized_success = bool(success)
-            normalized_error_code = error_code[:64] if error_code else None
-            normalized_duration_ms = max(int(duration_ms), 0)
-            normalized_result_size = max(int(result_size), 0)
-            safe_metadata = dict(metadata or {})
-            safe_metadata.update(
-                {
+            identity = dict(
+                run_id=run.id, tool_name=tool_name, tool_call_id=tool_call_id
+            )
+            values = dict(
+                tool_version=tool_version[:64],
+                skill_name=run.skill_name or "",
+                decision=decision[:32],
+                reason_code=reason_code[:64] if reason_code else None,
+                policy_version=policy_version[:64] if policy_version else None,
+                success=bool(success),
+                error_code=error_code[:64] if error_code else None,
+                duration_ms=max(int(duration_ms), 0),
+                result_size=max(int(result_size), 0),
+                metadata_json={
+                    **(metadata or {}),
                     "skill_name": run.skill_name or "",
                     "skill_version": run.skill_version or "",
-                }
+                },
             )
-            expected = (
-                normalized_tool_call_id,
-                normalized_tool_name,
-                normalized_tool_version,
-                run.skill_name or "",
-                normalized_decision,
-                normalized_reason_code,
-                normalized_policy_version,
-                normalized_policy_hash,
-                normalized_success,
-                normalized_error_code,
-                normalized_duration_ms,
-                normalized_result_size,
-                safe_metadata,
-            )
-            existing = (
-                db.query(ToolAudit)
-                .filter(
-                    ToolAudit.run_id == run.id,
-                    ToolAudit.audit_key == audit_key,
-                )
-                .first()
-            )
+            existing = db.query(ToolAudit).filter_by(**identity).one_or_none()
             if existing is not None:
-                actual = (
-                    existing.tool_call_id,
-                    existing.tool_name,
-                    existing.tool_version,
-                    existing.skill_name,
-                    existing.decision,
-                    existing.reason_code,
-                    existing.policy_version,
-                    existing.policy_hash,
-                    existing.success,
-                    existing.error_code,
-                    existing.duration_ms,
-                    existing.result_size,
-                    existing.metadata_json,
-                )
-                if actual != expected:
+                if any(
+                    getattr(existing, key) != value for key, value in values.items()
+                ):
                     raise AppError(
                         ErrorCode.RUN_STATE_CONFLICT,
-                        "重复工具审计键与既有结果不一致",
+                        "同一次工具调用的审计结果不一致",
                         status_code=409,
                     )
                 return
@@ -820,21 +772,8 @@ class RunRepository:
                 ToolAudit(
                     user_id=run.user_id,
                     thread_id=thread.thread_id,
-                    run_id=run.id,
-                    audit_key=audit_key,
-                    tool_call_id=normalized_tool_call_id,
-                    tool_name=normalized_tool_name,
-                    tool_version=normalized_tool_version,
-                    skill_name=run.skill_name or "",
-                    decision=normalized_decision,
-                    reason_code=normalized_reason_code,
-                    policy_version=normalized_policy_version,
-                    policy_hash=normalized_policy_hash,
-                    success=normalized_success,
-                    error_code=normalized_error_code,
-                    duration_ms=normalized_duration_ms,
-                    result_size=normalized_result_size,
-                    metadata_json=safe_metadata,
+                    **identity,
+                    **values,
                 )
             )
             db.commit()

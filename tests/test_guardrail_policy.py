@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import replace
 
 import pytest
@@ -70,26 +69,8 @@ def test_low_risk_skill_scoped_tool_is_allowed_with_stable_policy_identity() -> 
     assert first.decision is GuardrailDecision.ALLOW
     assert first.reason_code is GuardrailReasonCode.ALLOWED
     assert first.policy_version == "1.2.0"
-    assert re.fullmatch(r"[0-9a-f]{64}", first.policy_hash)
     assert first == second
     assert first.safe_metadata["context_complete"] is True
-
-
-def test_policy_hash_is_canonical_across_set_and_scope_order() -> None:
-    shuffled = replace(
-        DEFAULT_GUARDRAIL_POLICY,
-        known_channels=frozenset(
-            reversed(tuple(DEFAULT_GUARDRAIL_POLICY.known_channels))
-        ),
-        skill_scopes=tuple(reversed(DEFAULT_GUARDRAIL_POLICY.skill_scopes)),
-        resident_tools=frozenset(
-            reversed(tuple(DEFAULT_GUARDRAIL_POLICY.resident_tools))
-        ),
-    )
-    changed = replace(DEFAULT_GUARDRAIL_POLICY, version="1.0.1")
-
-    assert shuffled.policy_hash == DEFAULT_GUARDRAIL_POLICY.policy_hash
-    assert changed.policy_hash != DEFAULT_GUARDRAIL_POLICY.policy_hash
 
 
 @pytest.mark.parametrize(
@@ -467,7 +448,6 @@ def test_tool_argument_secrets_and_bodies_never_enter_repr_or_metadata() -> None
     assert body not in rendered
     assert "authorization" not in rendered
     assert "tool_args" not in result.safe_metadata
-    assert "shape_hash" not in result.safe_metadata
 
 
 def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
@@ -476,7 +456,6 @@ def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
             decision=GuardrailDecision.ALLOW,
             reason_code=GuardrailReasonCode.ALLOWED,
             policy_version="1.0.0",
-            policy_hash="a" * 64,
             safe_metadata={"tool_name": "Bearer private-token"},
         )
 
@@ -485,7 +464,6 @@ def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
             decision=GuardrailDecision.ALLOW,
             reason_code=GuardrailReasonCode.ALLOWED,
             policy_version="1.0.0",
-            policy_hash="a" * 64,
             safe_metadata={"role_count": 10_000},
         )
 
