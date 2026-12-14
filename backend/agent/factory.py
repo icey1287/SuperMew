@@ -10,7 +10,7 @@ from langchain.agents import create_agent
 from backend.agent.context import AgentRuntimeContext, RuntimeBudget
 from backend.agent.middleware import build_default_middleware
 from backend.agent.models import ModelRegistry, ModelRole, model_registry
-from backend.agent.runtime import AgentRuntime
+from backend.agent.runtime import AgentRuntime, CompiledAgent
 from backend.runs.request_context import RunRequestContext
 from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import AppSettings, get_settings
@@ -60,7 +60,7 @@ SYSTEM_PROMPT = (
 )
 
 
-AgentBuilder = Callable[..., object]
+AgentBuilder = Callable[..., CompiledAgent]
 
 
 class AgentRuntimeFactory:

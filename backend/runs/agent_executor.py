@@ -840,7 +840,7 @@ class RunAgentExecutor:
     ) -> None:
         tool_name = str(item.get("tool_name") or "unknown")
         descriptor = registry.descriptor(tool_name)
-        metadata = {
+        metadata: dict[str, object] = {
             "tool_version": (descriptor.version if descriptor is not None else ""),
             "tool_group": (descriptor.group if descriptor is not None else ""),
             "skill_name": run.skill_name or "",
