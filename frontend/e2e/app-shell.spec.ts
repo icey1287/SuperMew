@@ -239,6 +239,7 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   await input.fill('验证持久化运行');
   await page.getByRole('button', { name: '发送消息' }).click();
 
+  await expect(page.locator('.context-status')).toHaveText('等待补充');
   await page.getByPlaceholder(/输入自定义补充/).fill('Mini，节能模式。');
   await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByText('这是来自持久化 Run 的回答。')).toBeVisible();
@@ -256,6 +257,7 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   await expect(page.locator('.hitl-resume-note')).toContainText('Mini，节能模式。');
   await expect(page.locator('.hitl-resume-note')).not.toContainText('正在继续');
   await expect(page.locator('.knowledge-context')).not.toContainText('正在调用工具');
+  await expect(page.locator('.context-status')).toHaveText('已完成');
   await expect(page.locator('.message-author')).toContainText('检索到 6 个片段');
   await expect(page.locator('sup.cite-ref')).toHaveCount(1);
   await expect(page.locator('.context-source-card')).toHaveCount(6);

@@ -404,3 +404,36 @@ test('shows a live Tool in the desktop knowledge panel before message output', a
   await expect(webExecution.locator('code')).toHaveText('web_search');
   await expect(page.locator('.bot-message .thinking-content')).toBeVisible();
 });
+
+test('shows a rate-limited Run as failed in both desktop themes', async ({ page }) => {
+  await mockAuthenticatedShell(page, 'user');
+  const runId = 'run_limited';
+  await page.route('**/v1/threads/*/runs/stream', async (route) => {
+    const threadId = new URL(route.request().url()).pathname.split('/')[3];
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      headers: { 'X-Run-ID': runId, 'X-Thread-Version': '1' },
+      body: sseBody(runId, threadId, [
+        ['run.created', { status: 'pending', user_message_id: 501, assistant_message_id: 502 }],
+        ['run.started', {}],
+        ['message.completed', { status: 'failed', content: '上游模型服务当前繁忙，请稍后重试' }],
+        ['run.failed', { error_code: 'MODEL_RATE_LIMITED' }],
+      ]),
+    });
+  });
+  await login(page, 'user');
+  await page.getByPlaceholder(/和喵喵说点什么/).fill('今天几点开馆？');
+  await page.getByRole('button', { name: '发送消息' }).click();
+  const badge = page.locator('.context-status');
+  await expect(badge).toHaveText('已失败');
+  await expect(badge.locator('.fa-circle-xmark')).toBeVisible();
+  for (const theme of ['dark', 'light']) {
+    if (theme === 'light') await page.getByRole('switch', { name: '切换为浅色模式' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const failed = page.locator('.knowledge-context .execution-node.is-failed').last();
+    await expect(badge).toHaveCSS(
+      'color',
+      await failed.evaluate((el) => getComputedStyle(el).color)
+    );
+  }
+});

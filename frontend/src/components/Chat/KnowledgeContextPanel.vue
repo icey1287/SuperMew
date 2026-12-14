@@ -5,9 +5,9 @@
         <span class="panel-eyebrow">Live evidence</span>
         <h2>知识脉络</h2>
       </div>
-      <span :class="['context-status', { running: isRunning }]">
-        <i :class="isRunning ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-circle-check'"></i>
-        {{ statusLabel }}
+      <span :class="['context-status', status]" role="status">
+        <i :class="['fa-solid', badges[status].icon]" aria-hidden="true"></i>
+        {{ badges[status].label }}
       </span>
     </div>
 
@@ -79,6 +79,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useChatStore } from '@/stores/chat';
+import { useRunsStore } from '@/stores/runs';
 import ExecutionTimeline from '@/components/Run/ExecutionTimeline.vue';
 import ArtifactShelf from '@/components/Artifacts/ArtifactShelf.vue';
 import type { RetrievedChunk } from '@/types/chat';
@@ -91,6 +92,7 @@ const emit = defineEmits<{
 }>();
 
 const chatStore = useChatStore();
+const runs = useRunsStore();
 const currentTime = ref(Date.now());
 let durationTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -119,16 +121,46 @@ const latestMessage = computed(() => {
 
 const trace = computed(() => latestMessage.value?.ragTrace || null);
 const sources = computed(() => trace.value?.retrieved_chunks || []);
-const isRunning = computed(() =>
-  Boolean(latestMessage.value?.isThinking || chatStore.isViewingStreamingThread)
-);
 const shortThreadId = computed(() => chatStore.threadId.replace('thread_', '').slice(-8));
 
-const statusLabel = computed(() => {
-  if (isRunning.value) return '运行中';
-  if (latestMessage.value?.isHitlRequest) return '等待补充';
-  return latestMessage.value ? '已完成' : '待命';
+const badges = {
+  idle: { label: '待命', icon: 'fa-clock' },
+  running: { label: '运行中', icon: 'fa-spinner fa-spin' },
+  waiting_input: { label: '等待补充', icon: 'fa-circle-question' },
+  cancelling: { label: '终止中', icon: 'fa-spinner fa-spin' },
+  cancelled: { label: '已取消', icon: 'fa-ban' },
+  incomplete: { label: '已中断', icon: 'fa-triangle-exclamation' },
+  failed: { label: '已失败', icon: 'fa-circle-xmark' },
+  completed: { label: '已完成', icon: 'fa-circle-check' },
+};
+
+const status = computed<keyof typeof badges>(() => {
+  const message = latestMessage.value;
+  if (!message) return 'idle';
+  const run = message.runId ? runs.byId[message.runId] : undefined;
+  // 取消也可能保存部分正文。失败时则区分没有回答和中途中断。
+  if (run?.status === 'cancelled' || run?.status === 'cancelling') return run.status;
+  if (message.status === 'incomplete') return 'incomplete';
+  if (message.isThinking && !run?.terminal) return 'running';
+
+  const state = run && run.status !== 'idle' ? run.status : message.status;
+  switch (state) {
+    case 'failed':
+    case 'completed':
+    case 'cancelled':
+    case 'waiting_input':
+      return state;
+    case 'creating':
+    case 'queued':
+    case 'pending':
+    case 'running':
+    case 'streaming':
+      return 'running';
+    default:
+      return message.isHitlRequest ? 'waiting_input' : 'idle';
+  }
 });
+const isRunning = computed(() => status.value === 'running' || status.value === 'cancelling');
 
 const timelineItems = computed(() => latestMessage.value?.runTimeline || []);
 

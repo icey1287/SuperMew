@@ -1983,22 +1983,26 @@ html[data-theme='light'] .knowledge-context {
   align-items: center;
   gap: 5px;
   padding: 5px 8px;
-  border: 1px solid rgba(168, 246, 209, 0.14);
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
   border-radius: 999px;
-  color: var(--mint);
-  background: rgba(168, 246, 209, 0.05);
+  color: var(--muted);
+  background: color-mix(in srgb, currentColor 7%, transparent);
   font-size: 7px;
 }
 
-html[data-theme='light'] .context-status {
-  border-color: rgba(36, 133, 104, 0.14);
-  background: rgba(36, 133, 104, 0.07);
+.context-status.completed {
+  color: var(--mint);
 }
 
-.context-status.running {
+.context-status.running,
+.context-status.cancelling,
+.context-status.waiting_input,
+.context-status.incomplete {
   color: var(--warning);
-  border-color: rgba(244, 199, 109, 0.18);
-  background: var(--warning-soft);
+}
+
+.context-status.failed {
+  color: var(--danger);
 }
 
 .context-empty {
