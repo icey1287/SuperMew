@@ -96,7 +96,6 @@ class MessageRepositoryTests(unittest.TestCase):
             fencing_token=claimed.fencing_token,
             name="web-research",
             version="1.0.0",
-            content_hash="a" * 64,
             source="slash",
         )
         run_repository.finalize(

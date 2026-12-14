@@ -46,7 +46,6 @@ def _run_record(
         error_code=None,
         skill_name=None,
         skill_version=None,
-        skill_content_hash=None,
         skill_activation_source=None,
         input_tokens=0,
         output_tokens=0,

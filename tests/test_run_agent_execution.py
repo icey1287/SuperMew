@@ -31,7 +31,7 @@ from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
 from backend.runs.state import MultitaskStrategy
-from backend.skills import ActivatedSkill, SkillPin
+from backend.skills import ActivatedSkill
 from backend.tools.catalog import build_default_tool_registry
 from backend.guardrails import RunToolApprovalGrant
 from test_agent_runtime import ScriptedChatModel
@@ -570,11 +570,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             description="Knowledge base",
             allowed_tools=frozenset({"search_knowledge_base"}),
             content="# Knowledge Base",
-            pin=SkillPin(
-                name="knowledge-base",
-                version="1.0.0",
-                content_hash="a" * 64,
-            ),
             source="explicit_slash",
         )
         self.runtime_factory.skill_to_activate = activated
@@ -600,7 +595,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             run = db.query(Run).filter(Run.id == reservation.run.id).one()
             self.assertEqual("knowledge-base", run.skill_name)
             self.assertEqual("1.0.0", run.skill_version)
-            self.assertEqual("a" * 64, run.skill_content_hash)
             self.assertEqual("explicit_slash", run.skill_activation_source)
 
     async def test_run_bound_approval_survives_execution_snapshot_rebuild(self):

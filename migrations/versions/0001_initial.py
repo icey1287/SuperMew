@@ -322,7 +322,6 @@ def upgrade() -> None:
         sa.Column("error_detail_redacted", sa.Text(), nullable=True),
         sa.Column("skill_name", sa.String(length=64), nullable=True),
         sa.Column("skill_version", sa.String(length=64), nullable=True),
-        sa.Column("skill_content_hash", sa.CHAR(length=64), nullable=True),
         sa.Column("skill_activation_source", sa.String(length=32), nullable=True),
         sa.Column("input_tokens", sa.Integer(), nullable=False),
         sa.Column("output_tokens", sa.Integer(), nullable=False),
@@ -330,7 +329,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint(
-            "(skill_name IS NULL AND skill_version IS NULL AND skill_content_hash IS NULL AND skill_activation_source IS NULL) OR (skill_name IS NOT NULL AND skill_version IS NOT NULL AND skill_content_hash IS NOT NULL AND skill_activation_source IS NOT NULL)",
+            "(skill_name IS NULL AND skill_version IS NULL AND skill_activation_source IS NULL) OR (skill_name IS NOT NULL AND skill_version IS NOT NULL AND skill_activation_source IS NOT NULL)",
             name="ck_runs_skill_snapshot_complete",
         ),
         sa.ForeignKeyConstraint(["thread_ref_id"], ["threads.id"], ondelete="CASCADE"),

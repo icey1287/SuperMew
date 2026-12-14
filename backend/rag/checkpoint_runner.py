@@ -74,7 +74,6 @@ class ResumeAccessState:
     role: str
     skill_name: str | None
     skill_version: str | None
-    skill_content_hash: str | None
     skill_activation_source: str | None
 
 
@@ -255,7 +254,6 @@ class HitlCheckpointRepository:
                         role=user.role,
                         skill_name=run.skill_name,
                         skill_version=run.skill_version,
-                        skill_content_hash=run.skill_content_hash,
                         skill_activation_source=run.skill_activation_source,
                     )
                 )

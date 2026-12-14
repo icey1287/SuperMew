@@ -104,9 +104,8 @@ class Run(Base):
         ),
         CheckConstraint(
             "(skill_name IS NULL AND skill_version IS NULL "
-            "AND skill_content_hash IS NULL AND skill_activation_source IS NULL) "
+            "AND skill_activation_source IS NULL) "
             "OR (skill_name IS NOT NULL AND skill_version IS NOT NULL "
-            "AND skill_content_hash IS NOT NULL "
             "AND skill_activation_source IS NOT NULL)",
             name="ck_runs_skill_snapshot_complete",
         ),
@@ -150,7 +149,6 @@ class Run(Base):
     error_detail_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     skill_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     skill_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    skill_content_hash: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     skill_activation_source: Mapped[str | None] = mapped_column(
         String(32), nullable=True
     )

@@ -112,7 +112,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "name": activated.name,
             "version": activated.version,
             "description": activated.description,
-            "content_hash": activated.pin.content_hash,
             "allowed_tools": sorted(activated.allowed_tools),
             "instructions": activated.instructions,
         }

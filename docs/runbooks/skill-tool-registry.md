@@ -35,7 +35,7 @@ uv run --frozen python -m backend.tools.registry_cli describe-skill knowledge-ba
 
 1. 在 `skills/<kebab-name>/` 创建 `skill.yaml` 和 UTF-8 entrypoint。
 2. `allowed_tools` 只能引用已注册 Tool；role 与 Secret 使用符号名。
-3. 版本使用 SemVer。修改正文时必须升级版本，避免相同版本产生新的 content hash。
+3. 版本使用 SemVer。通过能力中心编辑会自动更新补丁版本。手动修改内置 Skill 时同步升级版本，以便暂停中的任务识别指令变化。
 4. 运行 registry validate、Skill/Tool 测试和 contract generator check。
 5. 部署代码。新环境启动时只会写入数据库中尚不存在的默认 Skill。
 

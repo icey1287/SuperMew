@@ -27,7 +27,6 @@ def describe_skill(name: str, runtime: ToolRuntime[Any]) -> ToolResultV1:
             data={
                 "name": activated.name,
                 "version": activated.version,
-                "content_hash": activated.pin.content_hash,
                 "activated": True,
                 "allowed_tools": allowed,
             },

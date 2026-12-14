@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import re
 import stat
@@ -257,11 +255,6 @@ class SkillPin:
 
     name: str
     version: str
-    content_hash: str
-
-    @property
-    def sha256(self) -> str:
-        return self.content_hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,7 +293,6 @@ class ActivatedSkill:
     description: str
     allowed_tools: frozenset[str]
     content: str = field(repr=False)
-    pin: SkillPin
     source: str
 
     @property
@@ -308,16 +300,8 @@ class ActivatedSkill:
         return self.content
 
     @property
-    def content_hash(self) -> str:
-        return self.pin.content_hash
-
-
-@dataclass(frozen=True, slots=True)
-class _SkillRecord:
-    manifest: SkillManifest
-    content_bytes: bytes = field(repr=False)
-    content: str = field(repr=False)
-    pin: SkillPin
+    def pin(self) -> SkillPin:
+        return SkillPin(self.name, self.version)
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,16 +322,6 @@ class SkillDefinition:
             raise ValueError("instructions must be valid UTF-8 text") from None
         if b"\x00" in encoded:
             raise ValueError("instructions cannot contain NUL bytes")
-
-
-def _canonical_manifest(manifest: SkillManifest) -> bytes:
-    payload = manifest.model_dump(mode="json")
-    return json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
 
 
 _OPEN_COMMON_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
@@ -486,7 +460,7 @@ class SkillRegistry:
         self,
         *,
         root: Path,
-        records: Mapping[str, _SkillRecord],
+        records: Mapping[str, SkillDefinition],
         known_tools: frozenset[str],
     ) -> None:
         self._root = root
@@ -543,7 +517,7 @@ class SkillRegistry:
                 max_length=128,
             )
             known_tool_set = frozenset(normalized_tools)
-            records: dict[str, _SkillRecord] = {}
+            records: dict[str, SkillDefinition] = {}
 
             try:
                 entries = sorted(os.listdir(root_fd))
@@ -637,20 +611,7 @@ class SkillRegistry:
                         raise SkillRegistryError(
                             f"skill entrypoint is not valid UTF-8: {entrypoint_path}"
                         ) from exc
-                    digest = hashlib.sha256(
-                        _canonical_manifest(manifest) + b"\x00" + content_bytes
-                    ).hexdigest()
-                    pin = SkillPin(
-                        name=manifest.name,
-                        version=manifest.version,
-                        content_hash=digest,
-                    )
-                    records[manifest.name] = _SkillRecord(
-                        manifest=manifest,
-                        content_bytes=content_bytes,
-                        content=content,
-                        pin=pin,
-                    )
+                    records[manifest.name] = SkillDefinition(manifest, content)
                 finally:
                     os.close(skill_fd)
         finally:
@@ -680,7 +641,7 @@ class SkillRegistry:
             max_length=128,
         )
         known_tool_set = frozenset(normalized_tools)
-        records: dict[str, _SkillRecord] = {}
+        records: dict[str, SkillDefinition] = {}
         for raw_definition in definitions:
             if not isinstance(raw_definition, SkillDefinition):
                 raise SkillRegistryError(
@@ -697,33 +658,12 @@ class SkillRegistry:
                 raise SkillRegistryError(
                     f"skill {manifest.name!r} references unknown tools: {unknown}"
                 )
-            try:
-                content_bytes = raw_definition.instructions.encode("utf-8")
-            except UnicodeEncodeError:
-                raise SkillRegistryError(
-                    f"skill entrypoint is not valid UTF-8: {manifest.name}"
-                ) from None
-            if not content_bytes or len(content_bytes) > max_content_bytes:
+            if len(raw_definition.instructions.encode("utf-8")) > max_content_bytes:
                 raise SkillRegistryError(
                     f"skill entrypoint exceeds {max_content_bytes} bytes: {manifest.name}"
                 )
-            if b"\x00" in content_bytes:
-                raise SkillRegistryError(
-                    f"NUL bytes are not allowed in skill entrypoint: {manifest.name}"
-                )
-            digest = hashlib.sha256(
-                _canonical_manifest(manifest) + b"\x00" + content_bytes
-            ).hexdigest()
-            pin = SkillPin(
-                name=manifest.name,
-                version=manifest.version,
-                content_hash=digest,
-            )
-            records[manifest.name] = _SkillRecord(
-                manifest=manifest,
-                content_bytes=content_bytes,
-                content=raw_definition.instructions,
-                pin=pin,
+            records[manifest.name] = SkillDefinition(
+                manifest, raw_definition.instructions
             )
         return cls(
             root=Path(root),
@@ -746,20 +686,12 @@ class SkillRegistry:
     def contains(self, name: str) -> bool:
         return name in self._records
 
-    def matches_pin(self, pin: SkillPin) -> bool:
-        record = self._records.get(pin.name)
-        return record is not None and record.pin == pin
+    def same_definition(self, name: str, other: SkillRegistry) -> bool:
+        definition = self._records.get(name)
+        return definition is not None and definition == other._records.get(name)
 
     def definitions(self) -> tuple[SkillDefinition, ...]:
-        return tuple(
-            SkillDefinition(
-                manifest=SkillManifest.model_validate(
-                    record.manifest.model_dump(mode="json")
-                ),
-                instructions=record.content,
-            )
-            for record in self._records.values()
-        )
+        return tuple(self._records.values())
 
     def catalog(self, access: SkillAccess) -> tuple[SkillSummary, ...]:
         summaries: list[SkillSummary] = []
@@ -821,15 +753,16 @@ class SkillRegistry:
         if not self._is_accessible(record.manifest, access):
             raise SkillAccessDeniedError(f"skill is unavailable: {name}")
         normalized_source = self._normalize_source(source)
-        if expected_pin is not None and expected_pin != record.pin:
+        if expected_pin is not None and expected_pin != SkillPin(
+            name, record.manifest.version
+        ):
             raise SkillPinMismatchError(f"skill pin mismatch: {name}")
         return ActivatedSkill(
             name=record.manifest.name,
             version=record.manifest.version,
             description=record.manifest.description,
             allowed_tools=frozenset(record.manifest.allowed_tools),
-            content=record.content,
-            pin=record.pin,
+            content=record.instructions,
             source=normalized_source,
         )
 
@@ -972,7 +905,6 @@ class SkillActivationSession:
                     '<active_skill state="active" '
                     f'name="{escape(active.name, quote=True)}" '
                     f'version="{escape(active.version, quote=True)}" '
-                    f'sha256="{escape(active.pin.content_hash, quote=True)}" '
                     f'source="{escape(active.source, quote=True)}">'
                 ),
                 '  <instructions trust="configured-skill">',

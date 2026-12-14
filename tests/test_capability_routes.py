@@ -176,7 +176,6 @@ def test_capabilities_return_only_the_strict_public_projection() -> None:
         "input_schema",
         "output_schema",
         "instructions",
-        "content_hash",
         "REPORT_TOKEN",
     ):
         assert forbidden not in rendered

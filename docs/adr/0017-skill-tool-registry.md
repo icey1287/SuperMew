@@ -18,7 +18,7 @@ schema 过滤与执行拒绝只认识一个可空名称集合。随着 SQL、Web
 1. `ToolRegistry` 是工具声明、授权、request-owned Adapter 构造和 progressive
    disclosure 的 Interface。每个 Run 获得独立 `ToolSession`；模型前 schema 过滤与
    执行前 fail-closed 检查共同调用 `ToolSession.is_allowed()`。
-2. `SkillRegistry` 是 manifest 校验、路径安全、内容冻结、hash pin 和权限过滤的
+2. `SkillRegistry` 是 manifest 校验、路径安全、内容冻结、版本核对和权限过滤的
    Interface。`SkillActivationSession` 每 Run 最多激活一个 Skill，并通过
    `ToolSession.apply_skill()` 只收窄权限，不能扩权。
 
@@ -61,14 +61,13 @@ deferred Adapter 会预先注册进 compiled graph，但初始不向模型暴露
 
 Skill 使用 `skills/<name>/skill.yaml` 和相对 entrypoint。启动时拒绝未知字段、重复名称、
 未知工具、绝对路径、`..`、反斜线、symlink、根外路径、坏 UTF-8 和超限内容。Registry
-读取并冻结正文，以 canonical manifest JSON、NUL 和原始正文 bytes 计算 SHA-256。
+读取并冻结指令正文。
 基础动态上下文只披露过滤后的摘要；完整正文只在显式 slash、可信 router 或
 `describe_skill` 激活后注入。
 
-durable Run 将 Skill name、version、content hash 和 activation source 与 owner fencing
-一起持久化。worker reclaim、HITL 后续回答和进程重启必须重新校验数据库当前角色、
-Secret availability 与 hash；内容漂移或撤权时 fail-closed。只持久 Secret 名称的可用性
-判断，不持久也不输出 Secret 值。
+Run 只保存 Skill 名称、版本和激活来源。管理员编辑 Skill 会自动递增补丁版本。手动编辑
+内置 Skill 时应同步更新版本。worker 接管或 HITL 恢复时会重新检查当前角色、可用的密钥和
+Skill 版本。版本不符或已撤权则停止恢复。密钥值不会进入提示或数据库。
 
 Skill 可以在进入图之前激活，也可以由控制工具在执行中激活。下一次调用模型前，
 `ToolPolicyMiddleware` 从当前 `ToolSession` 取得可见工具。`DynamicContextMiddleware`
@@ -82,6 +81,5 @@ Skill 可以在进入图之前激活，也可以由控制工具在执行中激�
 重新散落到 Factory、middleware、worker 和每个 Adapter，说明两个 Module 提供了真实
 Depth、Leverage 与 Locality。
 
-代价是 catalog 与 Skill 内容成为启动时不可变快照；升级 Skill 需要重启进程，新旧
-durable Run 通过 hash pin 明确区分。未来热重载必须生成新 Registry snapshot 并原子替换，
-不得原地修改现有 Run 的 Session。
+运行中的任务继续使用它激活的定义。只有显式选择知识库、且当前定义和内置定义完全相同时，
+首问才允许直接检索。管理员编辑过指令或工具范围后，模型会先阅读新指令。

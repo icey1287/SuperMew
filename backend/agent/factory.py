@@ -233,7 +233,6 @@ class AgentRuntimeFactory:
         values = (
             state.skill_name,
             state.skill_version,
-            state.skill_content_hash,
             state.skill_activation_source,
         )
         pinned_skill = None
@@ -249,13 +248,12 @@ class AgentRuntimeFactory:
             pinned_skill = SkillPin(
                 name=str(values[0]),
                 version=str(values[1]),
-                content_hash=str(values[2]),
             )
         self.validate_access(
             roles=frozenset({state.role}),
             allowed_tools=self.tool_ceiling,
             pinned_skill=pinned_skill,
-            pinned_skill_source=(str(values[3]) if values[3] is not None else None),
+            pinned_skill_source=(str(values[2]) if values[2] is not None else None),
             required_tools=frozenset({"search_knowledge_base"}),
         )
 
@@ -337,13 +335,12 @@ class AgentRuntimeFactory:
             context.direct_knowledge_search = (
                 activated.name == "knowledge-base"
                 and activated.source == "explicit_slash"
-                and runtime_factory.skills.matches_pin(activated.pin)
+                and self.skills.same_definition(activated.name, runtime_factory.skills)
             )
             context.record_trace(
                 "skill.activated",
                 skill_name=activated.name,
                 skill_version=activated.version,
-                content_hash=activated.pin.content_hash,
                 source=activated.source,
             )
             if on_skill_activate is not None:

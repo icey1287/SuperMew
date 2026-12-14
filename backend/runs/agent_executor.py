@@ -277,7 +277,6 @@ def _pinned_skill(run: RunRecord) -> SkillPin | None:
     values = (
         run.skill_name,
         run.skill_version,
-        run.skill_content_hash,
         run.skill_activation_source,
     )
     if not any(values):
@@ -287,7 +286,6 @@ def _pinned_skill(run: RunRecord) -> SkillPin | None:
     return SkillPin(
         name=str(run.skill_name),
         version=str(run.skill_version),
-        content_hash=str(run.skill_content_hash),
     )
 
 
@@ -299,7 +297,6 @@ def _resume_access_state(snapshot: RunExecutionSnapshot) -> ResumeAccessState:
         role=snapshot.role,
         skill_name=run.skill_name,
         skill_version=run.skill_version,
-        skill_content_hash=run.skill_content_hash,
         skill_activation_source=run.skill_activation_source,
     )
 
@@ -674,7 +671,6 @@ class RunAgentExecutor:
                 fencing_token=snapshot.run.fencing_token,
                 name=activated.name,
                 version=activated.version,
-                content_hash=activated.pin.content_hash,
                 source=activated.source,
             )
 

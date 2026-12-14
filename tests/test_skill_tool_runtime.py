@@ -568,8 +568,7 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
                 drift_context,
                 pinned_skill=SkillPin(
                     name="knowledge-base",
-                    version="1.0.0",
-                    content_hash="0" * 64,
+                    version="1.0.1",
                 ),
                 pinned_skill_source="explicit_slash",
                 tenant_id="default",
@@ -619,7 +618,7 @@ def test_factory_read_only_validation_enforces_pin_and_current_tool_ceiling():
     assert denied.value.code is ErrorCode.POLICY_DENIED
 
 
-def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path):
+def test_factory_resume_validation_rechecks_role_secrets_and_skill_version(tmp_path):
     registry = build_default_tool_registry()
     skill_dir = tmp_path / "skills" / "secured-kb"
     skill_dir.mkdir(parents=True)
@@ -668,7 +667,6 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
             "role": "analyst",
             "skill_name": activated.name,
             "skill_version": activated.version,
-            "skill_content_hash": activated.pin.content_hash,
             "skill_activation_source": "explicit_slash",
         }
         values.update(changes)
@@ -687,7 +685,7 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
     assert revoked_role.value.code is ErrorCode.POLICY_DENIED
 
     with pytest.raises(AppError) as drifted:
-        factory.validate_resume_access(state(skill_content_hash="0" * 64))
+        factory.validate_resume_access(state(skill_version="9.9.9"))
     assert drifted.value.code is ErrorCode.RUN_STATE_CONFLICT
 
 

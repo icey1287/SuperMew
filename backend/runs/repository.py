@@ -65,7 +65,6 @@ class RunRecord:
     error_code: str | None
     skill_name: str | None
     skill_version: str | None
-    skill_content_hash: str | None
     skill_activation_source: str | None
     input_tokens: int
     output_tokens: int
@@ -144,7 +143,6 @@ class RunRepository:
             error_code=run.error_code,
             skill_name=run.skill_name,
             skill_version=run.skill_version,
-            skill_content_hash=run.skill_content_hash,
             skill_activation_source=run.skill_activation_source,
             input_tokens=run.input_tokens,
             output_tokens=run.output_tokens,
@@ -637,7 +635,6 @@ class RunRepository:
         fencing_token: int,
         name: str,
         version: str,
-        content_hash: str,
         source: str,
     ) -> RunRecord:
         """Persist the immutable Skill snapshot selected by the current owner."""
@@ -672,10 +669,9 @@ class RunRepository:
             existing = (
                 run.skill_name,
                 run.skill_version,
-                run.skill_content_hash,
                 run.skill_activation_source,
             )
-            requested = (name, version, content_hash, source)
+            requested = (name, version, source)
             if any(existing):
                 if existing != requested:
                     raise AppError(
@@ -686,7 +682,6 @@ class RunRepository:
             else:
                 run.skill_name = name
                 run.skill_version = version
-                run.skill_content_hash = content_hash
                 run.skill_activation_source = source
                 db.commit()
                 db.refresh(run)

@@ -338,7 +338,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run = db.query(Run).filter(Run.id == claimed.id).one()
             run.skill_name = "knowledge-base"
             run.skill_version = "1.0.0"
-            run.skill_content_hash = "a" * 64
             run.skill_activation_source = "explicit_slash"
 
         observed = []
@@ -373,7 +372,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.assertEqual(1, len(observed))
         self.assertEqual("admin", observed[0].role)
         self.assertEqual("knowledge-base", observed[0].skill_name)
-        self.assertEqual("a" * 64, observed[0].skill_content_hash)
         with self.Session() as db:
             checkpoint = db.query(RunCheckpoint).one()
             run = db.query(Run).filter(Run.id == claimed.id).one()
@@ -389,12 +387,10 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
     def test_default_resume_validator_uses_managed_runtime_registry(self):
         claimed, pause = self._pause(request_key="managed-registry")
         managed_version = "9.9.9"
-        managed_hash = "f" * 64
         with self.Session.begin() as db:
             run = db.query(Run).filter(Run.id == claimed.id).one()
             run.skill_name = "knowledge-base"
             run.skill_version = managed_version
-            run.skill_content_hash = managed_hash
             run.skill_activation_source = "explicit_slash"
 
         validated_states = []
@@ -430,13 +426,11 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             (
                 "knowledge-base",
                 managed_version,
-                managed_hash,
                 "explicit_slash",
             ),
             (
                 validated_states[0].skill_name,
                 validated_states[0].skill_version,
-                validated_states[0].skill_content_hash,
                 validated_states[0].skill_activation_source,
             ),
         )

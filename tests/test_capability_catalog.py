@@ -173,7 +173,6 @@ def test_snapshot_projects_role_and_configuration_without_secret_material(
         "input_schema",
         "output_schema",
         "instructions",
-        "content_hash",
         "secret",
     }
     assert _keys(asdict(snapshot)).isdisjoint(forbidden)

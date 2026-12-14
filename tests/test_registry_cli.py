@@ -22,7 +22,7 @@ def test_registry_cli_describes_pinned_skill_without_secret_values(capsys):
     described = json.loads(capsys.readouterr().out)
 
     assert described["name"] == "knowledge-base"
-    assert len(described["content_hash"]) == 64
+    assert described["version"] == "1.0.0"
     assert "search_knowledge_base" in described["allowed_tools"]
     assert "# Knowledge Base" in described["instructions"]
 
