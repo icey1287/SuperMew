@@ -16,6 +16,7 @@ from backend.db.models import User
 from backend.documents.catalog import (
     CleanupJobStatus,
     DocumentRecord,
+    RetirementJobRecord,
 )
 from backend.infra.auth import require_admin
 from backend.schemas import (
@@ -114,27 +115,21 @@ def _delete_job_view_sync(retirement_job_id: str) -> dict:
         job_id=retirement_job_id,
         tenant_id=tenant_id,
     )
-    jobs = document_catalog.list_cleanup_jobs_for_versions(
-        document_version_ids=operation.cleanup_version_ids,
-        tenant_id=tenant_id,
-    )
-    expected_version_ids = tuple(dict.fromkeys(operation.cleanup_version_ids))
-    actual_version_ids = {item.version.id for item in jobs}
-    missing_version_ids = tuple(
-        version_id
-        for version_id in expected_version_ids
-        if version_id not in actual_version_ids
-    )
+    return _delete_job_view(operation)
+
+
+def _delete_job_view(operation: RetirementJobRecord) -> dict:
+    jobs = operation.cleanup_jobs
     operation_failed = bool(operation.error_code)
-    ledger_incomplete = bool(missing_version_ids)
+    ledger_incomplete = len(jobs) != len(operation.cleanup_version_ids)
     view_failure_code = operation.error_code or (
         "CLEANUP_JOB_MISSING" if ledger_incomplete else None
     )
     completed = not view_failure_code and all(
-        item.job.status == CleanupJobStatus.COMPLETED for item in jobs
+        item.status == CleanupJobStatus.COMPLETED for item in jobs
     )
     dead_letter_jobs = [
-        item for item in jobs if item.job.status == CleanupJobStatus.DEAD_LETTER
+        item for item in jobs if item.status == CleanupJobStatus.DEAD_LETTER
     ]
     dead_letter = bool(dead_letter_jobs)
     if operation_failed:
@@ -156,7 +151,7 @@ def _delete_job_view_sync(retirement_job_id: str) -> dict:
     diagnostic = next(
         iter(dead_letter_jobs),
         next(
-            (item for item in jobs if item.job.status != CleanupJobStatus.COMPLETED),
+            (item for item in jobs if item.status != CleanupJobStatus.COMPLETED),
             jobs[-1] if jobs else None,
         ),
     )
@@ -170,9 +165,9 @@ def _delete_job_view_sync(retirement_job_id: str) -> dict:
         current_step = "milvus"
     else:
         raw_step = (
-            diagnostic.job.step_state.get("failed_step")
-            if diagnostic.job.status == CleanupJobStatus.DEAD_LETTER
-            else diagnostic.job.current_step
+            diagnostic.step_state.get("failed_step")
+            if diagnostic.status == CleanupJobStatus.DEAD_LETTER
+            else diagnostic.current_step
         )
         current_step = (
             raw_step if raw_step in {key for key, _label in _DELETE_STEPS} else "milvus"
@@ -208,29 +203,28 @@ def _delete_job_view_sync(retirement_job_id: str) -> dict:
                 "message": message if index == current_index else "",
             }
         )
-    updated_at = max([operation.updated_at, *(item.job.updated_at for item in jobs)])
+    updated_at = max([operation.updated_at, *(item.updated_at for item in jobs)])
     return {
         "job_id": operation.id,
-        "cleanup_job_id": diagnostic.job.id if diagnostic else None,
-        "dead_letter_job_ids": [item.job.id for item in dead_letter_jobs],
+        "cleanup_job_id": diagnostic.id if diagnostic else None,
+        "dead_letter_job_ids": [item.id for item in dead_letter_jobs],
         "document_id": operation.document_id,
-        "document_version_id": diagnostic.version.id if diagnostic else None,
+        "document_version_id": diagnostic.document_version_id if diagnostic else None,
         "filename": operation.canonical_name,
         "status": status,
         "current_step": current_step,
         "message": message,
         "total_chunks": len(operation.cleanup_version_ids),
         "processed_chunks": sum(
-            item.job.status == CleanupJobStatus.COMPLETED for item in jobs
+            item.status == CleanupJobStatus.COMPLETED for item in jobs
         ),
-        "error": view_failure_code
-        or (diagnostic.job.error_code if diagnostic else None),
-        "attempts": diagnostic.job.attempts if diagnostic else 0,
-        "max_attempts": diagnostic.job.max_attempts if diagnostic else 0,
-        "execution_fence": diagnostic.job.execution_fence if diagnostic else 0,
+        "error": view_failure_code or (diagnostic.error_code if diagnostic else None),
+        "attempts": diagnostic.attempts if diagnostic else 0,
+        "max_attempts": diagnostic.max_attempts if diagnostic else 0,
+        "execution_fence": diagnostic.execution_fence if diagnostic else 0,
         "next_retry_at": (
-            diagnostic.job.next_retry_at.isoformat()
-            if diagnostic and diagnostic.job.next_retry_at
+            diagnostic.next_retry_at.isoformat()
+            if diagnostic and diagnostic.next_retry_at
             else None
         ),
         "created_at": operation.created_at.isoformat(),
@@ -244,7 +238,7 @@ def _list_delete_job_views_sync() -> list[dict]:
         tenant_id=document_publication.config.tenant_id,
         limit=100,
     )
-    return [_delete_job_view_sync(operation.id) for operation in operations]
+    return [_delete_job_view(operation) for operation in operations]
 
 
 @router.get("/documents", response_model=DocumentListResponse)

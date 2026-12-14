@@ -526,6 +526,34 @@ class DocumentCatalogTests(unittest.TestCase):
                 [entry.document_version_id for entry in db.query(IndexManifest)],
             )
 
+    def test_delete_progress_loads_all_outstanding_cleanups_in_two_queries(self):
+        for i in range(4):
+            name = f"manual-{i}.pdf"
+            self.publish(self.reserve(name, name=name))
+            self.catalog.retire(
+                tenant_id="tenant-a",
+                knowledge_base_id=self.knowledge_base.id,
+                canonical_name=name,
+                retirement_job_id=f"retire-{i}",
+            )
+
+        queries = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def count_selects(connection, cursor, sql, params, context, many):
+            if sql.lstrip().upper().startswith("SELECT"):
+                queries.append(sql)
+
+        operations = self.catalog.list_retirement_jobs(tenant_id="tenant-a")
+        self.assertEqual(4, len(operations))
+        for operation in operations:
+            self.assertEqual(1, len(operation.cleanup_jobs))
+            self.assertEqual(
+                operation.cleanup_version_ids,
+                (operation.cleanup_jobs[0].document_version_id,),
+            )
+        self.assertEqual(2, len(queries))
+
     def test_snapshot_reads_both_manifests_without_loading_per_chunk_objects(self):
         for filename in ("first.pdf", "second.pdf"):
             self.publish(self.reserve(filename, name=filename))

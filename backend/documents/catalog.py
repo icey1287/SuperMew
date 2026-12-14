@@ -323,6 +323,7 @@ class RetirementJobRecord:
     canonical_name: str
     publication_fence: int
     cleanup_version_ids: tuple[str, ...]
+    cleanup_jobs: tuple[CleanupJobRecord, ...]
     error_code: str | None
     created_at: datetime
     updated_at: datetime
@@ -486,14 +487,21 @@ class DocumentCatalog:
         )
 
     @staticmethod
-    def _retirement_job_record(row: DocumentRetirementJob) -> RetirementJobRecord:
+    def _retirement_job_record(
+        row: DocumentRetirementJob, jobs: dict[tuple[str, str], CleanupJobRecord]
+    ) -> RetirementJobRecord:
         return RetirementJobRecord(
             id=row.id,
             document_id=row.document_id,
             tenant_id=row.tenant_id,
             canonical_name=row.canonical_name,
             publication_fence=row.publication_fence,
-            cleanup_version_ids=tuple(row.cleanup_version_ids_json or ()),
+            cleanup_version_ids=tuple(row.cleanup_version_ids_json),
+            cleanup_jobs=tuple(
+                jobs[row.document_id, version_id]
+                for version_id in row.cleanup_version_ids_json
+                if (row.document_id, version_id) in jobs
+            ),
             error_code=row.error_code,
             created_at=row.created_at,
             updated_at=row.updated_at,
@@ -3007,82 +3015,22 @@ class DocumentCatalog:
         finally:
             db.close()
 
-    def list_cleanup_jobs_for_versions(
-        self,
-        *,
-        document_version_ids: Iterable[str],
-        tenant_id: str,
-    ) -> list[CleanupBuild]:
-        version_ids = tuple(
-            dict.fromkeys(
-                _required_text(value, "document_version_id", 64)
-                for value in document_version_ids
-            )
-        )
-        if not version_ids:
-            return []
-        db = self._session_factory()
-        try:
-            rows = (
-                db.query(DocumentCleanupJob, DocumentVersion, Document)
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == DocumentCleanupJob.document_version_id,
-                )
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .filter(
-                    DocumentVersion.id.in_(version_ids),
-                    Document.tenant_id == tenant_id,
-                )
-                .order_by(DocumentCleanupJob.created_at.asc())
-                .all()
-            )
-            by_version = {
-                version.id: (job, version, document) for job, version, document in rows
-            }
-            return [
-                self._cleanup_build(
-                    db,
-                    job=by_version[version_id][0],
-                    version=by_version[version_id][1],
-                    document=by_version[version_id][2],
-                )
-                for version_id in version_ids
-                if version_id in by_version
-            ]
-        finally:
-            db.close()
-
     def get_retirement_job(
         self,
         *,
         job_id: str,
         tenant_id: str,
     ) -> RetirementJobRecord:
-        db = self._session_factory()
-        try:
-            row = (
-                db.query(DocumentRetirementJob)
-                .filter(
-                    DocumentRetirementJob.id == job_id,
-                    DocumentRetirementJob.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if row is None:
-                raise AppError(
-                    ErrorCode.NOT_FOUND,
-                    "文档删除任务不存在",
-                    status_code=404,
-                )
-            return self._retirement_job_record(row)
-        finally:
-            db.close()
+        rows = self.list_retirement_jobs(tenant_id=tenant_id, job_id=job_id, limit=1)
+        if not rows:
+            raise AppError(ErrorCode.NOT_FOUND, "文档删除任务不存在", status_code=404)
+        return rows[0]
 
     def list_retirement_jobs(
         self,
         *,
         tenant_id: str,
+        job_id: str | None = None,
         limit: int = 100,
     ) -> list[RetirementJobRecord]:
         if limit < 1 or limit > 1000:
@@ -3091,21 +3039,42 @@ class DocumentCatalog:
                 "limit 必须位于 1-1000",
                 status_code=400,
             )
-        db = self._session_factory()
-        try:
+        with self._session_factory() as db:
+            query = db.query(DocumentRetirementJob).filter(
+                DocumentRetirementJob.tenant_id == tenant_id
+            )
+            if job_id is not None:
+                query = query.filter(DocumentRetirementJob.id == job_id)
+            # 两次读取之间不能让清理进程提交删除进度。
             rows = (
-                db.query(DocumentRetirementJob)
-                .filter(DocumentRetirementJob.tenant_id == tenant_id)
-                .order_by(
+                query.order_by(
                     DocumentRetirementJob.created_at.desc(),
                     DocumentRetirementJob.id.asc(),
                 )
                 .limit(limit)
+                .with_for_update(read=True)
                 .all()
             )
-            return [self._retirement_job_record(row) for row in rows]
-        finally:
-            db.close()
+            ids = {value for row in rows for value in row.cleanup_version_ids_json}
+            jobs = {}
+            if ids:
+                jobs = {
+                    (document_id, job.document_version_id): self._cleanup_job_record(
+                        job
+                    )
+                    for document_id, job in db.query(
+                        DocumentVersion.document_id, DocumentCleanupJob
+                    )
+                    .join(
+                        DocumentVersion,
+                        DocumentVersion.id == DocumentCleanupJob.document_version_id,
+                    )
+                    .join(Document, Document.id == DocumentVersion.document_id)
+                    .filter(
+                        Document.tenant_id == tenant_id, DocumentVersion.id.in_(ids)
+                    )
+                }
+            return [self._retirement_job_record(row, jobs) for row in rows]
 
     def record_worker_heartbeat(
         self,
