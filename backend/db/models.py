@@ -565,20 +565,6 @@ class Document(Base):
 class DocumentVersion(Base):
     __tablename__ = "document_versions"
     __table_args__ = (
-        Index(
-            "uq_document_content_index_active",
-            "document_id",
-            "content_sha256",
-            "index_version",
-            "vector_collection",
-            unique=True,
-            postgresql_where=text(
-                "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
-            ),
-            sqlite_where=text(
-                "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
-            ),
-        ),
         CheckConstraint(
             "status IN ('uploaded', 'parsing', 'indexing', 'staged', "
             "'ready', 'failed', 'superseded')",
@@ -590,7 +576,6 @@ class DocumentVersion(Base):
     document_id: Mapped[str] = mapped_column(
         ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     source_object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     media_type: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

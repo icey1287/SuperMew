@@ -30,7 +30,7 @@ from backend.indexing.document_loader import DocumentArtifactMetadata, DocumentL
 from backend.indexing.milvus_client import MilvusSettings
 from backend.indexing.milvus_writer import MilvusWriter
 from backend.indexing.parent_chunk_store import ParentChunkStore
-from backend.security.uploads import StoredUpload
+from backend.security.uploads import StoredUpload, upload_object_path
 
 
 UPLOAD_STEPS: tuple[tuple[str, str], ...] = (
@@ -132,14 +132,7 @@ class DocumentPublicationConfig:
 
 
 def _source_path(upload_dir: Path, object_key: str) -> Path:
-    root = upload_dir.resolve()
-    path = (root / object_key).resolve()
-    if path.parent != root:
-        raise AppError(
-            ErrorCode.STORAGE_UNAVAILABLE,
-            "文档对象路径无效",
-            status_code=503,
-        )
+    path = upload_object_path(upload_dir, object_key)
     if not path.is_file():
         raise AppError(
             ErrorCode.STORAGE_UNAVAILABLE,
@@ -178,12 +171,8 @@ class DocumentPublication:
             reservation = self.catalog.reserve_upload(
                 tenant_id=self.config.tenant_id,
                 knowledge_base_id=knowledge_base.id,
-                canonical_name=stored_upload.original_name,
                 owner_id=owner_id,
-                content_sha256=stored_upload.content_sha256,
-                source_object_key=stored_upload.object_key,
-                media_type=stored_upload.media_type,
-                size_bytes=stored_upload.size_bytes,
+                upload=stored_upload,
                 index_version=self.config.index_version,
                 vector_collection=self.config.vector_collection,
                 max_attempts=self.config.max_attempts,
@@ -526,14 +515,7 @@ class DocumentPublication:
             callback(step)
 
     def _unlink_version_object(self, version: DocumentVersionRecord) -> None:
-        root = self.config.upload_dir.resolve()
-        path = (root / version.source_object_key).resolve()
-        if path.parent != root:
-            raise AppError(
-                ErrorCode.STORAGE_UNAVAILABLE,
-                "文档对象清理路径无效",
-                status_code=503,
-            )
+        path = upload_object_path(self.config.upload_dir, version.source_object_key)
         path.unlink(missing_ok=True)
 
     def retire(self, canonical_name: str) -> RetirementResult:

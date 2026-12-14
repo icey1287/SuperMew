@@ -1,6 +1,30 @@
 from __future__ import annotations
 
 
+def stored_upload(
+    directory,
+    content: bytes,
+    *,
+    name: str = "guide.pdf",
+    media_type: str = "application/pdf",
+):
+    from pathlib import Path
+    from uuid import uuid4
+    from backend.security.uploads import StoredUpload
+
+    extension = Path(name).suffix
+    path = directory / f"{uuid4().hex}{extension}"
+    path.write_bytes(content)
+    return StoredUpload(
+        original_name=name,
+        object_key=path.name,
+        path=path,
+        extension=extension,
+        media_type=media_type,
+        size_bytes=len(content),
+    )
+
+
 def registry_with_approval_tool():
     """需要审批的自定义 HTTP 工具，测试只验证授权，不发出请求。"""
     from datetime import datetime, UTC

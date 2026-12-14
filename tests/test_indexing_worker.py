@@ -101,16 +101,13 @@ def _reserve(
     *,
     max_attempts: int = 3,
 ):
-    digest = _digest(content)
+    from tests.support import stored_upload
+
     return env.catalog.reserve_upload(
         tenant_id="tenant-a",
         knowledge_base_id=env.knowledge_base.id,
-        canonical_name="guide.pdf",
         owner_id=1,
-        content_sha256=digest,
-        source_object_key=f"objects/{digest}",
-        media_type="application/pdf",
-        size_bytes=len(content),
+        upload=stored_upload(env.upload_dir, content.encode()),
         index_version="catalog-v1",
         vector_collection="documents_v2",
         max_attempts=max_attempts,

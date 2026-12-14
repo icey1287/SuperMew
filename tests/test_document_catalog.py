@@ -1,5 +1,9 @@
 import hashlib
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from tests.support import stored_upload
 from datetime import timedelta
 
 from sqlalchemy import create_engine, event
@@ -34,6 +38,7 @@ def digest(value: str) -> str:
 
 class DocumentCatalogTests(unittest.TestCase):
     def setUp(self):
+        self.upload_dir = Path(self.enterContext(TemporaryDirectory()))
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
@@ -65,12 +70,8 @@ class DocumentCatalogTests(unittest.TestCase):
         return self.catalog.reserve_upload(
             tenant_id="tenant-a",
             knowledge_base_id=self.knowledge_base.id,
-            canonical_name=name,
             owner_id=1,
-            content_sha256=digest(content),
-            source_object_key=f"objects/{digest(content)}",
-            media_type="application/pdf",
-            size_bytes=len(content),
+            upload=stored_upload(self.upload_dir, content.encode(), name=name),
             index_version="catalog-v1",
             vector_collection=collection,
             max_attempts=max_attempts,
@@ -126,6 +127,33 @@ class DocumentCatalogTests(unittest.TestCase):
             expected_current_version_id=reservation.expected_current_version_id,
         )
 
+    def test_equal_sizes_and_a_long_shared_prefix_do_not_hide_replacement(self):
+        prefix = "x" * (1024 * 1024)
+        first = self.reserve(prefix + "1")
+        self.publish(first)
+        same = self.reserve(prefix + "1")
+        self.assertTrue(same.already_current)
+        self.assertEqual(first.version.id, same.version.id)
+        changed = self.reserve(prefix + "2")
+        self.assertTrue(changed.created)
+        self.assertNotEqual(changed.version.id, first.version.id)
+        self.assertEqual(changed.version.id, self.reserve(prefix + "2").version.id)
+        self.assertEqual(first.version.id, self.reserve(prefix + "1").version.id)
+
+    def test_comparison_does_not_follow_an_object_outside_the_upload_directory(self):
+        upload = stored_upload(self.upload_dir, b"not a real pdf")
+        with self.assertRaises(AppError) as error:
+            upload.matches_object("../old.pdf")
+        self.assertEqual(error.exception.code, ErrorCode.STORAGE_UNAVAILABLE)
+
+    def test_missing_old_object_forces_a_fresh_build(self):
+        first = self.reserve("document")
+        self.publish(first)
+        (self.upload_dir / first.version.source_object_key).unlink()
+        replacement = self.reserve("document")
+        self.assertTrue(replacement.created)
+        self.assertEqual(first.version.id, replacement.expected_current_version_id)
+
     def test_idempotent_upload_only_reuses_the_index_in_the_requested_collection(self):
         first = self.reserve("version-one")
         repeated = self.reserve("version-one")
@@ -174,22 +202,21 @@ class DocumentCatalogTests(unittest.TestCase):
             publication_fence=failed.publication_fence,
             error_code="DOCUMENT_PARSE_FAILED",
         )
+        source = stored_upload(
+            self.upload_dir, b"x" * 99, media_type="application/octet-stream"
+        )
         requeued = self.catalog.reserve_upload(
             tenant_id="tenant-a",
             knowledge_base_id=self.knowledge_base.id,
-            canonical_name="guide.pdf",
             owner_id=1,
-            content_sha256=digest("version-one"),
-            source_object_key="objects/new-upload-copy",
-            media_type="application/octet-stream",
-            size_bytes=99,
+            upload=source,
             index_version="catalog-v1",
             vector_collection="documents_v2_recreated",
         )
         self.assertTrue(requeued.created)
         self.assertNotEqual(failed.version.id, requeued.version.id)
         self.assertNotEqual(failed.job.id, requeued.job.id)
-        self.assertEqual("objects/new-upload-copy", requeued.version.source_object_key)
+        self.assertEqual(source.object_key, requeued.version.source_object_key)
         self.assertEqual("application/octet-stream", requeued.version.media_type)
         self.assertEqual(99, requeued.version.size_bytes)
         self.assertEqual("documents_v2_recreated", requeued.version.vector_collection)

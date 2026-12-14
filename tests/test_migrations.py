@@ -1,9 +1,12 @@
 """在独立空库上验证可重复初始化、表约束和真实业务读写。"""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from tests.support import stored_upload
 import sqlalchemy as sa
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -24,10 +27,10 @@ from backend.threads.repository import ThreadRepository
 
 
 def test_fresh_baseline(tmp_path):
-    _exercise_baseline(f"sqlite:///{tmp_path / 'new.db'}")
+    _exercise_baseline(f"sqlite:///{tmp_path / 'new.db'}", tmp_path)
 
 
-def test_postgres_fresh_baseline():
+def test_postgres_fresh_baseline(tmp_path):
     url = os.getenv("MIGRATIONS_POSTGRES_TEST_URL")
     if not url:
         pytest.skip("MIGRATIONS_POSTGRES_TEST_URL is not configured")
@@ -37,14 +40,14 @@ def test_postgres_fresh_baseline():
         db.execute(CreateSchema(schema))
     try:
         isolated = engine.url.update_query_dict({"options": f"-csearch_path={schema}"})
-        _exercise_baseline(isolated.render_as_string(hide_password=False))
+        _exercise_baseline(isolated.render_as_string(hide_password=False), tmp_path)
     finally:
         with engine.begin() as db:
             db.execute(DropSchema(schema, cascade=True))
         engine.dispose()
 
 
-def _exercise_baseline(url):
+def _exercise_baseline(url, tmp_path):
     config = alembic_config(url)
     scripts = ScriptDirectory.from_config(config)
     assert scripts.get_bases() == ["0001_initial"]
@@ -125,7 +128,7 @@ def _exercise_baseline(url):
         with pytest.raises(sa.exc.IntegrityError), sessions.begin() as db:
             db.add(User(username="alice", password_hash="duplicate"))
         if engine.dialect.name == "postgresql":
-            _check_index_write_lock(sessions)
+            _check_index_write_lock(sessions, tmp_path)
         _check_pause_and_replay(sessions, config)
         command.downgrade(config, "base")
         assert set(sa.inspect(engine).get_table_names()) <= {"alembic_version"}
@@ -135,24 +138,34 @@ def _exercise_baseline(url):
         engine.dispose()
 
 
-def _check_index_write_lock(sessions):
+def _check_index_write_lock(sessions, tmp_path):
     """清理进程用 SKIP LOCKED 领取任务。实际写入结束前不能锁定同一份文件。"""
     catalog = DocumentCatalog(sessions)
     with sessions() as db:
         owner = db.scalar(sa.select(User.id).where(User.username == "alice"))
     kb = catalog.ensure_knowledge_base(tenant_id="test", name="docs", owner_id=owner)
-    upload = catalog.reserve_upload(
-        tenant_id="test",
-        knowledge_base_id=kb.id,
-        canonical_name="guide.pdf",
-        owner_id=owner,
-        content_sha256="1" * 64,
-        source_object_key="object.pdf",
-        media_type="application/pdf",
-        size_bytes=1,
-        index_version="catalog-v1",
-        vector_collection="docs",
-    )
+    # 两个并发上传在同一文档锁内比较正文，只能创建一份待处理任务。
+    start = Barrier(2)
+
+    def submit():
+        source = stored_upload(tmp_path, b"1")
+        start.wait(timeout=5)
+        return catalog.reserve_upload(
+            tenant_id="test",
+            knowledge_base_id=kb.id,
+            owner_id=owner,
+            upload=source,
+            index_version="catalog-v1",
+            vector_collection="docs",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(submit) for _ in range(2)]
+        upload, duplicate = [future.result(timeout=10) for future in futures]
+    assert upload.created != duplicate.created
+    assert upload.version.id == duplicate.version.id
+    assert upload.job.id == duplicate.job.id
+
     build = catalog.claim_index_job(worker_id="builder", lease_seconds=30)
     execution = IndexJobExecution("builder", build.job.execution_fence)
     claim = (

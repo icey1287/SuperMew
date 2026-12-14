@@ -386,7 +386,6 @@ def upgrade() -> None:
         "document_versions",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("document_id", sa.String(length=64), nullable=False),
-        sa.Column("content_sha256", sa.String(length=64), nullable=False),
         sa.Column("source_object_key", sa.String(length=512), nullable=False),
         sa.Column("media_type", sa.String(length=160), nullable=False),
         sa.Column("size_bytes", sa.Integer(), nullable=False),
@@ -406,27 +405,10 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
-        op.f("ix_document_versions_content_sha256"),
-        "document_versions",
-        ["content_sha256"],
-    )
-    op.create_index(
         op.f("ix_document_versions_document_id"), "document_versions", ["document_id"]
     )
     op.create_index(
         op.f("ix_document_versions_status"), "document_versions", ["status"]
-    )
-    op.create_index(
-        "uq_document_content_index_active",
-        "document_versions",
-        ["document_id", "content_sha256", "index_version", "vector_collection"],
-        unique=True,
-        postgresql_where=sa.text(
-            "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
-        ),
-        sqlite_where=sa.text(
-            "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
-        ),
     )
     op.create_table(
         "messages",

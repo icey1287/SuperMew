@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import re
 import stat
@@ -69,7 +68,31 @@ class StoredUpload:
     extension: str
     media_type: str
     size_bytes: int
-    content_sha256: str
+
+    def matches_object(self, object_key: str) -> bool:
+        """只对同名且同大小的候选逐段比对，原对象已丢失时重新入库。"""
+        path = upload_object_path(self.path.parent, object_key)
+        try:
+            previous = path.open("rb")
+        except FileNotFoundError:
+            return False
+        with previous, self.path.open("rb") as incoming:
+            while chunk := incoming.read(1024 * 1024):
+                if chunk != previous.read(len(chunk)):
+                    return False
+            return not previous.read(1)
+
+
+def upload_object_path(directory: Path, object_key: str) -> Path:
+    root = directory.resolve()
+    path = (root / object_key).resolve()
+    if path.parent != root:
+        raise AppError(
+            ErrorCode.STORAGE_UNAVAILABLE,
+            "文档对象路径无效",
+            status_code=503,
+        )
+    return path
 
 
 def sanitize_original_filename(value: str) -> str:
@@ -218,7 +241,6 @@ def _store_upload_stream(
     temporary_path = final_path.with_suffix(f"{final_path.suffix}.uploading")
 
     total = 0
-    digest = hashlib.sha256()
     head = bytearray()
     try:
         with temporary_path.open("xb") as output:
@@ -235,7 +257,6 @@ def _store_upload_stream(
                     )
                 if len(head) < 8192:
                     head.extend(chunk[: 8192 - len(head)])
-                digest.update(chunk)
                 output.write(chunk)
             output.flush()
             os.fsync(output.fileno())
@@ -254,7 +275,6 @@ def _store_upload_stream(
             extension=extension,
             media_type=media_type,
             size_bytes=total,
-            content_sha256=digest.hexdigest(),
         )
     except Exception:
         temporary_path.unlink(missing_ok=True)

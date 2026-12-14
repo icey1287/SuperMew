@@ -10,7 +10,7 @@
 
 ## 一次上传的过程
 
-1. [文档目录](../../backend/documents/catalog.py)在 PostgreSQL 中记录待处理文件和任务。若同一文档的内容哈希、目标集合和索引标识相同，复用当前或在建的索引和任务。
+1. [文档目录](../../backend/documents/catalog.py)在 PostgreSQL 中记录待处理文件和任务。在文档行锁内，只和同名文档的已发布文件与在建文件比较。大小、集合和索引标识相同时按 1 MiB 分段读取，字节完全相同才复用索引和任务。旧对象缺失时重新入库。
 2. [索引进程](../../backend/documents/worker.py)领取任务。[构建过程](../../backend/documents/publication.py)按新的 `document_version_id` 写入文件对应的父块和向量。这个内部标识隔离不同上传，避免重试或清理任务误删同名文件。
 3. 核对父块和向量的实际 ID 与数量后，事务保存清单并把任务标为 `staged`。如果在这里中断，下一位执行者只需提交发布事务。
 4. 发布事务核对任务归属、`pending_version_id` 和 `publication_fence`，再切换 `current_version_id`。同一事务提交旧索引的清理任务。较早的任务即使晚完成，也不能抢先发布。

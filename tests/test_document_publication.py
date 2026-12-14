@@ -672,7 +672,6 @@ def test_submit_removes_new_object_when_catalog_reuses_current(tmp_path):
         extension=".pdf",
         media_type="application/pdf",
         size_bytes=12,
-        content_sha256="a" * 64,
     )
 
     class SubmitCatalog:

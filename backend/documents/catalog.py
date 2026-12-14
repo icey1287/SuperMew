@@ -28,6 +28,7 @@ from backend.db.models import (
     utcnow,
 )
 from backend.infra.database import SessionLocal
+from backend.security.uploads import StoredUpload
 
 
 SessionFactory = Callable[[], Session]
@@ -101,7 +102,6 @@ class KnowledgeBaseRecord:
 class DocumentVersionRecord:
     id: str
     document_id: str
-    content_sha256: str
     source_object_key: str
     media_type: str
     size_bytes: int
@@ -320,7 +320,6 @@ class DocumentCatalog:
         return DocumentVersionRecord(
             id=row.id,
             document_id=row.document_id,
-            content_sha256=row.content_sha256,
             source_object_key=row.source_object_key,
             media_type=row.media_type,
             size_bytes=row.size_bytes,
@@ -765,22 +764,18 @@ class DocumentCatalog:
         *,
         tenant_id: str,
         knowledge_base_id: str,
-        canonical_name: str,
         owner_id: int,
-        content_sha256: str,
-        source_object_key: str,
-        media_type: str,
-        size_bytes: int,
+        upload: StoredUpload,
         index_version: str,
         vector_collection: str,
         max_attempts: int = 3,
     ) -> UploadReservation:
         tenant = _required_text(tenant_id, "tenant_id", 64)
         knowledge_base_key = _required_text(knowledge_base_id, "knowledge_base_id", 64)
-        name = _required_text(canonical_name, "canonical_name", 255)
-        digest = _content_hash(content_sha256)
-        source_key = _required_text(source_object_key, "source_object_key", 512)
-        media = str(media_type or "").strip()[:160]
+        name = _required_text(upload.original_name, "canonical_name", 255)
+        source_key = _required_text(upload.object_key, "source_object_key", 512)
+        media = str(upload.media_type or "").strip()[:160]
+        size_bytes = upload.size_bytes
         if size_bytes < 0 or max_attempts < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -827,19 +822,23 @@ class DocumentCatalog:
                         db.flush()
                     else:
                         self._discard_failure_report(db, document.id)
-                    # 只复用目标集合中同一文件的当前或在建索引。
-                    match = (
-                        db.query(DocumentVersion)
-                        .filter(
-                            DocumentVersion.document_id == document.id,
-                            DocumentVersion.content_sha256 == digest,
-                            DocumentVersion.index_version == index_version,
-                            DocumentVersion.vector_collection == collection,
-                            DocumentVersion.status.in_(_ACTIVE_VERSION_STATUSES),
-                        )
-                        .one_or_none()
+                    # 文档行锁覆盖去重和替换，只比较当前文件与正在处理的临时文件。
+                    old_pending = self._version_by_pointer(
+                        db, document, document.pending_version_id
                     )
-                    if match is not None:
+                    published = self._version_by_pointer(
+                        db, document, document.current_version_id
+                    )
+                    for match in (old_pending, published):
+                        if (
+                            match is None
+                            or match.status not in _ACTIVE_VERSION_STATUSES
+                            or match.size_bytes != size_bytes
+                            or match.index_version != index_version
+                            or match.vector_collection != collection
+                            or not upload.matches_object(match.source_object_key)
+                        ):
+                            continue
                         current = document.current_version_id == match.id
                         job = self._job_for_version(db, match.id)
                         if job is None or (
@@ -871,9 +870,6 @@ class DocumentCatalog:
                             expected_current_version_id=document.current_version_id,
                         )
 
-                    old_pending = self._version_by_pointer(
-                        db, document, document.pending_version_id
-                    )
                     if old_pending:
                         self._supersede_version(
                             db,
@@ -886,7 +882,6 @@ class DocumentCatalog:
                     candidate = DocumentVersion(
                         id=_new_id("docver"),
                         document_id=document.id,
-                        content_sha256=digest,
                         source_object_key=source_key,
                         media_type=media,
                         size_bytes=size_bytes,
