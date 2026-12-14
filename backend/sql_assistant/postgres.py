@@ -478,10 +478,11 @@ class PostgresSqlAssistantAdapter:
                     state.reason,
                     retryable=state.reason is SqlAssistantErrorCode.QUERY_TIMEOUT,
                 )
-            self._raise_cancel_or_timeout(
+            _guard_cancelled(
                 deadline_at=deadline_at,
                 cancellation_probe=cancellation_probe,
             )
+            _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
         except Exception:
             if state.reason is not None:
                 _raise(
@@ -1119,23 +1120,6 @@ class PostgresSqlAssistantAdapter:
         finally:
             stop.set()
             watcher.join(timeout=0.2)
-
-    @staticmethod
-    def _raise_cancel_or_timeout(
-        *,
-        deadline_at: float | None,
-        cancellation_probe: CancellationProbe | None,
-    ) -> None:
-        try:
-            if cancellation_probe is not None and cancellation_probe():
-                _raise(SqlAssistantErrorCode.QUERY_CANCELLED)
-        except SqlAssistantError:
-            raise
-        except Exception:
-            _raise(SqlAssistantErrorCode.QUERY_CANCELLED)
-        if deadline_at is not None and time.monotonic() >= deadline_at:
-            _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
-        _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
 
 
 __all__ = [
