@@ -6,6 +6,7 @@ import math
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
 from functools import cache
 from threading import Lock
 from time import monotonic
@@ -96,6 +97,15 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise TimeoutError("Milvus request deadline exceeded")
     return remaining
+
+
+def _version_chunk_id(row: Mapping) -> str:
+    if not isinstance(row, Mapping):
+        raise ValueError("invalid Milvus version query response")
+    chunk_id = row.get("chunk_id")
+    if not isinstance(chunk_id, str) or not chunk_id.strip():
+        raise ValueError("Milvus version row is missing chunk_id")
+    return chunk_id
 
 
 def _single_query_hits(results) -> list[Mapping]:
@@ -325,65 +335,27 @@ class MilvusStore:
     def insert(self, data: list[dict]):
         return self.client().insert(self.collection_name, data)
 
-    def query_all(
-        self,
-        filter_expr: str,
-        output_fields: list[str],
-        *,
-        consistency_level: str,
-    ) -> list:
+    def _version_chunk_ids(self, expression: str, expected_count: int) -> Iterable[str]:
         client = self.client()
-        out: list = []
-        offset = 0
-        while True:
-            batch = client.query(
-                collection_name=self.collection_name,
-                filter=filter_expr,
-                output_fields=output_fields,
-                limit=QUERY_MAX_LIMIT,
-                offset=offset,
-                consistency_level=consistency_level,
-            )
-            if not batch:
-                break
-            out.extend(batch)
-            if len(batch) < QUERY_MAX_LIMIT:
-                break
-            offset += len(batch)
-        return out
+        query = {
+            "collection_name": self.collection_name,
+            "filter": expression,
+            "output_fields": ["chunk_id"],
+            "consistency_level": "Strong",
+        }
+        # 小清单只查一次。Milvus 2.5 限制 offset + limit，已知大版本直接迭代。
+        if expected_count < QUERY_MAX_LIMIT:
+            rows = client.query(**query, limit=QUERY_MAX_LIMIT)
+            if len(rows) < QUERY_MAX_LIMIT:
+                yield from map(_version_chunk_id, rows)
+                return
 
-    def query_version_chunk_ids(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        document_version_id: str,
-        index_version: str | None = None,
-    ) -> list[str]:
-        """读取一个精确版本 scope 中的全部 chunk ID（保留重复项）。"""
-
-        expression = version_scope_filter(
-            tenant_id=tenant_id,
-            knowledge_base_id=knowledge_base_id,
-            document_id=document_id,
-            document_version_ids=[document_version_id],
-            index_version=index_version,
-        )
-        rows = self.query_all(
-            expression,
-            output_fields=["chunk_id"],
-            consistency_level="Strong",
-        )
-        chunk_ids: list[str] = []
-        for row in rows:
-            if not isinstance(row, Mapping):
-                raise ValueError("invalid Milvus version query response")
-            chunk_id = row.get("chunk_id")
-            if not isinstance(chunk_id, str) or not chunk_id.strip():
-                raise ValueError("Milvus version row is missing chunk_id")
-            chunk_ids.append(chunk_id)
-        return chunk_ids
+        # 实际行数意外达到上限时也从同一份迭代器快照重新核对，保留重复 ID。
+        with closing(
+            client.query_iterator(**query, batch_size=QUERY_MAX_LIMIT)
+        ) as reader:
+            for batch in iter(reader.next, []):
+                yield from map(_version_chunk_id, batch)
 
     def verify_version(
         self,
@@ -398,13 +370,14 @@ class MilvusStore:
         """同时核验 ID 集合、物理 count 与重复 ID。"""
 
         expected = expected_chunk_set(expected_chunk_ids)
-        actual = self.query_version_chunk_ids(
+        expression = version_scope_filter(
             tenant_id=tenant_id,
             knowledge_base_id=knowledge_base_id,
             document_id=document_id,
-            document_version_id=document_version_id,
+            document_version_ids=[document_version_id],
             index_version=index_version,
         )
+        actual = self._version_chunk_ids(expression, len(expected))
         return IndexVersionVerification.compare(expected, actual)
 
     def delete_by_version(

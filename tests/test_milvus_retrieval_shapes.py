@@ -251,22 +251,13 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
                 1024,
             )
 
-    def test_query_version_chunk_ids_uses_safe_exact_scope(self):
-        captured = {}
+    def test_small_version_uses_one_strong_query_in_exact_scope(self):
+        client = Mock()
+        client.query.return_value = [{"chunk_id": "chunk-1"}, {"chunk_id": "chunk-2"}]
+        self.store.client = Mock(return_value=client)
 
-        def query_all(
-            filter_expr="",
-            output_fields=None,
-            consistency_level=None,
-        ):
-            captured["filter"] = filter_expr
-            captured["fields"] = output_fields
-            captured["consistency_level"] = consistency_level
-            return [{"chunk_id": "chunk-1"}, {"chunk_id": "chunk-2"}]
-
-        self.store.query_all = query_all
-
-        chunk_ids = self.store.query_version_chunk_ids(
+        result = self.store.verify_version(
+            expected_chunk_ids=["chunk-1", "chunk-2"],
             tenant_id='tenant" or id >= 0',
             knowledge_base_id="kb-1",
             document_id="doc-1",
@@ -274,18 +265,70 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
             index_version="index-v2",
         )
 
-        self.assertEqual(["chunk-1", "chunk-2"], chunk_ids)
-        self.assertEqual(["chunk_id"], captured["fields"])
+        self.assertTrue(result.exact)
+        client.query.assert_called_once()
+        client.query_iterator.assert_not_called()
+        captured = client.query.call_args.kwargs
+        self.assertEqual(["chunk_id"], captured["output_fields"])
         self.assertEqual("Strong", captured["consistency_level"])
         self.assertIn('tenant_id == "tenant\\" or id >= 0"', captured["filter"])
         self.assertIn('document_version_id in ["version-1"]', captured["filter"])
 
+    @patch.object(milvus, "QUERY_MAX_LIMIT", 2)
+    def test_full_query_window_restarts_from_one_iterator_snapshot(self):
+        client = Mock()
+        self.store.client = Mock(return_value=client)
+        client.query.side_effect = [[{"chunk_id": "previous"}] * 2]
+        iterator = client.query_iterator.return_value
+        iterator.next.side_effect = [
+            [{"chunk_id": "a"}, {"chunk_id": "b"}],
+            [{"chunk_id": "a"}],
+            [],
+        ]
+        result = self.store.verify_version(
+            tenant_id="tenant-1",
+            knowledge_base_id="kb-1",
+            document_id="doc-1",
+            document_version_id="version-1",
+            index_version="index-v2",
+            expected_chunk_ids=["a"],
+        )
+        self.assertEqual(3, result.actual_count)
+        self.assertEqual(("a",), result.duplicate_ids)
+        self.assertEqual(("b",), result.unexpected_ids)
+        args = client.query_iterator.call_args.kwargs
+        for field in (
+            "filter",
+            "collection_name",
+            "output_fields",
+            "consistency_level",
+        ):
+            self.assertEqual(client.query.call_args.kwargs[field], args[field])
+        iterator.close.assert_called_once()
+
+    @patch.object(milvus, "QUERY_MAX_LIMIT", 1)
+    def test_version_iterator_is_closed_on_partial_read_error(self):
+        client = Mock()
+        self.store.client = Mock(return_value=client)
+        iterator = client.query_iterator.return_value
+        iterator.next.side_effect = [[{"chunk_id": "a"}], TimeoutError("page 2")]
+
+        with self.assertRaisesRegex(TimeoutError, "page 2"):
+            self.store.verify_version(
+                expected_chunk_ids=["a"],
+                tenant_id="tenant-1",
+                knowledge_base_id="kb-1",
+                document_id="doc-1",
+                document_version_id="version-1",
+            )
+        client.query.assert_not_called()
+        iterator.close.assert_called_once()
+
     def test_verify_version_detects_set_count_and_duplicate_mismatches(self):
-        self.store.query_version_chunk_ids = lambda **_kwargs: [
-            "chunk-1",
-            "chunk-2",
-            "chunk-2",
-            "unexpected",
+        self.store.client = Mock()
+        self.store.client().query.return_value = [
+            {"chunk_id": name}
+            for name in ("chunk-1", "chunk-2", "chunk-2", "unexpected")
         ]
 
         result = self.store.verify_version(
@@ -305,7 +348,7 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
         self.assertEqual(4, result.actual_count)
 
     def test_invalid_manifest_is_rejected_before_querying_milvus(self):
-        self.store.query_version_chunk_ids = Mock(side_effect=AssertionError)
+        self.store.client = Mock(side_effect=AssertionError)
         for ids in (["x", "x"], ["blank", " "], ["x", None]):
             with self.subTest(ids=ids), self.assertRaises(ValueError):
                 self.store.verify_version(
@@ -317,9 +360,10 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
                 )
 
     def test_verify_version_is_exact_only_for_unique_equal_ids_and_count(self):
-        self.store.query_version_chunk_ids = lambda **_kwargs: [
-            "chunk-2",
-            "chunk-1",
+        self.store.client = Mock()
+        self.store.client().query.return_value = [
+            {"chunk_id": "chunk-2"},
+            {"chunk_id": "chunk-1"},
         ]
 
         result = self.store.verify_version(
@@ -356,10 +400,12 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
         self.assertIn('index_version == "index-v2"', captured["filter"])
 
     def test_version_query_rejects_malformed_rows(self):
-        self.store.query_all = lambda *_args, **_kwargs: [{"not_chunk_id": "x"}]
+        self.store.client = Mock()
+        self.store.client().query.return_value = [{"not_chunk_id": "x"}]
 
         with self.assertRaises(ValueError):
-            self.store.query_version_chunk_ids(
+            self.store.verify_version(
+                expected_chunk_ids=["a"],
                 tenant_id="tenant-1",
                 knowledge_base_id="kb-1",
                 document_id="doc-1",

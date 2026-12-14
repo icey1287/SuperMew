@@ -147,21 +147,23 @@ def main() -> int:
         client.flush(collection_name=collection)
         client.release_collection(collection_name=collection)
         client.load_collection(collection_name=collection)
-        remaining = store.query_version_chunk_ids(
+        remaining = store.verify_version(
+            expected_chunk_ids=[],
             tenant_id="default",
             knowledge_base_id="kb-smoke",
             document_id="doc-smoke",
             document_version_id="version-smoke",
             index_version="index-smoke",
         )
-        cross_tenant = store.query_version_chunk_ids(
+        cross_tenant = store.verify_version(
+            expected_chunk_ids=["chunk-cross-tenant"],
             tenant_id="other-tenant",
             knowledge_base_id="kb-smoke",
             document_id="doc-smoke",
             document_version_id="other-version",
             index_version="index-smoke",
         )
-        if deleted != 2 or remaining or cross_tenant != ["chunk-cross-tenant"]:
+        if deleted != 2 or not remaining.exact or not cross_tenant.exact:
             raise AssertionError(
                 {
                     "cross_tenant": cross_tenant,
