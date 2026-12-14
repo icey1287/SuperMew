@@ -68,7 +68,7 @@ AUTH_POSTGRES_TEST_URL=<专用 PostgreSQL DSN> \
   uv run --no-sync pytest -q tests/test_auth_postgres_integration.py
 ```
 
-全量测试覆盖 SQLite 迁移。以下命令在专用 PostgreSQL 测试库中新建独立 schema，插入旧版事件，再连续升级两次，核对重试、归档和回放。测试用户需要创建 schema 的权限。
+全量测试覆盖 SQLite 建库。以下命令在专用 PostgreSQL 测试库新建独立 schema，核对表结构、双向外键、重复初始化、HITL 续跑和事件重放，然后在该 schema 内回滚再建。测试账号需要创建 schema 的权限。
 
 ```bash
 MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py

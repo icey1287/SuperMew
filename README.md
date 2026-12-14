@@ -13,7 +13,7 @@ SuperMew 是一个桌面端知识库助手。上传一份产品手册，试着�
 
 准备 Python 3.12+、[uv](https://docs.astral.sh/uv/)、Node.js 20.19.x 或 22.12+、npm 10+ 和 Docker Compose。以下命令在仓库根目录执行。
 
-> **已有数据库请先读[从旧版升级](docs/runbooks/deployment.md#从旧版升级)。** 先处理未完成的索引任务，停掉旧进程并备份数据。迁移 `0020` 至 `0023` 只支持向前升级。新旧进程不要同时写入。现有文档可以继续检索，无需清空向量库。
+> **首次运行需要空库。** 本分支从 `0001_initial` 开始，不读取以前版本的账号、对话或知识库。已有部署请先按[新存储初始化步骤](docs/runbooks/deployment.md#使用新存储初始化)隔离数据。新创建的对话可以重放，文档换版后仍能查看回答当时的段落。
 
 ### 1. 配置本地环境
 
@@ -46,6 +46,7 @@ docker compose ps
 uv sync --locked --dev
 (cd frontend && npm ci && npm run build:check)
 uv run --locked alembic upgrade head
+uv run --locked alembic check
 uv run --locked python -m backend.tools.registry_cli validate
 ```
 

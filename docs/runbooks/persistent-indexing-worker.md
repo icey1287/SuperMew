@@ -118,4 +118,4 @@ uv run python -m backend.workers.indexing requeue-cleanup \
 
 ## 回退策略
 
-当前 Document Version identity 迁移不可逆。若发布失败，应修复当前版本并向前发布；不得恢复已删除的 Interface、Adapter、Implementation、schema 字段或运行时双读。数据库迁移前必须完成备份，并在隔离环境验证 `upgrade head`。
+候选版本发布失败时，旧的已发布版本仍可检索。先检查任务失败原因，再按上文重试。切换应用版本时，API、索引进程和存储必须配套，详见[部署手册](deployment.md#使用新存储初始化)。

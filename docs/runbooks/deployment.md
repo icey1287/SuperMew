@@ -44,7 +44,7 @@ DSN 中包含 `@:/#%` 等保留字符时必须 percent-encode。不要把真实 
 
 ## 首次部署
 
-以下命令均在 release 根目录执行。
+以下命令均在 release 根目录执行。首次安装需要空库。主机上已有部署时先[隔离存储](#使用新存储初始化)。
 
 ### 1. 校验并启动基础依赖
 
@@ -72,10 +72,11 @@ API 只会在 `frontend/dist` 存在时挂载正式前端，因此构建失败�
 
 ### 3. 迁移与启动前校验
 
-执行迁移前先备份生产 PostgreSQL。迁移是前向流程，不依赖运行时双读或旧 schema fallback。
+第一次在空库初始化，重复执行不会重建已有的当前版本表。后续部署前备份生产 PostgreSQL，先在副本上测试迁移。
 
 ```bash
 uv run --frozen alembic upgrade head
+uv run --frozen alembic check
 uv run --frozen python -c \
   "from backend.infra.database import assert_schema_current; assert_schema_current()"
 uv run --frozen python -m backend.tools.registry_cli validate
@@ -105,15 +106,15 @@ curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
 
 检查 `/health/ready` 返回的数据库、Redis、Milvus、Embedding 和索引进程状态。用管理员账号上传一份测试文件，等到发布完成，提问并在回复中打开原文。刷新对话后核对引用和检索过程。
 
-## 从旧版升级
+## 使用新存储初始化
 
-1. 暂停新的对话和上传，让执行中与等待重试的索引任务完成。旧任务绑定解析器与模型版本，新进程只领取与自己构建指纹匹配的任务。
-2. 停止旧 API 及全部旧 worker，取消部署平台上已经退役的任务进程。备份 PostgreSQL、上传目录、Milvus 及其元数据和对象存储，在隔离环境先验证恢复。
-3. 开发与生产 Compose 中的 [Milvus 和客户端](https://milvus.io/docs/v2.5.x/release_notes.md)分别为 2.5.27 和 2.5.18。使用本仓库的 2.5.14 单机部署时，先确认还在用原来的卷路径和项目名，再按第一节更新基础依赖。不要删除卷、重建集合或清空索引。外部托管实例遵循对应的升级流程。
-4. 准备新版本，按上述步骤安装锁定依赖、构建前端。在 API 和索引进程统一设置 `DOCUMENT_PARSER_VERSION=document-loader-v3` 和 `DOCUMENT_CHUNKER_VERSION=three-level-800-100-v3`。保留原有自定义版本命名时也需递增。旧版文档可继续检索，需重新解析时逐份重新上传。
-5. 为离线迁移预留维护窗口。`0020` 到 `0023` 会锁定事件和待投递记录，检查退役表是否有数据，清除重复索引，合并投递状态。数据保留规则见[存储决策](../adr/0027-storage-and-replay.md)。执行第三节的迁移及检查命令。
-6. 先启动索引进程，再启动 API。验证健康状态、登录和旧对话。先执行一次旧文档混合检索，核对版本和原文，再测试新文档发布。确认旧的等待澄清对话可以继续，事件从指定序号恢复。若存在 `legacy_transaction_outbox`，检查归档的来源与数量，避免盲目重发。
-7. 确认无误后重新开放入口。迁移只支持前向升级。需要回退时暂停所有写入，恢复升级前同一时间点的备份、应用与配置，核对版本指针后再恢复服务。
+本版本从 [`0001_initial`](../../migrations/versions/0001_initial.py) 建库。旧的 Alembic 修订号、密码格式、断点和向量集合不属于这条迁移链。不要在旧库执行 `stamp head`，也无需删除旧数据卷。
+
+1. 保留旧配置和备份。开发和生产 Compose 都使用固定容器名和端口。在同一主机切换时先停止旧应用和依赖，或在独立主机部署。
+2. 将 `DOCKER_VOLUME_DIRECTORY` 设为新的绝对路径。Compose 在其 `volumes/` 下初始化 PostgreSQL、Redis、Milvus、etcd 和 MinIO。另选空目录作为 `UPLOAD_DIR`，让 API 与索引进程共享。`cp -n` 不会覆盖已有的 `.env`，请核对实际连接地址。
+3. 使用外部服务时提供空的 PostgreSQL 数据库、独立的 Redis 实例或新的 `REDIS_KEY_PREFIX` 和 `RATE_LIMIT_KEY_PREFIX`，并选用未使用的 `MILVUS_COLLECTION` 前缀。更新 `JWT_SECRET_KEY`，避免新账号收到旧登录会话。
+4. 按[首次部署](#首次部署)初始化并校验。创建管理员，配置模型与工具，重新上传需要的文件。核对检索命中的文件、版本和段落。用同名文件换版后，确认新提问命中新版，已完成对话仍显示原文。再验证人工澄清可在重启后继续。
+5. 如需恢复原服务，停止新进程，切回原发布版本及配套配置和存储。两套数据独立，不合并期间产生的写入。
 
 ## 周期清理
 
