@@ -6,7 +6,7 @@
 ## 请求路径
 
 - [首次提问](../../backend/tools/knowledge.py)通过 `ToolRuntime` 获得请求上下文。同步知识库工具在工作线程里执行检索图，进度由 LangGraph 传给外层 Agent。
-- [澄清续跑](../../backend/rag/pipeline.py)由执行器直接消费同一张图的 `astream`。图通过 `Runtime.context` 读取原 Run 的租户、模型和检索快照。同步检索节点仍会调用 Milvus、Redis 和 PostgreSQL。
+- [澄清续跑](../../backend/rag/pipeline.py)由执行器直接消费同一张图的 `astream`。图通过 `Runtime.context` 读取原 Run 的租户和检索快照。同步检索节点仍会调用 Milvus、Redis 和 PostgreSQL。
 - [上传和换版](../../backend/workers/indexing.py)由单独的索引进程完成。它需要批量编码文档，不能依赖 FastAPI 的主循环。
 
 ## 谁负责启动和关闭

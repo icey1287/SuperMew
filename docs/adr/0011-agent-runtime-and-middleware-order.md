@@ -80,7 +80,7 @@ HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证�
 - 基础提示模板保持稳定。日期、用户、会话、Run 和长期记忆放在动态上下文中。每次请求用 LangChain 的 `merge_message_runs` 仅合并基础提示、动态上下文与已有系统消息，通过 `ModelRequest.override` 生成首条且唯一的 `system` 消息。这样只接受首条系统提示的服务也能处理。工具调用和结果各自保留，合并内容不会写回模板或历史。记忆只提供数据，不能改变系统指令。优先裁剪记忆和技能目录，保留完整的 XML 包装。已激活的技能指令必须完整放入请求，超出硬预算就在调用模型前报告错误。
 - 激活技能后，动态上下文、裁剪和权限检查都读取同一份技能会话与已授权工具。缺少策略时禁止调用。授权通过后还要检查重复参数和两组调用交替出现的循环。这些检查针对调用内容，次数限制只约束总量。
 - 末轮或工具额度用尽时，`ToolPolicyMiddleware` 在计算预算前移除工具描述，通过 `model_settings` 设置 `tool_choice="none"`。`DynamicContextMiddleware` 提醒模型总结已有结果和证据缺口。没有工具定义时，当前 LangChain 绑定不会转发单独的 `ModelRequest.tool_choice`，测试需检查实际 HTTP 请求。模型仍返回工具调用时拒绝执行，报告预算错误。
-- [检索图](../../backend/rag/pipeline.py)通过 `Runtime.context` 读取租户、模型和检索快照、截止时间及取消信号。`Send` 的每个分支分别处理子问题。持久化断点只保存可恢复的业务状态。
+- [检索图](../../backend/rag/pipeline.py)通过 `Runtime.context` 读取租户和检索快照、截止时间及取消信号。`Send` 的每个分支分别处理子问题。持久化断点只保存可恢复的业务状态。
 - 外层 Agent 只用 `astream` 驱动。最终状态里的正文才是助手回答，增量用于展示和回放。除了已持久化的澄清等待，空白回答以 `MODEL_UNAVAILABLE` 失败。`message.completed` 和 Run 终态事件由同一笔事务写入。
 - [执行器](../../backend/runs/agent_executor.py)写入增量、进度或工具记录都要核对数据库中的执行者、租约与 fencing token。执行权丢失、用户取消和应用关闭分别处理。终态拒绝旧执行者写入。启动及定时调度会回收过期租约，接手待处理的 Run 和已接受的回复。每个进程限制并发，执行者标识除配置前缀外还包含主机、进程 ID 和启动 UUID。
 
