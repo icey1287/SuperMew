@@ -7,9 +7,7 @@ to provide Locality for every network Adapter.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import ipaddress
-import json
 import math
 import re
 import socket
@@ -230,16 +228,6 @@ class _InvalidAddress(ValueError):
 
 class _UnsafeAddress(ValueError):
     pass
-
-
-def _canonical_json_fingerprint(payload: object) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _raise_if_cancelled(cancellation_probe: CancellationProbe | None) -> None:
@@ -516,17 +504,6 @@ class DnsPinSnapshot:
         except (_InvalidAddress, _UnsafeAddress) as exc:
             raise ValueError("DNS pin contains an invalid or unsafe address") from exc
         object.__setattr__(self, "addresses", addresses)
-
-    @property
-    def fingerprint(self) -> str:
-        return _canonical_json_fingerprint(
-            {
-                "addresses": self.addresses,
-                "host": self.host,
-                "port": self.port,
-                "schema_version": 1,
-            }
-        )
 
     def contains(self, peer_ip: str) -> bool:
         try:
