@@ -200,17 +200,7 @@ class ProviderRuntime:
     def _build_reranker(settings: RerankSettings) -> RerankerProvider:
         if not settings.enabled:
             return DisabledRerankerAdapter()
-        return HttpxRerankerAdapter(
-            endpoint=settings.endpoint,
-            model=settings.model,
-            api_key=settings.api_key.get_secret_value(),
-            timeout_seconds=settings.timeout_seconds,
-            max_concurrency=settings.max_concurrency,
-            max_connections=settings.max_connections,
-            max_keepalive_connections=settings.max_keepalive_connections,
-            circuit_failure_threshold=settings.circuit_failure_threshold,
-            circuit_reset_seconds=settings.circuit_reset_seconds,
-        )
+        return HttpxRerankerAdapter(settings)
 
 
 provider_runtime = ProviderRuntime()

@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 import httpx
 import pytest
 
+from backend.core.settings import RerankSettings
 from backend.providers.core import (
     ProviderCallContext,
     ProviderCode,
@@ -183,17 +184,16 @@ async def test_provider_failure_preserves_recall_order_and_skips_threshold():
 async def test_invalid_wire_response_preserves_all_candidates_and_skips_threshold(
     results,
 ):
-    def factory(**kwargs):
-        kwargs["transport"] = httpx.MockTransport(
-            lambda _: httpx.Response(200, json={"results": results})
-        )
-        return httpx.AsyncClient(**kwargs)
-
     provider = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test",
-        model="mock",
-        api_key="test",
-        client_factory=factory,
+        RerankSettings(
+            _env_file=None,
+            binding_host="https://rerank.example.test",
+            model="mock",
+            api_key="test",
+        ),
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"results": results})
+        ),
     )
     stage = RerankStage(provider, candidate_limit=2, min_score=1.0)
     original = [{"chunk_id": str(i), "text": str(i), "score": 0.1} for i in range(3)]

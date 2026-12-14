@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 import httpx
 from pydantic import BaseModel, Field, FiniteFloat, ValidationError
 
+from backend.core.settings import RerankSettings
 from backend.providers.core import (
     ProviderCallContext,
     ProviderCode,
@@ -22,7 +23,6 @@ from backend.providers.core import (
 
 
 CancellationProbe = Callable[[], bool]
-AsyncClientFactory = Callable[..., httpx.AsyncClient]
 
 
 class RerankItem(BaseModel, strict=True, frozen=True):
@@ -121,89 +121,52 @@ class DisabledRerankerAdapter:
 
 
 class HttpxRerankerAdapter:
-    """Pooled async HTTP Adapter with one retry layer and a small circuit breaker."""
+    """复用重排连接，重试与取消统一由 ProviderExecutor 处理。"""
 
     enabled = True
 
     def __init__(
         self,
+        settings: RerankSettings,
         *,
-        endpoint: str,
-        model: str,
-        api_key: str,
-        timeout_seconds: float = 5.0,
-        max_concurrency: int = 4,
-        max_connections: int = 20,
-        max_keepalive_connections: int = 10,
-        circuit_failure_threshold: int = 5,
-        circuit_reset_seconds: float = 30.0,
         policy: ProviderPolicy | None = None,
         executor: ProviderExecutor = provider_executor,
-        client_factory: AsyncClientFactory = httpx.AsyncClient,
+        transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        endpoint = str(endpoint or "").strip()
-        model = str(model or "").strip()
-        api_key = str(api_key or "").strip()
-        if not endpoint:
-            raise ValueError("rerank endpoint is required")
-        if not model:
-            raise ValueError("rerank model is required")
-        if not api_key:
-            raise ValueError("rerank api key is required")
-        self._validate_positive_finite("timeout_seconds", timeout_seconds)
-        self._validate_positive_int("max_concurrency", max_concurrency)
-        self._validate_positive_int("max_connections", max_connections)
-        if (
-            isinstance(max_keepalive_connections, bool)
-            or not isinstance(max_keepalive_connections, int)
-            or max_keepalive_connections < 0
-        ):
-            raise ValueError("max_keepalive_connections must be a non-negative int")
-        if max_keepalive_connections > max_connections:
-            raise ValueError("max_keepalive_connections cannot exceed max_connections")
-        self._validate_positive_int(
-            "circuit_failure_threshold", circuit_failure_threshold
-        )
-        self._validate_positive_finite("circuit_reset_seconds", circuit_reset_seconds)
-        if not callable(client_factory):
-            raise TypeError("client_factory must be callable")
-        try:
-            self._owner_loop = asyncio.get_running_loop()
-        except RuntimeError as exc:
-            raise RuntimeError(
-                "HttpxRerankerAdapter must be created on its owner event loop"
-            ) from exc
-
-        self.endpoint = endpoint
-        self.model = model
-        self._api_key = api_key
-        self.timeout_seconds = float(timeout_seconds)
+        if not settings.enabled:
+            raise ValueError("rerank endpoint, model and api key are required")
+        self._owner_loop = asyncio.get_running_loop()
+        self.endpoint = settings.endpoint
+        self.model = settings.model.strip()
+        self.timeout_seconds = settings.timeout_seconds
         self._executor = executor
         self._policy = policy or ProviderPolicy(max_attempts=2)
         self._clock = clock
-        self._semaphore = asyncio.Semaphore(max_concurrency)
-        self._circuit_failure_threshold = circuit_failure_threshold
-        self._circuit_reset_seconds = float(circuit_reset_seconds)
+        self._semaphore = asyncio.Semaphore(settings.max_concurrency)
+        self._circuit_failure_threshold = settings.circuit_failure_threshold
+        self._circuit_reset_seconds = settings.circuit_reset_seconds
         self._circuit_failures = 0
         self._circuit_open_until: float | None = None
         self._half_open_in_flight = False
         self._circuit_generation = 0
         self._close_task: asyncio.Task[None] | None = None
 
-        limits = httpx.Limits(
-            max_connections=max_connections,
-            max_keepalive_connections=max_keepalive_connections,
-        )
-        transport = httpx.AsyncHTTPTransport(retries=0, limits=limits)
-        self._client = client_factory(
+        if transport is None:
+            transport = httpx.AsyncHTTPTransport(
+                retries=0,
+                limits=httpx.Limits(
+                    max_connections=settings.max_connections,
+                    max_keepalive_connections=settings.max_keepalive_connections,
+                ),
+            )
+        self._client = httpx.AsyncClient(
             transport=transport,
-            limits=limits,
-            timeout=None,
+            headers={
+                "Authorization": f"Bearer {settings.api_key.get_secret_value().strip()}"
+            },
             follow_redirects=False,
         )
-        if not isinstance(self._client, httpx.AsyncClient):
-            raise TypeError("client_factory must return httpx.AsyncClient")
 
     async def rerank(
         self,
@@ -256,10 +219,6 @@ class HttpxRerankerAdapter:
                     raise ProviderError.deadline_exceeded(context)
                 response = await self._client.post(
                     self.endpoint,
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
                     json={
                         "model": self.model,
                         "query": query,
@@ -344,16 +303,6 @@ class HttpxRerankerAdapter:
         if self._circuit_failures >= self._circuit_failure_threshold:
             self._circuit_open_until = self._clock() + self._circuit_reset_seconds
             self._circuit_generation += 1
-
-    @staticmethod
-    def _validate_positive_int(name: str, value: int) -> None:
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise ValueError(f"{name} must be a positive int")
-
-    @staticmethod
-    def _validate_positive_finite(name: str, value: float) -> None:
-        if not math.isfinite(float(value)) or float(value) <= 0:
-            raise ValueError(f"{name} must be positive and finite")
 
 
 __all__ = [
