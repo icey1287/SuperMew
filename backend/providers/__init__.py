@@ -22,7 +22,6 @@ from backend.providers.rerank import (
     DisabledRerankerAdapter,
     HttpxRerankerAdapter,
     RerankItem,
-    RerankProvider,
     RerankResult,
     RerankerProvider,
 )
@@ -46,7 +45,6 @@ __all__ = [
     "DisabledRerankerAdapter",
     "HttpxRerankerAdapter",
     "RerankItem",
-    "RerankProvider",
     "RerankResult",
     "RerankerProvider",
     "classify_provider_exception",

@@ -4,6 +4,7 @@ import asyncio
 import threading
 from collections.abc import Callable, Sequence
 
+import httpx
 import pytest
 
 from backend.providers.core import (
@@ -15,6 +16,7 @@ from backend.providers.core import (
 from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.rerank import (
     DisabledRerankerAdapter,
+    HttpxRerankerAdapter,
     RerankItem,
     RerankResult,
 )
@@ -89,8 +91,8 @@ async def test_stage_bounds_candidates_and_characters_then_applies_threshold():
     provider = _FakeReranker(
         RerankResult(
             items=(
-                RerankItem(index=1, score=0.8),
-                RerankItem(index=0, score=0.4),
+                RerankItem(index=1, relevance_score=0.8),
+                RerankItem(index=0, relevance_score=0.4),
             ),
             attempts=1,
         )
@@ -119,6 +121,7 @@ async def test_stage_bounds_candidates_and_characters_then_applies_threshold():
     assert [item["chunk_id"] for item in documents] == ["c2"]
     assert documents[0]["rrf_rank"] == 2
     assert documents[0]["rerank_score"] == 0.8
+    assert documents[0]["text"] == "12345"
     assert meta["rerank_applied"] is True
     assert meta["rerank_threshold_applied"] is True
     assert meta["post_rerank_count"] == 2
@@ -163,18 +166,45 @@ async def test_provider_failure_preserves_recall_order_and_skips_threshold():
 
 
 @pytest.mark.asyncio
-async def test_invalid_provider_result_uses_typed_recall_fallback():
-    provider = _FakeReranker(RerankResult(items=(), attempts=1))
-    stage = RerankStage(provider, min_score=1.0)
+@pytest.mark.parametrize(
+    "results",
+    [
+        [],
+        [{"index": True, "relevance_score": 0.7}],
+        [{"index": 1.0, "relevance_score": 0.7}],
+        [{"index": -1, "relevance_score": 0.7}],
+        [{"index": 2, "relevance_score": 0.7}],
+        [{"index": 1, "relevance_score": "0.7"}],
+        [{"index": 1, "relevance_score": False}],
+        [{"index": 1, "relevance_score": 10**320}],
+        [{"index": 0, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.7}],
+    ],
+)
+async def test_invalid_wire_response_preserves_all_candidates_and_skips_threshold(
+    results,
+):
+    def factory(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"results": results})
+        )
+        return httpx.AsyncClient(**kwargs)
 
-    documents, meta = await stage.run_async(
-        "question",
-        [{"chunk_id": "c1", "text": "evidence", "score": 0.1}],
-        1,
+    provider = HttpxRerankerAdapter(
+        endpoint="https://rerank.example.test",
+        model="mock",
+        api_key="test",
+        client_factory=factory,
     )
+    stage = RerankStage(provider, candidate_limit=2, min_score=1.0)
+    original = [{"chunk_id": str(i), "text": str(i), "score": 0.1} for i in range(3)]
+    try:
+        documents, meta = await stage.run_async("question", original, 3)
+    finally:
+        await provider.aclose()
 
-    assert [item["chunk_id"] for item in documents] == ["c1"]
+    assert [d["chunk_id"] for d in documents] == ["0", "1", "2"]
     assert meta["rerank_error_code"] == "RERANK_INVALID_RESPONSE"
+    assert meta["rerank_attempts"] == 1
     assert meta["rerank_fallback_applied"] is True
     assert meta["rerank_threshold_applied"] is False
 
@@ -201,7 +231,7 @@ async def test_disabled_provider_is_an_explicit_skip_not_a_fallback():
 
 def test_sync_interface_uses_injected_long_lived_loop_bridge():
     provider = _FakeReranker(
-        RerankResult(items=(RerankItem(index=0, score=0.8),), attempts=1)
+        RerankResult(items=(RerankItem(index=0, relevance_score=0.8),), attempts=1)
     )
     bridge = ProviderLoopBridge(thread_name="rerank-stage-test-loop")
     stage = RerankStage(provider, loop_bridge=bridge)

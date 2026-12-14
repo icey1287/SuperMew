@@ -5,14 +5,9 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from backend.providers.core import (
-    ProviderCallContext,
-    ProviderCode,
-    ProviderError,
-    ProviderOperation,
-)
+from backend.providers.core import ProviderError
 from backend.providers.loop_bridge import ProviderLoopBridge
-from backend.providers.rerank import RerankResult, RerankerProvider
+from backend.providers.rerank import RerankerProvider
 
 
 CancellationProbe = Callable[[], bool]
@@ -20,7 +15,7 @@ RerankStageOutput = tuple[list[dict[str, Any]], dict[str, Any]]
 
 
 class RerankStage:
-    """RAG Module that owns payload bounds, fallback, threshold, and trace metadata."""
+    """合并完成后限制重排载荷、还原完整原文并按分数筛选。"""
 
     def __init__(
         self,
@@ -85,78 +80,57 @@ class RerankStage:
         ranked_documents = self._with_recall_rank(documents)
         meta = self._base_meta(candidate_count=len(ranked_documents))
 
-        if not ranked_documents:
-            meta.update(
-                {
-                    "rerank_skip_reason": "no_candidates",
-                    "post_rerank_count": 0,
-                    "post_threshold_count": 0,
-                }
+        if not ranked_documents or not self._provider.enabled:
+            meta["rerank_skip_reason"] = (
+                "disabled" if ranked_documents else "no_candidates"
             )
-            return [], meta
+            return self._recall(ranked_documents, top_k, meta)
 
-        if not self._provider.enabled:
-            fallback = ranked_documents[:top_k]
-            meta.update(
-                {
-                    "rerank_skip_reason": "disabled",
-                    "post_rerank_count": len(fallback),
-                    "post_threshold_count": len(fallback),
-                }
-            )
-            return fallback, meta
-
-        candidates, payload_documents, bounds_meta = self._bounded_candidates(
-            ranked_documents
-        )
-        meta.update(bounds_meta)
-        provider_top_n = min(top_k, len(candidates))
+        payload, bounds = self._bounded_candidates(ranked_documents)
+        meta.update(bounds)
         try:
             result = await self._provider.rerank(
                 query=query,
-                documents=payload_documents,
-                top_n=provider_top_n,
+                documents=payload,
+                top_n=min(top_k, len(payload)),
                 deadline=deadline,
                 cancellation=cancellation,
             )
-            reranked = self._materialize_result(
-                result, candidates, deadline, cancellation
-            )
         except ProviderError as exc:
-            fallback = ranked_documents[:top_k]
             meta.update(
-                {
-                    "rerank_error_code": self._provider_code(exc),
-                    "rerank_retryable": exc.retryable,
-                    "rerank_attempts": exc.attempts,
-                    "rerank_fallback_applied": True,
-                    "post_rerank_count": len(fallback),
-                    "post_threshold_count": len(fallback),
-                }
+                rerank_error_code=str(exc.code),
+                rerank_retryable=exc.retryable,
+                rerank_attempts=exc.attempts,
+                rerank_fallback_applied=True,
             )
-            return fallback, meta
+            return self._recall(ranked_documents, top_k, meta)
 
-        post_rerank_count = len(reranked)
-        thresholded = [
-            document
-            for document in reranked
-            if float(document["rerank_score"]) >= self._min_score
+        # 载荷只截短正文并保留候选前缀，索引始终对应未截断的原文。
+        selected = [
+            {**ranked_documents[item.index], "rerank_score": item.score}
+            for item in result.items
+            if item.score >= self._min_score
         ]
         meta.update(
-            {
-                "rerank_applied": True,
-                "rerank_attempts": result.attempts,
-                "rerank_threshold_applied": True,
-                "post_rerank_count": post_rerank_count,
-                "post_threshold_count": len(thresholded),
-            }
+            rerank_applied=True,
+            rerank_attempts=result.attempts,
+            rerank_threshold_applied=True,
+            post_rerank_count=len(result.items),
+            post_threshold_count=len(selected),
         )
-        return thresholded, meta
+        return selected, meta
+
+    @staticmethod
+    def _recall(
+        documents: list[dict[str, Any]], top_k: int, meta: dict[str, Any]
+    ) -> RerankStageOutput:
+        selected = documents[:top_k]
+        meta.update(post_rerank_count=len(selected), post_threshold_count=len(selected))
+        return selected, meta
 
     def _bounded_candidates(
         self, documents: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-        candidates: list[dict[str, Any]] = []
+    ) -> tuple[list[str], dict[str, Any]]:
         payload_documents: list[str] = []
         total_characters = 0
         truncated_documents = 0
@@ -166,71 +140,25 @@ class RerankStage:
                 break
             raw_text = document.get("text", "")
             text = "" if raw_text is None else str(raw_text)
-            bounded = text[: self._max_document_characters]
             remaining = self._max_total_characters - total_characters
-            bounded = bounded[:remaining]
+            bounded = text[: min(self._max_document_characters, remaining)]
             if bounded != text:
                 truncated_documents += 1
-            candidates.append(document)
             payload_documents.append(bounded)
             total_characters += len(bounded)
 
         return (
-            candidates,
             payload_documents,
             {
-                "rerank_candidate_count": len(candidates),
+                "rerank_candidate_count": len(payload_documents),
                 "rerank_candidate_limit": self._candidate_limit,
-                "rerank_candidate_limit_applied": len(candidates) < len(documents),
+                "rerank_candidate_limit_applied": len(payload_documents)
+                < len(documents),
                 "rerank_payload_characters": total_characters,
                 "rerank_document_character_limit": self._max_document_characters,
                 "rerank_total_character_limit": self._max_total_characters,
                 "rerank_truncated_document_count": truncated_documents,
             },
-        )
-
-    def _materialize_result(
-        self,
-        result: RerankResult,
-        candidates: list[dict[str, Any]],
-        deadline: float | None,
-        cancellation: CancellationProbe | None,
-    ) -> list[dict[str, Any]]:
-        if not result.items:
-            raise self._invalid_result(deadline, cancellation, result.attempts)
-        reranked: list[dict[str, Any]] = []
-        seen_indices: set[int] = set()
-        for item in result.items:
-            if (
-                isinstance(item.index, bool)
-                or not isinstance(item.index, int)
-                or not 0 <= item.index < len(candidates)
-                or item.index in seen_indices
-                or not math.isfinite(float(item.score))
-            ):
-                raise self._invalid_result(deadline, cancellation, result.attempts)
-            seen_indices.add(item.index)
-            document = dict(candidates[item.index])
-            document["rerank_score"] = float(item.score)
-            reranked.append(document)
-        return reranked
-
-    def _invalid_result(
-        self,
-        deadline: float | None,
-        cancellation: CancellationProbe | None,
-        attempts: int,
-    ) -> ProviderError:
-        return ProviderError(
-            ProviderCode.RERANK_INVALID_RESPONSE,
-            context=ProviderCallContext(
-                provider=self._provider.model or "reranker",
-                operation=ProviderOperation.RERANK,
-                deadline=deadline,
-                cancellation=cancellation,
-            ),
-            attempts=max(attempts, 1),
-            max_attempts=max(attempts, 1),
         )
 
     def _base_meta(self, *, candidate_count: int) -> dict[str, Any]:
@@ -261,10 +189,6 @@ class RerankStage:
                 raise TypeError("documents must contain only mappings")
             ranked.append({**document, "rrf_rank": index})
         return ranked
-
-    @staticmethod
-    def _provider_code(error: ProviderError) -> str:
-        return getattr(error.code, "value", str(error.code))
 
     @staticmethod
     def _validate_positive_int(name: str, value: int) -> None:

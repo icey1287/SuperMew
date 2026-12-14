@@ -5,10 +5,10 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from numbers import Real
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import httpx
+from pydantic import BaseModel, Field, FiniteFloat, ValidationError
 
 from backend.providers.core import (
     ProviderCallContext,
@@ -25,12 +25,40 @@ CancellationProbe = Callable[[], bool]
 AsyncClientFactory = Callable[..., httpx.AsyncClient]
 
 
-@dataclass(frozen=True, slots=True)
-class RerankItem:
-    """One validated provider score, referring to the submitted document index."""
+class RerankItem(BaseModel, strict=True, frozen=True):
+    """索引对应实际提交的候选，允许服务返回额外元数据。"""
 
-    index: int
-    score: float
+    index: int = Field(ge=0)
+    score: FiniteFloat = Field(alias="relevance_score")
+
+
+class _RerankResponse(BaseModel):
+    results: tuple[RerankItem, ...] = Field(min_length=1)
+
+    @classmethod
+    def parse(
+        cls,
+        response: httpx.Response,
+        *,
+        document_count: int,
+        top_n: int,
+        context: ProviderCallContext,
+    ) -> tuple[RerankItem, ...]:
+        try:
+            items = cls.model_validate_json(response.content, strict=True).results
+        except ValidationError:
+            raise ProviderError(
+                ProviderCode.RERANK_INVALID_RESPONSE, context=context
+            ) from None
+
+        indices = {item.index for item in items}
+        if (
+            len(items) > top_n
+            or len(indices) != len(items)
+            or max(indices) >= document_count
+        ):
+            raise ProviderError(ProviderCode.RERANK_INVALID_RESPONSE, context=context)
+        return items
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +278,7 @@ class HttpxRerankerAdapter:
                     timeout=httpx.Timeout(remaining),
                 )
                 response.raise_for_status()
-                return self._parse_response(
+                return _RerankResponse.parse(
                     response,
                     document_count=len(documents),
                     top_n=bounded_top_n,
@@ -333,51 +361,6 @@ class HttpxRerankerAdapter:
     def _assert_owner_loop(self) -> None:
         if asyncio.get_running_loop() is not self._owner_loop:
             raise RuntimeError("rerank adapter used from a non-owner event loop")
-
-    def _parse_response(
-        self,
-        response: httpx.Response,
-        *,
-        document_count: int,
-        top_n: int,
-        context: ProviderCallContext,
-    ) -> tuple[RerankItem, ...]:
-        try:
-            body: Any = response.json()
-        except Exception as exc:
-            raise self._invalid_response(context) from exc
-        if not isinstance(body, dict) or "results" not in body:
-            raise self._invalid_response(context)
-        results = body["results"]
-        if not isinstance(results, list) or not results or len(results) > top_n:
-            raise self._invalid_response(context)
-
-        parsed: list[RerankItem] = []
-        seen_indices: set[int] = set()
-        for item in results:
-            if not isinstance(item, dict):
-                raise self._invalid_response(context)
-            index = item.get("index")
-            score = item.get("relevance_score")
-            if (
-                isinstance(index, bool)
-                or not isinstance(index, int)
-                or not 0 <= index < document_count
-                or index in seen_indices
-            ):
-                raise self._invalid_response(context)
-            if isinstance(score, bool) or not isinstance(score, Real):
-                raise self._invalid_response(context)
-            parsed_score = float(score)
-            if not math.isfinite(parsed_score):
-                raise self._invalid_response(context)
-            seen_indices.add(index)
-            parsed.append(RerankItem(index=index, score=parsed_score))
-        return tuple(parsed)
-
-    @staticmethod
-    def _invalid_response(context: ProviderCallContext) -> ProviderError:
-        return ProviderError(ProviderCode.RERANK_INVALID_RESPONSE, context=context)
 
     async def _before_circuit_call(
         self,
@@ -480,15 +463,10 @@ class HttpxRerankerAdapter:
             raise ValueError(f"{name} must be positive and finite")
 
 
-# Short alias retained for callers that use the operation name rather than the role name.
-RerankProvider = RerankerProvider
-
-
 __all__ = [
     "DisabledRerankerAdapter",
     "HttpxRerankerAdapter",
     "RerankItem",
-    "RerankProvider",
     "RerankResult",
     "RerankerProvider",
 ]
