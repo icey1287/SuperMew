@@ -15,7 +15,8 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from functools import wraps
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -24,6 +25,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 
 from backend.tools.contracts import ToolResultV1, new_tool_failure, new_tool_success
 
@@ -265,7 +267,7 @@ class _RegisteredTool:
     descriptor: ToolDescriptor
     factory: ToolFactory
     exposure: ToolExposure
-    executor: ThreadPoolExecutor = field(compare=False, repr=False)
+    executor: ContextThreadPoolExecutor = field(compare=False, repr=False)
     gate: threading.BoundedSemaphore = field(compare=False, repr=False)
 
 
@@ -576,6 +578,12 @@ def _govern_base_tool(
         duration_ms = int((loop.time() - started) * 1000)
         return _validate_result(descriptor, result, duration_ms=duration_ms)
 
+    # ToolNode 通过原函数签名识别 ToolRuntime。对模型仍只暴露注册的 JSON Schema。
+    if isinstance(adapter, StructuredTool):
+        source = adapter.func or adapter.coroutine
+        if source is not None:
+            invoke = wraps(source)(invoke)
+            ainvoke = wraps(source)(ainvoke)
     return StructuredTool.from_function(
         func=invoke,
         coroutine=ainvoke,
@@ -656,7 +664,7 @@ class ToolRegistry:
                 descriptor=internal_descriptor,
                 factory=factory,
                 exposure=normalized_exposure,
-                executor=ThreadPoolExecutor(
+                executor=ContextThreadPoolExecutor(
                     max_workers=internal_descriptor.max_concurrency,
                     thread_name_prefix=f"tool-{internal_descriptor.name}",
                 ),

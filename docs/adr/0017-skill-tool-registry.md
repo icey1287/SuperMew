@@ -49,6 +49,8 @@ admin 明确确认，并把 names-only `approved_tools` 随创建请求提交；
 开始后的 approval interrupt。授权集合改变后必须重建该 Run 的 Runtime/ToolSession 才能改变
 可见性，不能原地扩权。完整决策矩阵见 ADR-0020。
 
+注册层保留工具签名，LangChain 的 ToolNode 在执行时注入 `ToolRuntime`，对模型只展示目录声明的参数。同步工具使用 `ContextThreadPoolExecutor` 继承本次图调用的上下文和进度输出通道。并发上限、超时和结果大小仍受同一份目录配置约束。
+
 所有经 Registry 绑定的工具统一向模型返回 `ToolResultV1`。领域 Adapter 的原始输出先
 按 descriptor output schema 校验，再封装为成功结果；timeout、非法输出和超限结果
 返回稳定失败结果。每个 descriptor 使用共享的有界 executor 实施进程级并发上限和

@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +7,11 @@ from types import SimpleNamespace
 import pytest
 from jsonschema.exceptions import SchemaError
 from langchain_core.tools import tool
+from langchain.tools import ToolRuntime
+from langchain_core.messages import AIMessage
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.prebuilt import ToolNode
+from langgraph.config import get_stream_writer
 
 from backend.tools.contracts import (
     TOOL_RESULT_V1_SCHEMA,
@@ -197,6 +203,54 @@ def test_binding_builds_request_owned_adapters_and_includes_hidden_tools():
     }
     assert all(item is request_one for item in calls[:2])
     assert all(item is request_two for item in calls[2:])
+
+
+async def test_governed_tool_receives_only_the_current_graph_runtime():
+    @tool
+    def lookup(query: str, runtime: ToolRuntime[dict]) -> dict:
+        """Read a value from this graph invocation."""
+        get_stream_writer()({"query": query})
+        runtime.stream_writer({"owner": runtime.context["owner"]})
+        return {"answer": runtime.context["owner"]}
+
+    registry = ToolRegistry()
+    registry.register(
+        _descriptor("lookup"), lambda _: lookup, exposure=ToolExposure.RESIDENT
+    )
+    session = registry.bind(object(), _access("lookup"))
+    (bound,) = session.tools
+    assert set(bound.args) == {"query"}
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([bound]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    compiled = graph.compile()
+
+    async def run(owner):
+        call = {
+            "name": "lookup",
+            "args": {"query": owner, "runtime": "forged"},
+            "id": owner,
+        }
+        parts = [
+            part
+            async for part in compiled.astream(
+                {"messages": [AIMessage(content="", tool_calls=[call])]},
+                context={"owner": owner},
+                stream_mode=["custom", "values"],
+                version="v2",
+            )
+        ]
+        assert [p["data"] for p in parts if p["type"] == "custom"] == [
+            {"query": owner},
+            {"owner": owner},
+        ]
+        response = parts[-1]["data"]["messages"][-1]
+        assert ToolResultV1.model_validate_json(response.content).data == {
+            "answer": owner
+        }
+
+    await asyncio.gather(run("alice"), run("bob"))
 
 
 def test_overrides_and_factory_results_must_match_registered_name():
