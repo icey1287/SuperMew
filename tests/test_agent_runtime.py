@@ -1034,7 +1034,7 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
                 observability_metadata={
-                    "statement_fingerprint": "a" * 64,
+                    "row_count": 3,
                     "tool_name": "sql_query",
                     "result_size": 12,
                 },
@@ -1063,7 +1063,7 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         trace = context.trace_events[-1]
         self.assertEqual(12, trace["result_size"])
         self.assertEqual(
-            {"statement_fingerprint": "a" * 64},
+            {"row_count": 3},
             trace["audit_metadata"],
         )
         self.assertEqual(

@@ -38,7 +38,6 @@ SQL_SCHEMA_METADATA_KEYS = frozenset(
 )
 SQL_QUERY_METADATA_KEYS = frozenset(
     {
-        "query_fingerprint",
         "row_count",
         "column_count",
         "result_bytes",

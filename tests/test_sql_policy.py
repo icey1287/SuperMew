@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 
 import pytest
 import sqlglot
@@ -18,15 +17,12 @@ from backend.sql_assistant import (
 )
 
 
-def _catalog(*, revision: str = "catalog-v1") -> SqlCatalog:
+def _catalog() -> SqlCatalog:
     return SqlCatalog(
-        database="analytics",
-        revision=revision,
         relations=(
             SqlCatalogRelation(
                 schema="public",
                 name="users",
-                owner="data_owner",
                 columns=(
                     SqlCatalogColumn("id", "bigint", nullable=False),
                     SqlCatalogColumn("name", "text"),
@@ -38,7 +34,6 @@ def _catalog(*, revision: str = "catalog-v1") -> SqlCatalog:
             SqlCatalogRelation(
                 schema="public",
                 name="orders",
-                owner="data_owner",
                 columns=(
                     SqlCatalogColumn("id", "bigint", nullable=False),
                     SqlCatalogColumn("user_id", "bigint", nullable=False),
@@ -50,7 +45,6 @@ def _catalog(*, revision: str = "catalog-v1") -> SqlCatalog:
                 schema="analytics",
                 name="daily_events",
                 kind=SqlRelationKind.VIEW,
-                owner="reporting_owner",
                 columns=(
                     SqlCatalogColumn("day", "date", nullable=False),
                     SqlCatalogColumn("event_count", "bigint", nullable=False),
@@ -176,7 +170,7 @@ def test_schema_qualified_custom_operator_cannot_bypass_function_policy():
     )
 
 
-def test_statement_and_shape_fingerprints_are_canonical_and_literal_aware():
+def test_sql_normalization_keeps_distinct_literals():
     compiler = _compiler()
     first = compiler.compile("select id from users where id = 1", _catalog())
     formatted = compiler.compile(
@@ -188,36 +182,16 @@ def test_statement_and_shape_fingerprints_are_canonical_and_literal_aware():
         _catalog(),
     )
 
-    assert first.statement_fingerprint == formatted.statement_fingerprint
-    assert first.statement_fingerprint != other_literal.statement_fingerprint
-    assert first.shape_fingerprint == other_literal.shape_fingerprint
-
-    literal_projection_a = compiler.compile("select 1", _catalog())
-    literal_projection_b = compiler.compile("select 999", _catalog())
-    assert (
-        literal_projection_a.shape_fingerprint == literal_projection_b.shape_fingerprint
+    assert first.executable_sql == formatted.executable_sql
+    assert first.executable_sql != other_literal.executable_sql
+    limited = _compiler(max_rows=50).compile(
+        "select id from users where id = 1", _catalog()
     )
-    for fingerprint in (
-        first.statement_fingerprint,
-        first.shape_fingerprint,
-        first.catalog_fingerprint,
-        first.policy_fingerprint,
-    ):
-        assert re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    assert limited.limit_applied == 51
+    assert limited.executable_sql != first.executable_sql
 
 
-def test_catalog_and_policy_fingerprints_pin_the_authorization_snapshot():
-    query = "select id from users"
-    first = _compiler().compile(query, _catalog(revision="v1"))
-    changed_catalog = _compiler().compile(query, _catalog(revision="v2"))
-    changed_policy = _compiler(max_rows=50).compile(query, _catalog(revision="v1"))
-
-    assert first.catalog_fingerprint != changed_catalog.catalog_fingerprint
-    assert first.policy_fingerprint != changed_policy.policy_fingerprint
-    assert first.statement_fingerprint != changed_policy.statement_fingerprint
-
-
-def test_compiled_query_repr_never_contains_sql_literals_or_statement_hash():
+def test_compiled_query_repr_never_contains_sql_literals():
     compiled = _compiler().compile(
         "select id from users where name = 'private-customer-name'",
         _catalog(),
@@ -227,7 +201,6 @@ def test_compiled_query_repr_never_contains_sql_literals_or_statement_hash():
     assert "private-customer-name" not in rendered
     assert compiled.normalized_sql not in rendered
     assert compiled.executable_sql not in rendered
-    assert compiled.statement_fingerprint not in rendered
 
 
 def test_sensitive_columns_are_marked_by_zero_based_top_level_projection_ordinal():

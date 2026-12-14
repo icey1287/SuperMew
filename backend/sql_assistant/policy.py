@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 import sqlglot
@@ -72,10 +71,6 @@ class _PreparedQuery:
     masked_ordinals: tuple[int, ...]
 
 
-def _sha256(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def _node_count(expression: exp.Expr) -> int:
     return sum(1 for _ in expression.walk())
 
@@ -138,27 +133,6 @@ def _function_name(function: exp.Func) -> str:
     return name
 
 
-def _shape_sql(expression: exp.Query) -> str:
-    shaped = expression.copy()
-    for alias in shaped.find_all(exp.Alias):
-        if alias.alias.startswith("_col_") or isinstance(
-            alias.this,
-            (exp.Boolean, exp.Literal),
-        ):
-            alias.set("alias", exp.to_identifier("_value_shape", quoted=True))
-
-    def redact(node: exp.Expr) -> exp.Expr:
-        if isinstance(node, exp.Boolean):
-            return exp.false()
-        if isinstance(node, exp.Literal):
-            if node.is_string:
-                return exp.Literal.string("__value__")
-            return exp.Literal.number(0)
-        return node
-
-    return shaped.transform(redact).sql(dialect=_DIALECT, pretty=False)
-
-
 class SqlPolicyCompiler:
     """Deep read-only SQL Module shared by tools and PostgreSQL Adapters."""
 
@@ -210,10 +184,6 @@ class SqlPolicyCompiler:
             masked_ordinals=second.masked_ordinals,
             max_rows=self.policy.max_rows,
             limit_applied=limit_applied,
-            statement_fingerprint=_sha256(executable_sql),
-            shape_fingerprint=_sha256(_shape_sql(second.expression)),
-            catalog_fingerprint=catalog.fingerprint,
-            policy_fingerprint=self.policy.fingerprint,
         )
 
     def _parse_user_query(self, query: str) -> exp.Query:

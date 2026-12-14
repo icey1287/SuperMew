@@ -26,13 +26,10 @@ async def ready() -> JSONResponse:
     runtime = capability_control_service.active_runtime
     sql_enabled = runtime is not None and runtime.settings.sql_assistant.enabled
     sql_ready = False
-    sql_catalog_hash = None
     if sql_enabled:
         try:
             if runtime is not None and runtime.sql_runtime is not None:
-                sql_snapshot = runtime.sql_runtime.readiness()
-                sql_ready = bool(sql_snapshot.ready)
-                sql_catalog_hash = sql_snapshot.catalog_hash
+                sql_ready = bool(runtime.sql_runtime.readiness().ready)
         except Exception:
             sql_ready = False
     web_enabled = runtime is not None and runtime.settings.web_research.enabled
@@ -100,7 +97,6 @@ async def ready() -> JSONResponse:
             "sql_assistant": {
                 "enabled": sql_enabled,
                 "ready": sql_ready,
-                "catalog_hash": sql_catalog_hash,
             },
             "web_research": {
                 "enabled": web_enabled,

@@ -182,12 +182,10 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
             (
                 SimpleNamespace(
                     ready=False,
-                    catalog_hash=None,
                     database={"role": "must-not-escape"},
                 ),
                 SimpleNamespace(
                     ready=True,
-                    catalog_hash="b" * 64,
                     database={"dsn": "must-not-escape"},
                 ),
             )
@@ -215,7 +213,6 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "enabled": True,
                 "ready": True,
-                "catalog_hash": "b" * 64,
             },
             payload["sql_assistant"],
         )

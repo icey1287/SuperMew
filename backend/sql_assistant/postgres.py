@@ -10,7 +10,6 @@ decision by itself.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import math
 import threading
@@ -110,7 +109,6 @@ class SqlQueryResult:
     result_bytes: int
     estimate: SqlPlanEstimate
     masked_column_count: int
-    query_fingerprint: str
     limit_applied: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -124,7 +122,6 @@ class SqlQueryResult:
     @property
     def observability_metadata(self) -> dict[str, Any]:
         return {
-            "query_fingerprint": self.query_fingerprint,
             "row_count": self.row_count,
             "column_count": len(self.columns),
             "result_bytes": self.result_bytes,
@@ -459,23 +456,17 @@ class PostgresSqlAssistantAdapter:
                     deadline_at=deadline_at,
                     cancellation_probe=cancellation_probe,
                 ):
-                    database_name = self._database_name(cursor)
                     relations = self._load_relation_records(cursor)
                     catalog_relations = self._load_catalog_relations(
                         cursor,
                         relations,
                     )
-                    revision = self._catalog_revision(catalog_relations)
                 if state.reason is not None:
                     _raise(
                         state.reason,
                         retryable=(state.reason is SqlAssistantErrorCode.QUERY_TIMEOUT),
                     )
-                return SqlCatalog(
-                    relations=tuple(catalog_relations),
-                    database=database_name,
-                    revision=revision,
-                )
+                return SqlCatalog(relations=tuple(catalog_relations))
         except SqlAssistantError:
             raise
         except PoolTimeout:
@@ -758,14 +749,6 @@ class PostgresSqlAssistantAdapter:
         if any(row[0] in expected_schemas and not bool(row[1]) for row in schema_rows):
             _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
 
-    @staticmethod
-    def _database_name(cursor: Any) -> str:
-        cursor.execute("SELECT current_database()")
-        row = cursor.fetchone()
-        if not row or not isinstance(row[0], str) or not row[0]:
-            _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
-        return row[0]
-
     def _is_allowed_relation(self, schema: str, name: str) -> bool:
         qualified = f"{schema}.{name}"
         return any(
@@ -940,7 +923,6 @@ class PostgresSqlAssistantAdapter:
                     name=record.name,
                     columns=tuple(columns),
                     kind=_ALLOWED_RELKINDS[record.relkind],
-                    owner=record.owner,
                 )
             )
         return catalog_relations
@@ -952,28 +934,6 @@ class PostgresSqlAssistantAdapter:
         # only PostgreSQL's built-in base (including built-in array) types.
         if namespace != "pg_catalog" or type_kind != "b":
             _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
-
-    @staticmethod
-    def _catalog_revision(relations: Sequence[SqlCatalogRelation]) -> str:
-        projection = [
-            {
-                "schema": relation.schema,
-                "name": relation.name,
-                "kind": relation.kind,
-                "owner": relation.owner,
-                "columns": [
-                    {
-                        "name": column.name,
-                        "data_type": column.data_type,
-                        "nullable": column.nullable,
-                        "sensitive": column.sensitive,
-                    }
-                    for column in relation.columns
-                ],
-            }
-            for relation in relations
-        ]
-        return hashlib.sha256(_json_bytes(projection)).hexdigest()
 
     @staticmethod
     def _compiled_relations(compiled: CompiledSqlQuery) -> tuple[str, ...]:
@@ -1105,7 +1065,6 @@ class PostgresSqlAssistantAdapter:
                 result_bytes=result_bytes,
                 estimate=estimate,
                 masked_column_count=len(masked_ordinals),
-                query_fingerprint=compiled.shape_fingerprint,
                 limit_applied=compiled.limit_applied,
             )
 

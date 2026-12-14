@@ -98,7 +98,7 @@ class FakeRuntime:
                                 },
                             ],
                             "audit_metadata": {
-                                "statement_fingerprint": "a" * 64,
+                                "row_count": 3,
                             },
                             "guardrail_audit": {
                                 "decision": "ALLOW",
@@ -975,7 +975,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(audit.success)
             self.assertNotIn("先调用工具", str(audit.metadata_json))
             self.assertEqual(
-                {"statement_fingerprint": "a" * 64},
+                {"row_count": 3},
                 audit.metadata_json["tool_observability"],
             )
         tool_event = next(

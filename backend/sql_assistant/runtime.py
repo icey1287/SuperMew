@@ -71,7 +71,6 @@ class SqlAssistantReadiness:
     ready: bool
     catalog_cached: bool
     catalog_age_seconds: float | None
-    catalog_hash: str | None
     database: Mapping[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
@@ -82,7 +81,6 @@ class SqlAssistantReadiness:
             "ready": self.ready,
             "catalog_cached": self.catalog_cached,
             "catalog_age_seconds": self.catalog_age_seconds,
-            "catalog_hash": self.catalog_hash,
             "database": dict(self.database),
         }
 
@@ -192,9 +190,6 @@ class SqlAssistantRuntime:
             ),
             catalog_cached=snapshot is not None,
             catalog_age_seconds=catalog_age,
-            catalog_hash=(
-                snapshot.catalog.fingerprint if snapshot is not None else None
-            ),
             database=database,
         )
 

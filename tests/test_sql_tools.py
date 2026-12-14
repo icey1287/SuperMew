@@ -51,7 +51,6 @@ def test_catalog_registers_sql_tools_as_admin_only_deferred_adapters():
     )
     assert registry.descriptor("sql_query").observability_metadata_keys == frozenset(
         {
-            "query_fingerprint",
             "row_count",
             "column_count",
             "result_bytes",
@@ -102,7 +101,6 @@ def test_sql_query_adapter_passes_run_deadline_and_cancellation():
                 "rows": [[3]],
                 "row_count": 1,
                 "observability_metadata": {
-                    "query_fingerprint": "sha256:query",
                     "row_count": 1,
                     "column_count": 1,
                     "result_bytes": 32,
@@ -137,7 +135,7 @@ def test_sql_query_adapter_passes_run_deadline_and_cancellation():
 
     assert result.success is True
     assert result.data["rows"] == [[3]]
-    assert result.observability_metadata["query_fingerprint"] == "sha256:query"
+    assert result.observability_metadata["row_count"] == 1
     assert "raw_sql" not in result.observability_metadata
     assert calls == [
         {

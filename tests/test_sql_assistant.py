@@ -45,13 +45,10 @@ def _settings(**overrides: Any) -> SqlAssistantSettings:
 
 def _catalog() -> SqlCatalog:
     return SqlCatalog(
-        database="analytics",
-        revision="catalog-v1",
         relations=(
             SqlCatalogRelation(
                 schema="public",
                 name="accounts",
-                owner="analytics_owner",
                 columns=(
                     SqlCatalogColumn(
                         name="id",
@@ -105,7 +102,6 @@ class _FakeAdapter:
                 estimated_bytes=40,
             ),
             masked_column_count=1,
-            query_fingerprint=compiled.shape_fingerprint,
             limit_applied=compiled.limit_applied,
         )
 
@@ -189,7 +185,7 @@ def test_catalog_cache_refreshes_after_ttl() -> None:
     assert adapter.catalog_calls == 2
 
 
-def test_audit_fingerprint_redacts_literals_but_preserves_query_shape() -> None:
+def test_audit_only_includes_execution_statistics() -> None:
     adapter = _FakeAdapter(_catalog())
     runtime = SqlAssistantRuntime(
         settings=_settings(),
@@ -201,23 +197,21 @@ def test_audit_fingerprint_redacts_literals_but_preserves_query_shape() -> None:
         deadline_at=None,
         cancellation_probe=None,
     )
-    first_statement_fingerprint = adapter.compiled.statement_fingerprint
+    first_sql = adapter.compiled.executable_sql
     second = runtime.query(
         "SELECT id, email FROM accounts WHERE id = 987654",
         deadline_at=None,
         cancellation_probe=None,
     )
 
-    assert (
-        first["observability_metadata"]["query_fingerprint"]
-        == second["observability_metadata"]["query_fingerprint"]
-    )
-    assert first_statement_fingerprint != adapter.compiled.statement_fingerprint
+    assert first_sql != adapter.compiled.executable_sql
+    for response in (first, second):
+        assert response["observability_metadata"]["row_count"] == response["row_count"]
     assert "1001" not in str(first["observability_metadata"])
     assert "987654" not in str(second["observability_metadata"])
 
 
-def test_readiness_exposes_catalog_hash_without_database_identity() -> None:
+def test_readiness_exposes_cache_status_without_database_identity() -> None:
     adapter = _FakeAdapter(_catalog())
     runtime = SqlAssistantRuntime(
         settings=_settings(),
@@ -230,9 +224,9 @@ def test_readiness_exposes_catalog_hash_without_database_identity() -> None:
 
     assert before.enabled is True
     assert before.ready is False
-    assert before.catalog_hash is None
+    assert not before.catalog_cached
     assert after.ready is True
-    assert after.catalog_hash == _catalog().fingerprint
+    assert after.catalog_cached
     assert "dsn" not in str(after.to_dict()).lower()
     assert "sql_reader" not in str(after.to_dict())
     assert "private" not in str(after.to_dict())
@@ -249,7 +243,7 @@ def test_disabled_readiness_is_safe_without_starting_pool() -> None:
 
     assert snapshot.enabled is False
     assert snapshot.ready is False
-    assert snapshot.catalog_hash is None
+    assert not snapshot.catalog_cached
     assert adapter.start_calls == 0
 
 
@@ -323,7 +317,6 @@ def test_query_result_repr_does_not_expose_rows() -> None:
             estimated_bytes=42,
         ),
         masked_column_count=0,
-        query_fingerprint="a" * 64,
         limit_applied=3,
     )
 
