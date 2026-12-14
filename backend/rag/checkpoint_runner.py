@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from uuid import uuid4
@@ -547,41 +548,14 @@ class CheckpointedRagRunner:
             )
         return RagRunOutcome(result=result, fencing_token=fencing_token, pause=pause)
 
-    def resume(
-        self,
-        *,
-        username: str,
-        run_id: str,
-        hitl_token: str,
-        answer: str,
-        idempotency_key: str,
-        context: RunRequestContext,
-        worker_id: str,
-        preflight: ResumeAccessValidator,
-    ) -> RagRunOutcome:
-        consumed = self.checkpoints.consume_resume(
-            username=username,
-            run_id=run_id,
-            hitl_token=hitl_token,
-            answer=answer,
-            idempotency_key=idempotency_key,
-            worker_id=worker_id,
-            preflight=preflight,
-        )
-        return self.resume_consumed(
-            run_id=run_id,
-            consumed=consumed,
-            context=context,
-            worker_id=worker_id,
-        )
-
-    def resume_consumed(
+    async def resume_consumed(
         self,
         *,
         run_id: str,
         consumed: ConsumedResume,
         context: RunRequestContext,
         worker_id: str,
+        on_progress: Callable[[dict], Awaitable[None]],
     ) -> RagRunOutcome:
         from backend.rag.pipeline import resume_rag_state
 
@@ -599,8 +573,14 @@ class CheckpointedRagRunner:
                 result=restore_resume_result(state) if "docs" in state else state,
                 fencing_token=consumed.fencing_token,
             )
-        result = resume_rag_state(state, consumed.answer, context)
-        return self.record_result(
+        result = await resume_rag_state(
+            state,
+            consumed.answer,
+            context,
+            on_progress=on_progress,
+        )
+        return await asyncio.to_thread(
+            self.record_result,
             result=result,
             run_id=run_id,
             worker_id=worker_id,

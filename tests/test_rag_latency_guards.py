@@ -182,7 +182,7 @@ class RagLatencyGuardTests(unittest.TestCase):
         self.assertEqual("hybrid", result["meta"]["retrieval_mode"])
 
     def test_rewrite_single_choice_uses_one_model_call(self):
-        ctx = RunRequestContext.for_sync(
+        ctx = RunRequestContext.create(
             user_id="u", thread_id="t", model_snapshot=TEST_MODEL_SNAPSHOT
         )
         self.addCleanup(ctx.close)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -284,7 +283,6 @@ class AgentRuntimeFactory:
         pinned_skill_source: str | None = None,
         routed_skill: str | None = None,
         on_skill_activate: Callable[[ActivatedSkill], None] | None = None,
-        trace_queue: asyncio.Queue | None = None,
         model_snapshot: ModelCatalogSnapshot,
     ) -> AgentRuntime:
         budget = self.budget()
@@ -326,8 +324,6 @@ class AgentRuntimeFactory:
             guardrail=self.guardrail_factory(self.guardrail_policy),
             budget=budget,
             deadline_at=time.monotonic() + remaining,
-            trace_queue=trace_queue,
-            trace_loop=asyncio.get_running_loop() if trace_queue is not None else None,
         )
         request_context.configure_provider_runtime(deadline_at=context.deadline_at)
 

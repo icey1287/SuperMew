@@ -18,7 +18,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from pydantic import Field
@@ -115,7 +115,7 @@ def _context(
     thread_id="thread-1",
     run_id="run-1",
 ):
-    request_context = RunRequestContext.for_sync(user_id=user_id, thread_id=thread_id)
+    request_context = RunRequestContext.create(user_id=user_id, thread_id=thread_id)
     resolved_allowed = frozenset(allowed_tools or ())
 
     class RuntimeTestToolSession:
@@ -1124,7 +1124,7 @@ class AgentRuntimeFactoryTests(unittest.TestCase):
             models=models,
             agent_builder=build_agent,
         )
-        request_context = RunRequestContext.for_sync(
+        request_context = RunRequestContext.create(
             user_id="alice", thread_id="thread-1"
         )
         try:
@@ -1152,15 +1152,31 @@ class AgentRuntimeFactoryTests(unittest.TestCase):
         )
 
 
+def _message_part(content, *, ns=(), node="model"):
+    return {
+        "type": "messages",
+        "ns": ns,
+        "data": (AIMessageChunk(content=content), {"langgraph_node": node}),
+    }
+
+
+def _value_part(content, *, ns=()):
+    return {
+        "type": "values",
+        "ns": ns,
+        "data": {"messages": [AIMessage(content=content)]},
+    }
+
+
 class FakeCompiledAgent:
     def __init__(self):
         self.invocations = []
 
-    async def astream(self, payload, *, stream_mode, config, context):
+    async def astream(self, payload, *, stream_mode, config, context, **kwargs):
         self.invocations.append((payload, config, context))
         for chunk in ("stream ", "answer"):
-            yield "messages", (AIMessageChunk(content=chunk), {})
-        yield "values", {"messages": [AIMessage(content="stream answer")]}
+            yield _message_part(chunk)
+        yield _value_part("stream answer")
 
 
 class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -1182,10 +1198,59 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(32, agent.invocations[0][1]["recursion_limit"])
         self.assertIs(context, agent.invocations[0][2])
 
+    async def test_stream_forwards_nested_steps_but_only_outer_model_can_answer(self):
+        class NestedAgent(FakeCompiledAgent):
+            async def astream(
+                self, payload, *, stream_mode, version, subgraphs, **kwargs
+            ):
+                assert version == "v2"
+                assert subgraphs
+                assert set(stream_mode) == {"messages", "values", "custom"}
+                yield {
+                    "type": "custom",
+                    "ns": ("tools:a",),
+                    "data": {"type": "rag_step", "step": {"group": "sub 1"}},
+                }
+                yield _message_part("grader private", ns=("tools:a",))
+                yield _message_part("other private", node="tools")
+                yield _message_part("outer")
+                yield _value_part("outer")
+                yield _value_part("planner private", ns=("tools:a",))
+
+        request_context, context = _context()
+        self.addCleanup(request_context.close)
+        runtime = AgentRuntime(agent=NestedAgent(), context=context)
+        events = [
+            event async for event in runtime.astream(AgentRuntimeInput([], "hello"))
+        ]
+        self.assertEqual(["custom", "content", "completed"], [e.type for e in events])
+        self.assertEqual("sub 1", events[0].data["step"]["group"])
+        self.assertEqual("outer", events[1].content)
+        self.assertEqual("outer", events[-1].result.content)
+
+    async def test_closing_early_closes_the_underlying_graph_before_returning(self):
+        closed = asyncio.Event()
+
+        class LongAgent(FakeCompiledAgent):
+            async def astream(self, payload, **kwargs):
+                try:
+                    yield _message_part("first")
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+        request_context, context = _context()
+        self.addCleanup(request_context.close)
+        runtime = AgentRuntime(agent=LongAgent(), context=context)
+        stream = runtime.astream(AgentRuntimeInput([], "answer"))
+        self.assertEqual("first", (await anext(stream)).content)
+        await stream.aclose()
+        self.assertTrue(closed.is_set())
+
     async def test_stream_delta_without_final_state_cannot_complete(self):
         class InterruptedAgent(FakeCompiledAgent):
             async def astream(self, payload, **kwargs):
-                yield "messages", (AIMessageChunk(content="partial"), {})
+                yield _message_part("partial")
 
         request_context, context = _context()
         self.addCleanup(request_context.close)
@@ -1199,8 +1264,8 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_pending_checkpoint_needs_no_final_answer(self):
         class PausedAgent(FakeCompiledAgent):
             async def astream(self, payload, **kwargs):
-                yield "messages", (AIMessageChunk(content="internal"), {})
-                yield "values", {"messages": [AIMessage(content="internal")]}
+                yield _message_part("internal")
+                yield _value_part("internal")
 
         request_context, context = _context()
         self.addCleanup(request_context.close)
@@ -1220,20 +1285,14 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         rendered_content = f"Verified claim [S1](<{evidence.url}>)."
 
         class WebCompiledAgent(FakeCompiledAgent):
-            async def astream(self, payload, *, stream_mode, config, context):
+            async def astream(self, payload, *, stream_mode, config, context, **kwargs):
                 self.invocations.append((payload, config, context))
                 context.request_context.record_web_search_result(
                     result,
                     query="architecture",
                 )
-                yield (
-                    "messages",
-                    (
-                        AIMessageChunk(content="leaked https://untrusted.example"),
-                        {},
-                    ),
-                )
-                yield "values", {"messages": [AIMessage(content=rendered_content)]}
+                yield _message_part("leaked https://untrusted.example")
+                yield _value_part(rendered_content)
 
         request_context, context = _context()
         runtime = AgentRuntime(agent=WebCompiledAgent(), context=context)
@@ -1385,10 +1444,21 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
                             history=[], user_text="Summarize available evidence"
                         )
                         try:
-                            result = await stream_result(runtime, request)
+                            events = [event async for event in runtime.astream(request)]
                         finally:
                             request_context.close()
+                result = events[-1].result
                 self.assertEqual("Summary from existing evidence", result.content)
+                self.assertEqual(
+                    result.content, "".join(event.content for event in events)
+                )
+                stages = [
+                    e.data["trace"]["stage"]
+                    for e in events
+                    if e.type == "custom" and e.data["type"] == "trace"
+                ]
+                self.assertEqual(limit - 1, stages.count("tool.started"))
+                self.assertEqual(limit - 1, stages.count("tool.completed"))
                 self.assertEqual(limit, len(requests))
                 self.assertEqual(list(range(1, limit)), tool_calls)
                 self.assertEqual("none", requests[-1].get("tool_choice"))
@@ -1804,6 +1874,67 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(["allowed"], model.bound_tool_names)
         self.assertIn("tool.denied", [item["stage"] for item in context.trace_events])
 
+    async def test_stream_error_keeps_the_delta_and_failure_trace_without_retry(self):
+        class FailingModel(ScriptedChatModel):
+            async def _astream(self, messages, **kwargs):
+                self.response_index += 1
+                yield ChatGenerationChunk(message=AIMessageChunk(content="已有片段"))
+                raise TimeoutError("private provider detail")
+
+        model = FailingModel(responses=[])
+        request_context, context, runtime = self._runtime(model, [])
+        self.addCleanup(request_context.close)
+        events = []
+        with self.assertRaises(ProviderError):
+            async for event in runtime.astream(AgentRuntimeInput([], "answer")):
+                events.append(event)
+        self.assertEqual(1, model.response_index)
+        self.assertEqual(
+            ["已有片段"], [e.content for e in events if e.type == "content"]
+        )
+        failures = [
+            e.data["trace"]
+            for e in events
+            if e.type == "custom" and e.data["trace"]["stage"] == "model.failed"
+        ]
+        self.assertEqual(1, len(failures))
+        self.assertNotIn("private provider detail", repr(events))
+        self.assertIsNone(context.stream_writer)
+
+    async def test_cancel_stops_the_stream_while_the_model_is_still_generating(self):
+        first = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class PausedModel(ScriptedChatModel):
+            async def _astream(self, messages, **kwargs):
+                try:
+                    yield ChatGenerationChunk(message=AIMessageChunk(content="首字"))
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+
+        request_context, context, runtime = self._runtime(PausedModel(responses=[]), [])
+        self.addCleanup(request_context.close)
+        events = []
+
+        async def consume():
+            async for event in runtime.astream(AgentRuntimeInput([], "answer")):
+                events.append(event)
+                if event.type == "content":
+                    first.set()
+
+        task = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(first.wait(), timeout=3)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        self.assertEqual(["首字"], [e.content for e in events if e.type == "content"])
+        self.assertFalse(any(e.type == "completed" for e in events))
+        self.assertIsNone(context.stream_writer)
+
     async def test_stream_fails_when_model_limit_is_exceeded(self):
         calls = []
 
@@ -1844,7 +1975,7 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             request_context.close()
 
-        self.assertEqual([], events)
+        self.assertFalse(any(event.type != "custom" for event in events))
         self.assertEqual(1, exceeded.exception.run_count)
         self.assertEqual(1, exceeded.exception.run_limit)
         self.assertEqual([], calls)
@@ -1863,7 +1994,7 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         class SlowAgent(FakeCompiledAgent):
             async def astream(self, payload, **kwargs):
                 await asyncio.sleep(0.1)
-                yield "values", {"messages": [AIMessage(content="late")]}
+                yield _value_part("late")
 
         request_context, context = _context()
         context.deadline_at = asyncio.get_running_loop().time() + 0.02
@@ -1881,7 +2012,7 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_model_timeout_keeps_model_timeout_code(self):
         class TimeoutAgent(FakeCompiledAgent):
             async def astream(self, payload, **kwargs):
-                yield "values", {"messages": []}
+                yield _value_part("")
                 raise TimeoutError("secret provider timeout")
 
         request_context, context = _context()

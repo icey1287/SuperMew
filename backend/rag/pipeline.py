@@ -1,3 +1,5 @@
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from typing import Annotated, Literal, TypedDict, List, Optional
 import logging
 import operator
@@ -153,27 +155,46 @@ def _pack_grader_docs(docs: List[dict]) -> EvidencePack:
 
 
 def _emit(
-    ctx: RunRequestContext, state: RAGState, icon: str, label: str, detail: str = ""
+    runtime: Runtime[RunRequestContext],
+    state: RAGState,
+    icon: str,
+    label: str,
+    detail: str = "",
 ) -> None:
-    ctx.emit_rag_step(
-        icon,
-        label,
-        detail,
-        group=state.get("rag_step_group"),
-        group_label=state.get("rag_step_group_label"),
+    step = {
+        "icon": icon,
+        "label": label,
+        "detail": detail,
+        **runtime.context.rag_step_timing(),
+    }
+    if group := state.get("rag_step_group"):
+        step["group"] = group
+    if group_label := state.get("rag_step_group_label"):
+        step["group_label"] = group_label
+    runtime.stream_writer({"type": "rag_step", "step": step})
+
+
+def _warn(
+    runtime: Runtime[RunRequestContext],
+    *,
+    code: str,
+    stage: str,
+    retryable: bool,
+    fallback_applied: bool,
+    attempts: int,
+) -> None:
+    runtime.stream_writer(
+        {
+            "type": "rag_warning",
+            "warning": {
+                "code": code,
+                "stage": stage,
+                "retryable": retryable,
+                "fallback_applied": fallback_applied,
+                "attempts": max(attempts, 0),
+            },
+        }
     )
-
-
-def _emit_retrieval_warnings(ctx: RunRequestContext, meta: dict) -> None:
-    rerank_code = meta.get("rerank_error_code")
-    if rerank_code:
-        ctx.emit_rag_warning(
-            code=str(rerank_code),
-            stage="rerank",
-            retryable=bool(meta.get("rerank_retryable")),
-            fallback_applied=bool(meta.get("rerank_fallback_applied")),
-            attempts=int(meta.get("rerank_attempts") or 0),
-        )
 
 
 def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> float:
@@ -185,7 +206,10 @@ def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> fl
     )
 
 
-def _retrieve(ctx: RunRequestContext, query: str) -> tuple[list[dict], dict]:
+def _retrieve(
+    runtime: Runtime[RunRequestContext], query: str
+) -> tuple[list[dict], dict]:
+    ctx = runtime.context
     deadline, cancellation = ctx.provider_runtime()
     tenant_id = ctx.require_tenant_id()
     retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
@@ -204,7 +228,15 @@ def _retrieve(ctx: RunRequestContext, query: str) -> tuple[list[dict], dict]:
         cancellation=cancellation,
     )
     meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(ctx, meta)
+    if rerank_code := meta.get("rerank_error_code"):
+        _warn(
+            runtime,
+            code=str(rerank_code),
+            stage="rerank",
+            retryable=bool(meta.get("rerank_retryable")),
+            fallback_applied=bool(meta.get("rerank_fallback_applied")),
+            attempts=int(meta.get("rerank_attempts") or 0),
+        )
     return retrieved.get("docs", []), meta
 
 
@@ -274,29 +306,28 @@ def _initial_state(
 
 def retrieve_question(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
     """初次提问和补充问题共用召回流程，各轮原文保留在独立的 trace 字段中。"""
-    ctx = runtime.context
     after_hitl = bool(state.get("hitl_answers"))
     query = state["question"]
     if after_hitl:
         _emit(
-            ctx,
+            runtime,
             state,
             "🔎",
             "使用 HITL 补充进行针对性检索",
             "跳过复杂度判断与子问题分解",
         )
     else:
-        _emit(ctx, state, "🔍", "正在检索知识库...", "初始检索")
-    docs, meta = _retrieve(ctx, query)
+        _emit(runtime, state, "🔍", "正在检索知识库...", "初始检索")
+    docs, meta = _retrieve(runtime, query)
     _emit(
-        ctx,
+        runtime,
         state,
         "🧱",
         "HITL 三级分块检索" if after_hitl else "三级分块检索",
         f"叶子层 L{meta.get('leaf_retrieve_level', 3)} 召回，候选 {meta.get('candidate_k', 0)}",
     )
     _emit(
-        ctx,
+        runtime,
         state,
         "🧩",
         "Auto-merging 合并",
@@ -307,14 +338,14 @@ def retrieve_question(state: RAGState, runtime: Runtime[RunRequestContext]) -> R
         ),
     )
     _emit(
-        ctx,
+        runtime,
         state,
         "✅",
         f"{'HITL 针对性' if after_hitl else ''}检索完成，找到 {len(docs)} 个片段",
         f"模式: {meta.get('retrieval_mode', 'hybrid')}",
     )
     if not docs and not after_hitl:
-        _emit(ctx, state, "⚠️", "无可用片段，将进入证据评分短路判断")
+        _emit(runtime, state, "⚠️", "无可用片段，将进入证据评分短路判断")
 
     trace = {
         **(state.get("rag_trace") or {}),
@@ -446,7 +477,7 @@ def _grade_update(grade: EvidenceGrade, route: str) -> dict:
 
 
 def _fast_evidence_grade(
-    ctx: RunRequestContext,
+    runtime: Runtime[RunRequestContext],
     state: RAGState,
     grader,
     evidence: EvidencePack,
@@ -468,7 +499,7 @@ def _fast_evidence_grade(
     ):
         return None
 
-    run_deadline, cancellation = ctx.provider_runtime()
+    run_deadline, cancellation = runtime.context.provider_runtime()
     deadline = _provider_deadline(run_deadline, min(1.0, timeout_seconds))
     context = ProviderCallContext(
         provider=model,
@@ -490,7 +521,8 @@ def _fast_evidence_grade(
         )
     except ProviderError as exc:
         logger.warning("System One 调用失败，交给 Grader，原因 %s", exc.code)
-        ctx.emit_rag_warning(
+        _warn(
+            runtime,
             code=str(exc.code),
             stage="system_one",
             retryable=exc.retryable,
@@ -514,7 +546,7 @@ def grade_documents_node(
     state: RAGState, runtime: Runtime[RunRequestContext]
 ) -> RAGState:
     ctx = runtime.context
-    _emit(ctx, state, "📊", "正在评估证据质量...")
+    _emit(runtime, state, "📊", "正在评估证据质量...")
     docs = state.get("docs") or []
     grader_evidence = None
     if not docs:
@@ -524,7 +556,7 @@ def grade_documents_node(
         question = state["question"]
         grader_evidence = _pack_grader_docs(docs)
         grade = _fast_evidence_grade(
-            ctx, state, grader, grader_evidence, spec.timeout_seconds
+            runtime, state, grader, grader_evidence, spec.timeout_seconds
         )
         if grade is None:
             prompt = EVIDENCE_GRADE_PROMPT.format(
@@ -533,7 +565,7 @@ def grade_documents_node(
             )
             grade = _invoke_structured_model(ctx, grader, spec, EvidenceGrade, prompt)
         else:
-            _emit(ctx, state, "⚡", "System One 已确认问题明确且证据充分")
+            _emit(runtime, state, "⚡", "System One 已确认问题明确且证据充分")
 
     route = _resolve_route(grade, state)
     grade_update = _grade_update(grade, route)
@@ -555,11 +587,15 @@ def grade_documents_node(
     if route == "answer":
         if grade.answerability == "partial":
             _emit(
-                ctx, state, "🟡", "保留部分相关证据", f"置信度: {grade.confidence:.2f}"
+                runtime,
+                state,
+                "🟡",
+                "保留部分相关证据",
+                f"置信度: {grade.confidence:.2f}",
             )
         else:
             _emit(
-                ctx,
+                runtime,
                 state,
                 "✅",
                 "证据足够，返回检索片段",
@@ -567,17 +603,21 @@ def grade_documents_node(
             )
     elif route == "rewrite":
         _emit(
-            ctx,
+            runtime,
             state,
             "⚠️",
             "证据不足，将改写查询一次",
             f"置信度: {grade.confidence:.2f}",
         )
     elif route in ("clarify", "scope_select"):
-        _emit(ctx, state, "❓", "需要用户补充信息", grade_update["hitl_prompt"])
+        _emit(runtime, state, "❓", "需要用户补充信息", grade_update["hitl_prompt"])
     else:
         _emit(
-            ctx, state, "⛔", "知识库中未找到可用证据", grade.reason or "no_knowledge"
+            runtime,
+            state,
+            "⛔",
+            "知识库中未找到可用证据",
+            grade.reason or "no_knowledge",
         )
 
     update = {**grade_update, "rag_trace": rag_trace}
@@ -656,7 +696,7 @@ def rewrite_question_node(
 ) -> RAGState:
     ctx = runtime.context
     question = state["question"]
-    _emit(ctx, state, "✏️", "正在重写查询...")
+    _emit(runtime, state, "✏️", "正在重写查询...")
 
     rewrite_count = int(state.get("rewrite_count") or 0)
     if rewrite_count >= 1:
@@ -668,7 +708,7 @@ def rewrite_question_node(
                 "evidence_reason": "rewrite_budget_exhausted",
             }
         )
-        _emit(ctx, state, "⛔", "改写预算已用完，停止检索")
+        _emit(runtime, state, "⛔", "改写预算已用完，停止检索")
         return {
             "route": "no_knowledge",
             "retrieval_status": "no_knowledge",
@@ -676,7 +716,7 @@ def rewrite_question_node(
             "rag_trace": rag_trace,
         }
 
-    _emit(ctx, state, "🧠", "选择 Step-back / HyDE 重写方式")
+    _emit(runtime, state, "🧠", "选择 Step-back / HyDE 重写方式")
     rewrite = rewrite_query_once(question, ctx)
     rewrite_method = rewrite["rewrite_method"]
     step_back_question = rewrite["step_back_question"]
@@ -684,7 +724,9 @@ def rewrite_question_node(
     rewritten_query = rewrite["rewritten_query"]
 
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
-    _emit(ctx, state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索")
+    _emit(
+        runtime, state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索"
+    )
 
     rag_trace = dict(state.get("rag_trace") or {})
     rag_trace.update(
@@ -712,7 +754,6 @@ def rewrite_question_node(
 def retrieve_rewritten(
     state: RAGState, runtime: Runtime[RunRequestContext]
 ) -> RAGState:
-    ctx = runtime.context
     rewrite_method = (state.get("rewrite_method") or "").strip()
     if rewrite_method not in ("step_back", "hyde"):
         raise ValueError("rewrite_method is required for rewritten retrieval")
@@ -720,10 +761,10 @@ def retrieve_rewritten(
     if not rewritten_query:
         raise ValueError("rewritten_query is required for rewritten retrieval")
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
-    _emit(ctx, state, "🔄", f"使用 {method_label} 查询重新检索...")
-    results, retrieve_meta = _retrieve(ctx, rewritten_query)
+    _emit(runtime, state, "🔄", f"使用 {method_label} 查询重新检索...")
+    results, retrieve_meta = _retrieve(runtime, rewritten_query)
     _emit(
-        ctx,
+        runtime,
         state,
         "🧱",
         f"{method_label} 三级检索",
@@ -733,7 +774,7 @@ def retrieve_rewritten(
             f"合并替换 {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
-    _emit(ctx, state, "✅", f"重写检索完成，共 {len(results)} 个片段")
+    _emit(runtime, state, "✅", f"重写检索完成，共 {len(results)} 个片段")
     trace = {
         **(state.get("rag_trace") or {}),
         "retrieved_chunks": results,
@@ -841,7 +882,7 @@ def classify_complexity(
     """使用 FAST_MODEL 判断问题复杂度。"""
     ctx = runtime.context
     question = state["question"]
-    _emit(ctx, state, "🧭", "正在分析问题复杂度...")
+    _emit(runtime, state, "🧭", "正在分析问题复杂度...")
 
     limit = get_settings().rag.max_subqueries
     fast_path_reason = (
@@ -850,7 +891,7 @@ def classify_complexity(
         else _simple_question_fast_path_reason(question)
     )
     if fast_path_reason:
-        _emit(ctx, state, "⚡", "直接检索原问题")
+        _emit(runtime, state, "⚡", "直接检索原问题")
         return {
             "complexity": "simple",
             "complexity_reason": fast_path_reason,
@@ -870,7 +911,7 @@ def classify_complexity(
     if result.complexity == "simple" or len(sub_questions) == 1:
         if result.complexity == "complex":
             reason = "拆题后只有一个独立查询，保留原问题的全部条件"
-        _emit(ctx, state, "✅", "直接检索原问题", reason[:60])
+        _emit(runtime, state, "✅", "直接检索原问题", reason[:60])
         return {
             "complexity": "simple",
             "complexity_reason": reason,
@@ -881,9 +922,17 @@ def classify_complexity(
         # 模型可能忽略数量限制。把余下条件交给最后一个分支，避免遗漏。
         sub_questions[limit - 1 :] = ["\n".join(sub_questions[limit - 1 :])]
 
-    _emit(ctx, state, "🔀", "复杂问题 → 将分解为子问题并行检索", f"理由: {reason[:60]}")
+    _emit(
+        runtime,
+        state,
+        "🔀",
+        "复杂问题 → 将分解为子问题并行检索",
+        f"理由: {reason[:60]}",
+    )
     for i, sub_question in enumerate(sub_questions, 1):
-        _emit(ctx, state, "📌", f"子问题 {i}", f"{sub_question[:80]} 已加入并行检索")
+        _emit(
+            runtime, state, "📌", f"子问题 {i}", f"{sub_question[:80]} 已加入并行检索"
+        )
     return {
         "complexity": "complex",
         "complexity_reason": reason,
@@ -913,9 +962,8 @@ def _route_after_complexity(state: RAGState):
 
 def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
     """合并所有子 Agent 检索到的文档，去重排序后输出最终上下文。"""
-    ctx = runtime.context
     sub_results = state.get("sub_results", [])
-    _emit(ctx, state, "🔬", f"正在合成 {len(sub_results)} 个子问题的检索结果...")
+    _emit(runtime, state, "🔬", f"正在合成 {len(sub_results)} 个子问题的检索结果...")
 
     provider_failures = [
         result["provider_error"]
@@ -939,9 +987,9 @@ def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
         raise ProviderError.from_snapshot(provider_failures[0])
 
     if deduped:
-        _emit(ctx, state, "✅", f"合成完成，共 {len(deduped)} 个去重片段")
+        _emit(runtime, state, "✅", f"合成完成，共 {len(deduped)} 个去重片段")
     else:
-        _emit(ctx, state, "⛔", "所有子问题都没有可用证据")
+        _emit(runtime, state, "⛔", "所有子问题都没有可用证据")
 
     # 合并所有子 Agent 的 rag_trace
     sub_traces = []
@@ -1105,7 +1153,13 @@ def rag_sub_agent(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGSt
     }
 
 
-def resume_rag_state(state: dict, user_answer: str, ctx: RunRequestContext) -> dict:
+async def resume_rag_state(
+    state: dict,
+    user_answer: str,
+    ctx: RunRequestContext,
+    *,
+    on_progress: Callable[[dict], Awaitable[None]],
+) -> dict:
     """断点已经过租户校验。只补充用户回答，沿用同一张图的检索、评分和改写。"""
     resumed = dict(state)
     clean_answer = user_answer.strip()
@@ -1131,7 +1185,23 @@ def resume_rag_state(state: dict, user_answer: str, ctx: RunRequestContext) -> d
             "rag_trace": rag_trace,
         }
     )
-    return _invoke_rag(resumed, ctx)
+    # 续跑由 Run 直接驱动，没有外层 Agent 消费子图事件。
+    result = None
+    stream = _rag_graph.astream(
+        resumed,
+        context=ctx,
+        stream_mode=["custom", "values"],
+        version="v2",
+    )
+    async with aclosing(stream):
+        async for part in stream:
+            if part["type"] == "custom":
+                await on_progress(part["data"])
+            elif part["type"] == "values":
+                result = part["data"]
+    if result is None:
+        raise RuntimeError("Resumed RAG graph did not produce a final state")
+    return result
 
 
 def _entry(state: RAGState) -> Literal["retrieve_initial", "classify_complexity"]:
@@ -1177,14 +1247,10 @@ def _build_rag_graph():
 _rag_graph = _build_rag_graph()
 
 
-def _invoke_rag(state: dict, ctx: RunRequestContext) -> dict:
+def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
+    """首次检索作为 Agent 子图执行，进度由外层图的 custom 事件转发。"""
     return _rag_graph.invoke(
-        state,
+        _initial_state(question, tenant_id=ctx.require_tenant_id()),
         context=ctx,
         config={"max_concurrency": get_settings().rag.max_concurrent_subqueries},
     )
-
-
-def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
-    """图在需要澄清时直接返回，由 CheckpointedRagRunner 保存断点。"""
-    return _invoke_rag(_initial_state(question, tenant_id=ctx.require_tenant_id()), ctx)

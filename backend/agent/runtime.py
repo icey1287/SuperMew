@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
+from langgraph.types import StreamPart
 
 from backend.agent.context import AgentRuntimeContext
 from backend.core.errors import AppError, ErrorCode
@@ -26,9 +28,11 @@ class CompiledAgent(Protocol):
         payload: dict[str, list[BaseMessage]],
         *,
         stream_mode: list[str],
+        version: Literal["v2"],
+        subgraphs: bool,
         config: dict[str, int],
         context: AgentRuntimeContext,
-    ) -> AsyncIterator[tuple[str, dict | tuple]]: ...
+    ) -> AsyncGenerator[StreamPart]: ...
 
 
 @dataclass(frozen=True)
@@ -51,7 +55,8 @@ class AgentRuntimeResult:
 
 @dataclass(frozen=True)
 class AgentRuntimeEvent:
-    type: Literal["content", "completed"]
+    type: Literal["content", "custom", "completed"]
+    data: dict = field(default_factory=dict)
     content: str = ""
     result: AgentRuntimeResult | None = None
 
@@ -138,26 +143,46 @@ class AgentRuntime:
     async def astream(
         self,
         request: AgentRuntimeInput,
-    ) -> AsyncIterator[AgentRuntimeEvent]:
+    ) -> AsyncGenerator[AgentRuntimeEvent]:
         final_state: object | None = None
         terminal_buffering = False
         try:
             request = await self._prepare(request)
             terminal_buffering = self._requires_terminal_buffering()
             self.context.check_deadline()
-            async with asyncio.timeout(self.context.remaining_seconds()):
-                async for item in self.agent.astream(
-                    {"messages": request.messages},
-                    stream_mode=["messages", "values"],
-                    config=self._config(),
-                    context=self.context,
-                ):
-                    mode, payload = item
-                    if mode == "values":
-                        final_state = payload
+            stream = self.agent.astream(
+                {"messages": request.messages},
+                stream_mode=["messages", "values", "custom"],
+                version="v2",
+                subgraphs=True,
+                config=self._config(),
+                context=self.context,
+            )
+            async with (
+                asyncio.timeout(self.context.remaining_seconds()),
+                aclosing(stream),
+            ):
+                async for item in stream:
+                    if item["type"] == "custom":
+                        data = item["data"]
+                        if isinstance(data, dict) and (
+                            data.get("type") in {"rag_step", "rag_warning"}
+                            or (not item["ns"] and data.get("type") == "trace")
+                        ):
+                            yield AgentRuntimeEvent(type="custom", data=data)
                         continue
-                    message, _metadata = payload
-                    if not isinstance(message, AIMessageChunk):
+                    # 子图只提供进度。规划、评分、改写的消息和状态不能出现在回答中。
+                    if item["ns"]:
+                        continue
+                    if item["type"] == "values":
+                        final_state = item["data"]
+                        continue
+                    if item["type"] != "messages":
+                        continue
+                    message, metadata = item["data"]
+                    if metadata.get("langgraph_node") != "model" or not isinstance(
+                        message, AIMessageChunk
+                    ):
                         continue
                     if message.tool_call_chunks:
                         continue
@@ -173,6 +198,8 @@ class AgentRuntime:
                         yield AgentRuntimeEvent(type="content", content=content)
         except TimeoutError as exc:
             raise self._timeout_error(exc) from exc
+        finally:
+            self.context.stream_writer = None
 
         result = self._finish(final_state)
         if (

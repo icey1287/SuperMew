@@ -273,7 +273,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(RunStatus.CANCELLED, response.status)
 
     async def test_closed_request_context_keeps_provider_cancellation_probe(self):
-        context = RunRequestContext.for_sync(user_id="alice", thread_id="thread-1")
+        context = RunRequestContext.create(user_id="alice", thread_id="thread-1")
         context.configure_provider_runtime(cancellation_probe=lambda: True)
 
         context.close()

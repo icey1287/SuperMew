@@ -1,10 +1,11 @@
+import asyncio
 import json
 import sys
 import unittest
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -26,6 +27,19 @@ from backend.runs.service import RunService
 from backend.runs.state import RunStatus
 from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from test_rag_short_circuit import FakeStructuredModel, _doc, _meta, load_pipeline
+
+
+def resume_runner(runner, *, context, **kwargs):
+    consumed = runner.checkpoints.consume_resume(**kwargs)
+    return asyncio.run(
+        runner.resume_consumed(
+            run_id=kwargs["run_id"],
+            consumed=consumed,
+            context=context,
+            worker_id=kwargs["worker_id"],
+            on_progress=AsyncMock(),
+        )
+    )
 
 
 class NativeCheckpointGraphTests(unittest.TestCase):
@@ -94,17 +108,17 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         )
 
     def test_durable_resume_rejects_a_different_or_missing_tenant_context(self):
-        context_a = RunRequestContext.for_sync(
+        context_a = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
             tenant_id="tenant-a",
         )
-        context_b = RunRequestContext.for_sync(
+        context_b = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
             tenant_id="tenant-b",
         )
-        tenantless = RunRequestContext.for_sync(
+        tenantless = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
         )
@@ -481,7 +495,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-normal",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-no-checkpoint",
             tenant_id="default",
@@ -527,7 +541,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-start",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-runner",
             tenant_id="default",
@@ -568,7 +582,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     answer="丹瑾",
                     idempotency_key="resume-runner",
                 )
-                resumed = runner2.resume(
+                resumed = resume_runner(
+                    runner2,
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=paused.pause.hitl_token,
@@ -578,7 +593,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-resume",
                     preflight=lambda _state: None,
                 )
-                replayed = runner3.resume(
+                replayed = resume_runner(
+                    runner3,
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=paused.pause.hitl_token,
@@ -623,7 +639,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     )
                     self.assertNotIn("text", state["docs"][0])
                     self.assertNotIn("evidence for", json.dumps(state))
-                after_final = runner3.resume(
+                after_final = resume_runner(
+                    runner3,
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=paused.pause.hitl_token,
@@ -661,7 +678,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             return {"docs": [], "meta": _meta(0)}
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
             tenant_id="default",
@@ -673,7 +690,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     runner = CheckpointedRagRunner(
                         checkpoint_repository=self.checkpoints
                     )
-                    outcome = runner.resume(
+                    outcome = resume_runner(
+                        runner,
                         username="alice",
                         run_id=claimed.id,
                         hitl_token=pause.hitl_token,
@@ -708,7 +726,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-start",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-two-clarifications",
             tenant_id="default",
@@ -728,7 +746,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-start",
                     fencing_token=claimed.fencing_token,
                 )
-                second = runners[1].resume(
+                second = resume_runner(
+                    runners[1],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=first.pause.hitl_token,
@@ -750,7 +769,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     [second.pause.hitl_token], [p.hitl_token for p in pending]
                 )
                 self.assertEqual("查询当前版本", pending[0].answer)
-                completed = runners[2].resume(
+                completed = resume_runner(
+                    runners[2],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=second.pause.hitl_token,
@@ -760,7 +780,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-final",
                     preflight=lambda _state: None,
                 )
-                replayed = runners[3].resume(
+                replayed = resume_runner(
+                    runners[3],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=second.pause.hitl_token,

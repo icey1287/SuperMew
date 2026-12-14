@@ -91,8 +91,8 @@ def test_finalize_without_web_sources_is_unchanged() -> None:
 
 
 def test_request_context_keeps_source_ids_isolated_per_run() -> None:
-    first = RunRequestContext.for_sync(user_id="alice", thread_id="thread-a")
-    second = RunRequestContext.for_sync(user_id="alice", thread_id="thread-b")
+    first = RunRequestContext.create(user_id="alice", thread_id="thread-a")
+    second = RunRequestContext.create(user_id="alice", thread_id="thread-b")
     result = _result()
     try:
         assert first.record_web_search_result(result, query="Python 3.15") == ("S1",)
@@ -109,7 +109,7 @@ def test_request_context_keeps_source_ids_isolated_per_run() -> None:
 
 
 def test_closed_request_context_rejects_source_rendering_and_resolution() -> None:
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="thread-a")
+    context = RunRequestContext.create(user_id="alice", thread_id="thread-a")
     context.record_web_search_result(_result(), query="Python 3.15")
     context.close()
 

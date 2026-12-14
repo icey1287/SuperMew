@@ -37,13 +37,12 @@ from backend.tools.catalog import build_default_tool_registry
 from backend.guardrails import RunToolApprovalGrant
 from test_agent_runtime import ScriptedChatModel
 from test_native_checkpoint_hitl import NativeCheckpointGraphTests
+from test_rag_short_circuit import FakeStructuredModel
 
 
 class FakeRuntime:
-    def __init__(self, factory, request_context, trace_queue=None):
+    def __init__(self, factory):
         self.factory = factory
-        self.request_context = request_context
-        self.trace_queue = trace_queue
 
     async def astream(self, request):
         self.factory.requests.append(request)
@@ -56,72 +55,84 @@ class FakeRuntime:
         try:
             if self.factory.failure is not None:
                 raise self.factory.failure
-            if self.factory.emit_tool_trace and self.trace_queue is not None:
-                await self.trace_queue.put(
-                    {
-                        "stage": "tool.started",
-                        "tool_name": "fake_tool",
-                        "tool_call_id": "call-fake",
-                        "tool_audit_key": "d" * 64,
-                        "elapsed_ms": 0,
-                        "tool_args": {"query": "private acquisition target"},
-                    }
+            if self.factory.emit_tool_trace:
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "trace",
+                        "trace": {
+                            "stage": "tool.started",
+                            "tool_name": "fake_tool",
+                            "tool_call_id": "call-fake",
+                            "tool_audit_key": "d" * 64,
+                            "elapsed_ms": 0,
+                            "tool_args": {"query": "private acquisition target"},
+                        },
+                    },
                 )
-                await self.trace_queue.put(
-                    {
-                        "stage": "tool.completed",
-                        "tool_name": "fake_tool",
-                        "tool_call_id": "call-fake",
-                        "tool_audit_key": "d" * 64,
-                        "elapsed_ms": 1,
-                        "duration_ms": 1,
-                        "result_size": 128,
-                        "artifacts": [
-                            {
-                                "artifact_id": "art_report_1",
-                                "name": "/private/var/run/report.json",
-                                "media_type": "application/json",
-                                "uri": "/api/artifacts/art_report_1",
-                                "size_bytes": 128,
-                                "sha256": "c" * 64,
-                                "metadata": {
-                                    "host_path": "/private/var/run/report.json",
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "trace",
+                        "trace": {
+                            "stage": "tool.completed",
+                            "tool_name": "fake_tool",
+                            "tool_call_id": "call-fake",
+                            "tool_audit_key": "d" * 64,
+                            "elapsed_ms": 1,
+                            "duration_ms": 1,
+                            "result_size": 128,
+                            "artifacts": [
+                                {
+                                    "artifact_id": "art_report_1",
+                                    "name": "/private/var/run/report.json",
+                                    "media_type": "application/json",
+                                    "uri": "/api/artifacts/art_report_1",
+                                    "size_bytes": 128,
+                                    "sha256": "c" * 64,
+                                    "metadata": {
+                                        "host_path": "/private/var/run/report.json",
+                                    },
+                                },
+                                {
+                                    "artifact_id": "art_unsafe_1",
+                                    "name": "unsafe.json",
+                                    "media_type": "application/json",
+                                    "uri": "/private/var/run/unsafe.json",
+                                },
+                            ],
+                            "audit_metadata": {
+                                "statement_fingerprint": "a" * 64,
+                            },
+                            "guardrail_audit": {
+                                "decision": "ALLOW",
+                                "reason_code": "ALLOWED",
+                                "policy_version": "1.1.0",
+                                "policy_hash": "b" * 64,
+                                "safe_metadata": {
+                                    "context_complete": True,
+                                    "tool_name": "fake_tool",
+                                    "private_destination": "internal.example",
                                 },
                             },
-                            {
-                                "artifact_id": "art_unsafe_1",
-                                "name": "unsafe.json",
-                                "media_type": "application/json",
-                                "uri": "/private/var/run/unsafe.json",
-                            },
-                        ],
-                        "audit_metadata": {
-                            "statement_fingerprint": "a" * 64,
+                            "tool_args": {"query": "private acquisition target"},
                         },
-                        "guardrail_audit": {
-                            "decision": "ALLOW",
-                            "reason_code": "ALLOWED",
-                            "policy_version": "1.1.0",
-                            "policy_hash": "b" * 64,
-                            "safe_metadata": {
-                                "context_complete": True,
-                                "tool_name": "fake_tool",
-                                "private_destination": "internal.example",
-                            },
-                        },
-                        "tool_args": {"query": "private acquisition target"},
-                    }
+                    },
                 )
-                await asyncio.sleep(0)
             if self.factory.emit_rag_warning:
-                self.request_context.emit_rag_warning(
-                    code="RERANK_TIMEOUT",
-                    stage="rerank",
-                    retryable=True,
-                    fallback_applied=True,
-                    attempts=2,
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "rag_warning",
+                        "warning": {
+                            "code": "RERANK_TIMEOUT",
+                            "stage": "rerank",
+                            "retryable": True,
+                            "fallback_applied": True,
+                            "attempts": 2,
+                        },
+                    },
                 )
-                await asyncio.sleep(0)
             if self.factory.delay_seconds:
                 await asyncio.sleep(self.factory.delay_seconds)
             for index, chunk in enumerate(self.factory.chunks):
@@ -184,7 +195,7 @@ class FakeRuntimeFactory:
 
     def create(self, request_context, **kwargs):
         self.create_kwargs.append({"request_context": request_context, **kwargs})
-        return FakeRuntime(self, request_context, kwargs.get("trace_queue"))
+        return FakeRuntime(self)
 
 
 class CheckpointRuntimeFactory:
@@ -281,7 +292,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
-            # 后台事件泵和 HITL 在不同线程写入，不能同时操作同一 SQLite 事务。
+            # 执行器和 HITL 在不同线程写入，不能同时操作同一 SQLite 事务。
             poolclass=QueuePool,
             pool_size=1,
             max_overflow=0,
@@ -1168,6 +1179,46 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(resume_finished.is_set())
 
+    async def test_nested_parallel_steps_are_grouped_and_replayed_before_the_tool_finishes(
+        self,
+    ):
+        pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=0)
+        questions = ["丹瑾是什么属性？", "丹恒是什么属性？"]
+        pipeline.model_registry.fast = lambda: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": questions}
+        )
+        factory = CheckpointRuntimeFactory()
+        self.executor.runtime_builder = lambda: nullcontext(factory)
+        self.threads.create_thread(username="alice", thread_id="thread-parallel")
+        reservation = self.service.create_run(
+            username="alice",
+            thread_id="thread-parallel",
+            message=NativeCheckpointGraphTests.QUESTION,
+            idempotency_key="parallel-1",
+        )
+        run_id = reservation.run.id
+        with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
+            task = await self.executor.spawn_once(username="alice", run_id=run_id)
+            await task
+        events = self.journal.read_after(username="alice", run_id=run_id)
+        kinds = [e.type.value for e in events]
+        self.assertEqual("run.completed", kinds[-1])
+        self.assertCountEqual(questions, calls["retrieve"])
+        self.assertEqual(1, kinds.count("tool.started"))
+        self.assertEqual(1, kinds.count("tool.completed"))
+        self.assertLess(kinds.index("tool.started"), kinds.index("tool.progress"))
+        self.assertNotIn("tool.progress", kinds[kinds.index("tool.completed") :])
+        steps = [e.data["step"] for e in events if e.type.value == "tool.progress"]
+        self.assertCountEqual(
+            [("子问题 1", questions[0]), ("子问题 2", questions[1])],
+            [
+                (step["group"], step["group_label"])
+                for step in steps
+                if step["label"] == "正在检索知识库..."
+            ],
+        )
+        self.assertLess(kinds.index("tool.completed"), kinds.index("message.completed"))
+
     async def test_run_hitl_resumes_same_checkpoint_and_finalizes(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
@@ -1281,6 +1332,22 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("run.completed", final_event_types[-1])
         self.assertEqual(2, final_event_types.count("run.started"))
         self.assertEqual(1, final_event_types.count("hitl.resumed"))
+        resumed_events = final_events[final_event_types.index("hitl.resumed") + 1 :]
+        labels = [
+            e.data["step"]["label"]
+            for e in resumed_events
+            if e.type.value == "tool.progress"
+        ]
+        self.assertEqual(1, labels.count("使用 HITL 补充进行针对性检索"))
+        self.assertNotIn("正在分析问题复杂度...", labels)
+        self.assertLess(
+            final_event_types.index("tool.completed"),
+            final_event_types.index("run.waiting_input"),
+        )
+        self.assertLess(
+            final_event_types.index("tool.progress"),
+            final_event_types.index("tool.completed"),
+        )
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
         self.assertEqual([TEST_MODEL_SNAPSHOT] * 3, pipeline.model_registry.snapshots)

@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import hashlib
 import inspect
@@ -6,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from threading import Barrier, Lock
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from langgraph.runtime import Runtime
 from tests.support import TEST_MODEL_SNAPSHOT
@@ -130,7 +131,7 @@ class RagShortCircuitTests(unittest.TestCase):
         self.runtime = Runtime(context=context)
 
     def _ctx(self):
-        return RunRequestContext.for_sync(
+        return RunRequestContext.create(
             user_id="u",
             thread_id="s",
             tenant_id="tenant-a",
@@ -164,7 +165,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
         results = {}
         for tenant_id in ("tenant-a", "tenant-b"):
-            ctx = RunRequestContext.for_sync(
+            ctx = RunRequestContext.create(
                 user_id="u",
                 thread_id=f"thread-{tenant_id}",
                 tenant_id=tenant_id,
@@ -192,7 +193,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 (query, top_k, kwargs)
             )
         )
-        ctx = RunRequestContext.for_sync(user_id="u", thread_id="tenantless")
+        ctx = RunRequestContext.create(user_id="u", thread_id="tenantless")
         try:
             with self.assertRaisesRegex(ValueError, "tenant_id"):
                 pipeline.run_rag_graph("scoped question", ctx)
@@ -240,7 +241,7 @@ class RagShortCircuitTests(unittest.TestCase):
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
         pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
-        ctx_a = RunRequestContext.for_sync(
+        ctx_a = RunRequestContext.create(
             user_id="u",
             thread_id="thread-a",
             tenant_id="tenant-a",
@@ -248,7 +249,11 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
-            resumed = pipeline.resume_rag_state(paused, "丹瑾", ctx_a)
+            resumed = asyncio.run(
+                pipeline.resume_rag_state(
+                    paused, "丹瑾", ctx_a, on_progress=AsyncMock()
+                )
+            )
         finally:
             ctx_a.close()
 

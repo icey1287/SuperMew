@@ -266,7 +266,7 @@ def test_referenced_custom_tool_cannot_be_disabled_or_deleted(capability_control
 
 
 def _invoke_web_search(registry, *, thread_id):
-    context = RunRequestContext.for_sync(user_id="admin", thread_id=thread_id)
+    context = RunRequestContext.create(user_id="admin", thread_id=thread_id)
     try:
         session = registry.bind(
             context,

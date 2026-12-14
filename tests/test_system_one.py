@@ -15,7 +15,7 @@ from tests.support import TEST_MODEL_SNAPSHOT
 
 @pytest.fixture
 def request_context():
-    ctx = RunRequestContext.for_sync(
+    ctx = RunRequestContext.create(
         user_id="alice",
         thread_id="one",
         tenant_id="a",
@@ -33,6 +33,7 @@ def decide(
     question="月光蓝外壳保修多久？",
     model="intern-decision-4b",
     endpoint="https://unit.test/v1",
+    stream_writer=None,
     **state,
 ):
     requests = []
@@ -79,7 +80,7 @@ def decide(
                 "question": question,
                 **state,
             },
-            Runtime(context=request_context),
+            Runtime(context=request_context, stream_writer=stream_writer or Mock()),
         )
     return result, requests, slow
 
@@ -151,12 +152,11 @@ def test_provider_failure_is_visible_and_cancellation_is_not_retried(
     monkeypatch, request_context
 ):
     ctx = request_context
-    warning = Mock()
-    monkeypatch.setattr(ctx, "emit_rag_warning", warning)
-    decide(monkeypatch, request_context, 503)
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["stage"] == "system_one"
-    assert warning.call_args.kwargs["fallback_applied"] is True
+    events = []
+    decide(monkeypatch, request_context, 503, stream_writer=events.append)
+    [warning] = [e["warning"] for e in events if e["type"] == "rag_warning"]
+    assert warning["stage"] == "system_one"
+    assert warning["fallback_applied"] is True
     ctx.configure_provider_runtime(cancellation_probe=lambda: True)
     with pytest.raises(asyncio.CancelledError):
         decide(monkeypatch, request_context, scores())

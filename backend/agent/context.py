@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
+
+from langgraph.types import StreamWriter
 
 from backend.runs.request_context import RunRequestContext
 from backend.guardrails import RunToolApprovalGrant, ToolGuardrail, ToolGuardrailResult
@@ -58,8 +59,7 @@ class AgentRuntimeContext:
         default_factory=lambda: datetime.now(UTC).date().isoformat()
     )
     trace_events: list[dict[str, object]] = field(default_factory=list)
-    trace_queue: asyncio.Queue[dict[str, object]] | None = None
-    trace_loop: asyncio.AbstractEventLoop | None = None
+    stream_writer: StreamWriter | None = field(default=None, repr=False)
     trimmed_message_count: int = 0
     _tool_fingerprint_counts: dict[str, int] = field(default_factory=dict)
     _tool_fingerprint_history: list[str] = field(default_factory=list)
@@ -85,12 +85,8 @@ class AgentRuntimeContext:
             **data,
         }
         self.trace_events.append(event)
-        if (
-            self.trace_queue is not None
-            and self.trace_loop is not None
-            and not self.trace_loop.is_closed()
-        ):
-            self.trace_loop.call_soon_threadsafe(self.trace_queue.put_nowait, event)
+        if self.stream_writer is not None:
+            self.stream_writer({"type": "trace", "trace": event})
 
     def register_tool_fingerprint(self, fingerprint: str) -> tuple[int, bool]:
         count = self._tool_fingerprint_counts.get(fingerprint, 0) + 1

@@ -220,7 +220,7 @@ def test_factory_defaults_to_an_empty_tool_ceiling():
             {"AMAP_WEATHER_API", "AMAP_API_KEY"}
         ),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="factory-empty-default",
     )
@@ -326,7 +326,7 @@ def test_factory_authorizes_sql_only_with_configured_and_caller_secret():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset({"SQL_ASSISTANT_DSN"}),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="admin",
         thread_id="sql-enabled",
     )
@@ -366,7 +366,7 @@ def test_factory_disabled_sql_cannot_be_enabled_by_a_forged_secret_name():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="admin",
         thread_id="sql-disabled",
     )
@@ -400,7 +400,7 @@ def test_factory_authorizes_web_only_with_configured_and_caller_runtime():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset({"WEB_RESEARCH_RUNTIME"}),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="web-enabled",
     )
@@ -440,7 +440,7 @@ def test_factory_disabled_web_cannot_be_enabled_by_a_forged_secret_name():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="web-disabled",
     )
@@ -480,7 +480,7 @@ def test_factory_excludes_secret_gated_weather_and_sets_explicit_allowed_tools()
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="factory-no-secrets",
     )
@@ -517,7 +517,7 @@ def test_trusted_router_can_activate_a_pinned_skill_before_graph_creation():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="router-skill",
     )
@@ -549,7 +549,7 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
         secret_names_provider=lambda _registry: frozenset(),
     )
 
-    unavailable_context = RunRequestContext.for_sync(
+    unavailable_context = RunRequestContext.create(
         user_id="alice",
         thread_id="missing-skill",
     )
@@ -566,7 +566,7 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
         unavailable_context.close()
     assert unavailable.value.code is ErrorCode.POLICY_DENIED
 
-    drift_context = RunRequestContext.for_sync(
+    drift_context = RunRequestContext.create(
         user_id="alice",
         thread_id="drifted-skill",
     )
@@ -740,7 +740,7 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
         tools=registry,
         skills=SkillRegistry.from_definitions(definitions, registry.names),
     )
-    ctx = RunRequestContext.for_sync(user_id="alice", thread_id="knowledge")
+    ctx = RunRequestContext.create(user_id="alice", thread_id="knowledge")
     question = "比较两款投影仪各自的续航和充电功率。请引用原文。"
     history = (
         [HumanMessage(content="上一个问题"), AIMessage(content="上一轮")]
@@ -822,7 +822,7 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="slash-skill",
     )
@@ -921,7 +921,7 @@ async def test_tool_search_remains_available_without_an_active_skill(
         skills=skills,
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="deferred-tool-search",
     )
@@ -987,7 +987,7 @@ async def test_describe_skill_returns_only_activation_acknowledgement():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="describe-skill-ack",
     )
@@ -1057,11 +1057,11 @@ async def test_runtime_skill_and_reveal_state_do_not_leak_between_runs(
         skills=skills,
         secret_names_provider=lambda _registry: frozenset(),
     )
-    first_request_context = RunRequestContext.for_sync(
+    first_request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="isolated-first",
     )
-    second_request_context = RunRequestContext.for_sync(
+    second_request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="isolated-second",
     )

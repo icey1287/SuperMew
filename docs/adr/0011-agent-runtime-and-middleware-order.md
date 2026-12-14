@@ -44,6 +44,18 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 
 知识库工具通过 LangChain 的 `ToolRuntime` 取得当前请求。需要澄清时，它将问题与检索状态暂存在请求内，模型限次中间件在下一次调用前通过 `jump_to="end"` 结束图。运行时屏蔽回答片段。执行器持有写权限时先提交检索进度和工具审计，再由 `CheckpointedRagRunner` 写入断点并释放执行权。只有 Run 事务可以宣布进入等待。
 
+## 从图到桌面
+
+`AgentRuntime.astream` 消费 [LangGraph v2 流](https://docs.langchain.com/oss/python/langgraph/streaming)，启用 `subgraphs=True`。LangGraph 的[迁移指南](https://docs.langchain.com/oss/python/migrate/event-streaming)已将 `astream_events(version="v3")` 标为弃用。
+
+| 图事件 | 执行器处理方式 |
+| --- | --- |
+| `custom` | 中间件写入工具轨迹。检索节点用 `Runtime.stream_writer` 发送进度与降级告警，`Send` 分支保留子问题和分组。执行器按接收顺序持久化公开事件和私有审计。 |
+| `messages` | 只显示外层 `model` 节点的正文增量。网页研究等引用渲染完成再显示。子图消息与工具参数保持内部可见。 |
+| `values` | 从外层最终状态取得回答。内层检索状态不覆盖它。 |
+
+HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证据交给禁用工具的回答模型。正常结束、取消或写入失败时都关闭图流。待写入的正文批次在终态事务前排空。客户端仍从 [PostgreSQL 事件日志](0027-storage-and-replay.md)按序恢复，Redis 负责唤醒读者。
+
 ## 明确指定知识库的首轮请求
 
 内置 `/knowledge-base` 已指定首步检索。请求激活后，工厂核对 Skill 版本与内容哈希。只有使用默认定义、工具可用、没有历史或长期备注，且原问题能在预算内同时作为提问与工具参数时，`RequestContextMiddleware` 才直接返回标准的 LangChain 工具调用消息。管理员修改过的 Skill、续问和自动模式保留原有选工具流程。

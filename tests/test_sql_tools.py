@@ -118,7 +118,7 @@ def test_sql_query_adapter_passes_run_deadline_and_cancellation():
     def cancelled() -> bool:
         return False
 
-    ctx = RunRequestContext.for_sync(user_id="admin", thread_id="sql-query")
+    ctx = RunRequestContext.create(user_id="admin", thread_id="sql-query")
     ctx.configure_provider_runtime(
         deadline_at=1234.5,
         cancellation_probe=cancelled,
@@ -180,7 +180,7 @@ def test_sql_schema_adapter_passes_only_requested_qualified_tables():
                 },
             }
 
-    ctx = RunRequestContext.for_sync(user_id="admin", thread_id="sql-schema")
+    ctx = RunRequestContext.create(user_id="admin", thread_id="sql-schema")
     registry = build_default_tool_registry(
         sql_assistant_settings=_settings(),
         sql_runtime=Runtime(),
@@ -203,7 +203,7 @@ def test_sql_runtime_exception_is_redacted_by_registry():
         def query(self, sql, *, deadline_at, cancellation_probe):
             raise RuntimeError("postgresql://reader:private-password@db/analytics")
 
-    ctx = RunRequestContext.for_sync(user_id="admin", thread_id="sql-failure")
+    ctx = RunRequestContext.create(user_id="admin", thread_id="sql-failure")
     registry = build_default_tool_registry(
         sql_assistant_settings=_settings(),
         sql_runtime=Runtime(),
@@ -228,7 +228,7 @@ def test_sql_runtime_stable_error_is_preserved_without_internal_message():
                 retryable=True,
             )
 
-    ctx = RunRequestContext.for_sync(user_id="admin", thread_id="sql-timeout")
+    ctx = RunRequestContext.create(user_id="admin", thread_id="sql-timeout")
     registry = build_default_tool_registry(
         sql_assistant_settings=_settings(),
         sql_runtime=Runtime(),

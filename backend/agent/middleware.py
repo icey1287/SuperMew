@@ -523,6 +523,7 @@ class RequestContextMiddleware(AgentMiddleware):
         if context.thread_id != context.request_context.thread_id:
             raise RuntimeError("Agent thread_id does not match request context")
         context.check_deadline()
+        context.stream_writer = runtime.stream_writer
         context.record_trace("agent.started")
         return None
 

@@ -101,7 +101,7 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
                 "Is this relevant?",
             )
 
-        ctx = RunRequestContext.for_sync(
+        ctx = RunRequestContext.create(
             user_id="u", thread_id="test", model_snapshot=snapshot
         )
         if reject:
@@ -149,7 +149,7 @@ def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
             )
 
     snapshot = snapshot_with_method(method)
-    ctx = RunRequestContext.for_sync(
+    ctx = RunRequestContext.create(
         user_id="u", thread_id="test", model_snapshot=snapshot
     )
 
@@ -169,7 +169,7 @@ def test_rag_model_calls_require_the_run_snapshot(monkeypatch):
         pytest.fail("model selection was attempted without a Run snapshot")
 
     monkeypatch.setattr(pipeline.model_registry, "get", unexpected_model)
-    ctx = RunRequestContext.for_sync(user_id="u", thread_id="test")
+    ctx = RunRequestContext.create(user_id="u", thread_id="test")
     with (
         pytest.raises(ValueError, match="model_snapshot"),
     ):

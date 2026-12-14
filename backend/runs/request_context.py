@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import logging
 import threading
 import time
 from collections.abc import Callable
@@ -17,8 +15,6 @@ from backend.web_research.citations import (
     WebSourceReference,
 )
 from backend.web_research.contracts import WebResearchResult
-
-logger = logging.getLogger(__name__)
 
 
 def _optional_tenant_id(value: str | None) -> str | None:
@@ -38,8 +34,6 @@ class RunRequestContext:
 
     user_id: str
     thread_id: str
-    output_queue: Optional[asyncio.Queue] = None
-    loop: Optional[asyncio.AbstractEventLoop] = None
 
     _tenant_id: str | None = field(default=None, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock)
@@ -60,26 +54,7 @@ class RunRequestContext:
     _last_step_at: Optional[float] = None
 
     @classmethod
-    def for_stream(
-        cls,
-        *,
-        user_id: str,
-        thread_id: str,
-        output_queue: asyncio.Queue,
-        model_snapshot: ModelCatalogSnapshot | None = None,
-        tenant_id: str | None = None,
-    ) -> RunRequestContext:
-        return cls(
-            user_id=user_id,
-            thread_id=thread_id,
-            output_queue=output_queue,
-            loop=asyncio.get_running_loop(),
-            _tenant_id=_optional_tenant_id(tenant_id),
-            _model_snapshot=model_snapshot,
-        )
-
-    @classmethod
-    def for_sync(
+    def create(
         cls,
         *,
         user_id: str,
@@ -134,80 +109,15 @@ class RunRequestContext:
                 self._rag_retrieval_snapshot = resolver()
             return self._rag_retrieval_snapshot
 
-    def emit_rag_step(
-        self,
-        icon: str,
-        label: str,
-        detail: str = "",
-        *,
-        group: Optional[str] = None,
-        group_label: Optional[str] = None,
-    ) -> None:
+    def rag_step_timing(self) -> dict[str, int]:
         with self._lock:
-            if not self._active:
-                return
-            if self.output_queue is None or self.loop is None:
-                return
             now = time.monotonic()
-            last_step_at = self._last_step_at or self._started_at
-            elapsed_ms = max(int((now - self._started_at) * 1000), 0)
-            stage_elapsed_ms = max(int((now - last_step_at) * 1000), 0)
+            previous = self._last_step_at or self._started_at
             self._last_step_at = now
-            queue = self.output_queue
-            loop = self.loop
-
-        step = {
-            "icon": icon,
-            "label": label,
-            "detail": detail,
-            "elapsed_ms": elapsed_ms,
-            "stage_elapsed_ms": stage_elapsed_ms,
-        }
-        if group:
-            step["group"] = group
-        if group_label:
-            step["group_label"] = group_label
-
-        try:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    {"type": "rag_step", "step": step},
-                )
-        except Exception:
-            logger.exception("Failed to emit RAG step")
-
-    def emit_rag_warning(
-        self,
-        *,
-        code: str,
-        stage: str,
-        retryable: bool,
-        fallback_applied: bool,
-        attempts: int | None = None,
-    ) -> None:
-        """Publish a redacted, operational RAG warning to the Run event pump."""
-        with self._lock:
-            if not self._active or self.output_queue is None or self.loop is None:
-                return
-            queue = self.output_queue
-            loop = self.loop
-        warning = {
-            "code": code,
-            "stage": stage,
-            "retryable": retryable,
-            "fallback_applied": fallback_applied,
-        }
-        if attempts is not None:
-            warning["attempts"] = max(int(attempts), 0)
-        try:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    {"type": "rag_warning", "warning": warning},
-                )
-        except Exception:
-            logger.exception("Failed to emit RAG warning")
+            return {
+                "elapsed_ms": int((now - self._started_at) * 1000),
+                "stage_elapsed_ms": int((now - previous) * 1000),
+            }
 
     def store_rag_trace(self, rag_trace: dict) -> None:
         current_trace = normalize_rag_trace(rag_trace)
@@ -359,8 +269,6 @@ class RunRequestContext:
     def close(self) -> None:
         with self._lock:
             self._active = False
-            self.output_queue = None
-            self.loop = None
             self._web_source_ledger.clear()
             self._web_fetch_result_budget_limit = None
             self._web_fetch_result_bytes_claimed = 0

@@ -56,7 +56,7 @@ def _grant(*, run_id: str = "run-1") -> RunToolApprovalGrant:
 
 
 def _runtime(*, approval_grant: RunToolApprovalGrant):
-    context = RunRequestContext.for_sync(user_id="admin", thread_id="thread-1")
+    context = RunRequestContext.create(user_id="admin", thread_id="thread-1")
     runtime = _factory().create(
         context,
         model_snapshot=TEST_MODEL_SNAPSHOT,
@@ -108,7 +108,7 @@ def test_approval_grant_is_names_only_and_bound_to_one_run() -> None:
 
 
 def test_factory_rejects_a_cross_run_approval_grant() -> None:
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="admin",
         thread_id="thread-1",
     )
