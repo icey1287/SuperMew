@@ -8,8 +8,8 @@
 4. 联网工具的来源编号只在本次运行有效。网页提取失败时先检查搜索是否成功以及工具预算，详见[网页调研](web-research.md)。
 
 ```sql
-SELECT run_id, tool_name, decision, reason_code, policy_version,
-       policy_hash, success, error_code, duration_ms, result_size
+SELECT run_id, tool_name, tool_call_id, decision, reason_code,
+       policy_version, success, error_code, duration_ms, result_size
 FROM tool_audits
 ORDER BY id DESC
 LIMIT 20;
