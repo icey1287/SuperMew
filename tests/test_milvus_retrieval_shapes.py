@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock
@@ -135,47 +136,18 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
         self.assertEqual(self.store._settings.uri, candidate._settings.uri)
 
     def test_versioned_collection_schema_declares_catalog_metadata_fields(self):
-        class Schema:
-            def __init__(self):
-                self.fields = []
-
-            def add_field(self, name, *_args, **_kwargs):
-                self.fields.append(name)
-
-            def add_function(self, _function):
-                return None
-
-        class IndexParams:
-            def add_index(self, **_kwargs):
-                return None
-
-        class Client:
-            def __init__(self):
-                self.schema = Schema()
-                self.created = None
-
-            def has_collection(self, _name):
-                return False
-
-            def create_schema(self, **kwargs):
-                self.options = kwargs
-                return self.schema
-
-            def prepare_index_params(self):
-                return IndexParams()
-
-            def create_collection(self, **kwargs):
-                self.created = kwargs
-
-        client = Client()
-
-        self.store.ensure_collection(
-            client,
-            "candidate_v2",
-            1024,
+        client = Mock(
+            create_schema=milvus.MilvusClient.create_schema,
+            prepare_index_params=milvus.MilvusClient.prepare_index_params,
         )
+        client.has_collection.return_value = False
+        self.store.ensure_collection(client, "candidate_v2", 1024)
 
-        self.assertFalse(client.options["enable_dynamic_field"])
+        created = client.create_collection.call_args.kwargs
+        self.assertEqual("candidate_v2", created["collection_name"])
+        schema = created["schema"]
+        fields = {field.name: field for field in schema.fields}
+        self.assertFalse(schema.enable_dynamic_field)
         self.assertEqual(
             {
                 "id",
@@ -183,11 +155,19 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
                 "sparse_embedding",
                 *milvus.RETRIEVAL_OUTPUT_FIELDS,
             },
-            set(client.schema.fields),
+            fields.keys(),
         )
-        for field in milvus.CATALOG_METADATA_FIELDS:
-            self.assertIn(field, client.schema.fields)
-        self.assertEqual("candidate_v2", client.created["collection_name"])
+        params = fields["text"].params
+        self.assertTrue(params["enable_analyzer"])
+        self.assertEqual({"type": "chinese"}, json.loads(params["analyzer_params"]))
+        self.assertFalse(params.get("enable_match"))
+        (function,) = schema.functions
+        self.assertEqual(milvus.FunctionType.BM25, function.type)
+        self.assertEqual(["text"], function.input_field_names)
+        self.assertEqual(["sparse_embedding"], function.output_field_names)
+        indexes = {idx.field_name: idx.to_dict() for idx in created["index_params"]}
+        self.assertEqual("BM25", indexes["sparse_embedding"]["metric_type"])
+        self.assertNotIn("drop_ratio_build", indexes["sparse_embedding"])
 
     def test_existing_versioned_collection_must_have_explicit_schema(self):
         class Client:

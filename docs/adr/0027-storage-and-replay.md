@@ -21,6 +21,12 @@
 
 发布先写候选数据并核验清单，最后由 PostgreSQL 事务检查任务所有权、发布序号及预期旧版本，再切换当前指针。Milvus 写入和 PostgreSQL 提交跨两个存储系统，原子性由**检索可见版本**的切换实现。旧版清理失败时可以单独重试。保留以上四张任务和清单表。清单与清理任务的完成记录一起提交。失败、旧执行者和重试都不能提前释放清单。
 
+### 混合检索的索引
+
+Milvus 用中文分词器和 BM25 函数生成稀疏向量，与 BGE-M3 向量一起交给 `hybrid_search` 和 `RRFRanker`。保留查询参数 `drop_ratio_search=0.2`。[Milvus 2.5.4 起不再使用构建参数 `drop_ratio_build`](https://milvus.io/docs/v2.5.x/index.md)。项目不调用 [`TEXT_MATCH`](https://milvus.io/docs/v2.5.x/keyword-match.md)，新集合无需为它额外建倒排索引。
+
+本地 Milvus 2.5.27 在相同的 81 个叶子、14 条中文查询下，分别打开和关闭 `enable_match`，再去掉无效构建参数。三种设置的 102 个 BM25 命中和 168 个混合命中的 ID、顺序和分数逐项一致。加入其他租户样本扩到 1,296 行后结果仍一致。两种规模分别省去 MinIO `text_log` 目录 22,745 和 106,640 字节，含目录元数据。这个样本用于检查检索是否改变，不代表通用准确率。
+
 ### 并行检索的连接归属
 
 [PyMilvus 2.5.18](https://github.com/milvus-io/pymilvus/blob/v2.5.18/pymilvus/milvus_client/_utils.py)默认会让同一地址和身份的客户端共用一个连接别名。两个子问题交错检索时，先完成的分支关闭连接，另一个分支可能失去通道，等到 30 秒后才报告超时。

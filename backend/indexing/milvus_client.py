@@ -260,7 +260,6 @@ class MilvusStore:
             max_length=65535,
             enable_analyzer=True,
             analyzer_params={"type": "chinese"},
-            enable_match=True,
         )
         schema.add_field("filename", DataType.VARCHAR, max_length=255)
         schema.add_field("file_type", DataType.VARCHAR, max_length=50)
@@ -304,7 +303,6 @@ class MilvusStore:
             field_name="sparse_embedding",
             index_type="SPARSE_INVERTED_INDEX",
             metric_type="BM25",
-            params={"drop_ratio_build": 0.2},
         )
         client.create_collection(
             collection_name=collection_name,
