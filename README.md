@@ -2,7 +2,7 @@
 
 SuperMew 是一个桌面端知识库助手。上传一份产品手册，试着问「节能模式能用多久」，你可以在同一个对话里看到它找了哪些段落、为什么需要追问，以及回答里的每个数字来自哪里。
 
-[运行示例](#用一份手册看懂检索) · [源码导读](#从一次提问读源码) · [部署与升级](docs/runbooks/deployment.md) · [存储与回放](docs/adr/0027-storage-and-replay.md) · [Ask Zread](https://zread.ai/icey1287/SuperMew)
+[源码导读](#从一次提问读源码) · [部署与升级](docs/runbooks/deployment.md) · [存储与回放](docs/adr/0027-storage-and-replay.md) · [Ask Zread](https://zread.ai/icey1287/SuperMew)
 
 - **查原文**　点击答案中的 `[n]` 或右侧「知识脉络」里的来源卡片，跳到文件、页码或章节和完整段落。展开检索过程，还能对照改写前后的候选和每个子问题的证据。
 - **多 Agent 并行**　复杂问题由 LangGraph 拆为子问题。每个分支独立检索并判断证据。合并时按各分支的名次交错取证、去重，再组织回答。
