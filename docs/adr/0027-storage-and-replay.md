@@ -31,6 +31,14 @@ Milvus 2.5.27 的强一致查询要求 `offset + limit` 不超过 16,384。小�
 
 [父块存储](../../backend/indexing/parent_chunk_store.py)先在同批缓存中找根块，未请求的根块再用一次 `MGET` 批量取回。冷缓存按主键自连接，一次 SQL 读齐正文与所属层级，回填时仍保留引用。缓存冲突时失效并回源，数据库缺少根块或摘要不符时报告错误。版本发布继续核对每个逻辑 ID，清理继续按整个版本失效。合并后的段落进入对话时已经还原完整原文，因此替换文件、清理索引都不影响历史引用。
 
+### 分块和合并保留哪些规则
+
+[LangChain 的 ParentDocumentRetriever](https://reference.langchain.com/python/langchain-classic/retrievers/parent_document_retriever/ParentDocumentRetriever)从子块取回父文档。[Milvus 分组搜索](https://milvus.io/docs/v2.5.x/grouping-search.md)按字段分组选取命中。这里每一层都需统计命中的兄弟块，保留未达到阈值的子块，再把满足条件的组提升一级。继续使用这两步合并，之后才[执行重排](0013-async-provider-runtime.md#重排在合并后进行)。
+
+[HTML 解析](../../backend/indexing/html_processor.py)保留有正文的前言，把只有一级标题的前言作为各节上下文。取 6 份 HTML 的相同正文，对照 [LangChain HTML 切分器](https://docs.langchain.com/oss/python/integrations/splitters/split_html)。现有规则生成 12 节。`HTMLHeaderTextSplitter` 生成 29 段，含单独的标题。`HTMLSemanticPreservingSplitter` 在 2,400 字限制下生成 15 段，会提前切开长章节，部分二级标题缺少总标题上下文。保留现有章节编号和原文定位。
+
+已知限制是嵌套列表的内层文字可能同时出现在父项和子项里。另用相同的 81 个叶子和 21 条查询，对照按最近块提取、只取最外块、保留列表符号三种写法。验收样例由 56 字减至 40 字或带符号的 48 字，BM25 前 12 条的命中顺序不变，但混合召回中“第二次核对功率”的正确段落从第一降至第二。三种写法均未采用。这个问题和存储层共享相同父块正文分别处理。
+
 ### 混合检索的索引
 
 Milvus 用中文分词器和 BM25 函数生成稀疏向量，与 BGE-M3 向量一起交给 `hybrid_search` 和 `RRFRanker`。保留查询参数 `drop_ratio_search=0.2`。[Milvus 2.5.4 起不再使用构建参数 `drop_ratio_build`](https://milvus.io/docs/v2.5.x/index.md)。项目不调用 [`TEXT_MATCH`](https://milvus.io/docs/v2.5.x/keyword-match.md)，新集合无需为它额外建倒排索引。
