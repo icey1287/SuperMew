@@ -77,7 +77,7 @@ def link_final_evidence(db: Session, message: Message) -> None:
         .with_for_update()
         .first()
     )
-    if not checkpoint or checkpoint.next_nodes_json:
+    if not checkpoint or not checkpoint.state_json.get("docs"):
         return
     state = checkpoint.state_json
     linked = deepcopy(state)

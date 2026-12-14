@@ -64,9 +64,7 @@ class Thread(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     thread_id: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
-    status: Mapped[str] = mapped_column(
-        String(24), default="active", nullable=False, index=True
-    )
+    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_sequence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -131,7 +129,7 @@ class Run(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     tenant_id: Mapped[str] = mapped_column(
-        String(64), default="default", nullable=False, index=True
+        String(64), default="default", nullable=False
     )
     channel: Mapped[str] = mapped_column(String(32), default="run", nullable=False)
     approved_tools_json: Mapped[list] = mapped_column(
@@ -211,13 +209,10 @@ class Message(Base):
     run_id: Mapped[str | None] = mapped_column(
         ForeignKey("runs.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    client_message_id: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, index=True
-    )
+    client_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     message_type: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    content_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(
         String(24), default="completed", nullable=False, index=True
     )
@@ -240,23 +235,22 @@ class RunEvent(Base):
         Index(
             "ix_run_events_pending",
             "id",
-            postgresql_where=text(
-                "published_at IS NULL AND publish_attempts IS NOT NULL"
-            ),
-            sqlite_where=text("published_at IS NULL AND publish_attempts IS NOT NULL"),
+            postgresql_where=text("published_at IS NULL"),
+            sqlite_where=text("published_at IS NULL"),
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_id: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
     run_id: Mapped[str] = mapped_column(
-        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False
     )
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    event_type: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
-    # NULL 次数只用于旧库中从未进入投递队列的历史事件。
-    publish_attempts: Mapped[int | None] = mapped_column(Integer, default=0)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    publish_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     published_at: Mapped[datetime | None] = mapped_column(DateTime)
     payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -279,25 +273,15 @@ class RunCheckpoint(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[str] = mapped_column(
-        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    thread_ref_id: Mapped[int] = mapped_column(
-        ForeignKey("threads.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False
     )
     checkpoint_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    hitl_token: Mapped[str | None] = mapped_column(
-        String(128), unique=True, nullable=True
-    )
-    interrupt_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    hitl_token: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     resume_idempotency_key: Mapped[str | None] = mapped_column(
         String(128), nullable=True
     )
-    resume_payload_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    resume_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     state_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    next_nodes_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
@@ -363,9 +347,7 @@ class ModelProfile(Base):
         String(32), default="json_schema", server_default="json_schema", nullable=False
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    source: Mapped[str] = mapped_column(
-        String(24), default="user", nullable=False, index=True
-    )
+    source: Mapped[str] = mapped_column(String(24), default="user", nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -445,7 +427,7 @@ class CapabilitySkillProfile(Base):
         JSON, default=list, nullable=False
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    source: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
     created_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -476,7 +458,7 @@ class CapabilityHttpToolProfile(Base):
     name: Mapped[str] = mapped_column(String(128), primary_key=True)
     version: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str] = mapped_column(String(1000), nullable=False)
-    group: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    group: Mapped[str] = mapped_column(String(128), nullable=False)
     endpoint: Mapped[str] = mapped_column(String(2048), nullable=False)
     method: Mapped[str] = mapped_column(String(8), nullable=False)
     input_schema_json: Mapped[dict] = mapped_column(JSON, nullable=False)
@@ -640,9 +622,7 @@ class Document(Base):
     )
     publication_fence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     version_counter: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    status: Mapped[str] = mapped_column(
-        String(32), default="pending", nullable=False, index=True
-    )
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
@@ -981,26 +961,19 @@ class ParentChunk(Base):
     __tablename__ = "parent_chunks"
 
     chunk_id: Mapped[str] = mapped_column(String(512), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(
-        String(64), default="default", nullable=False, index=True
-    )
-    knowledge_base_id: Mapped[str] = mapped_column(
-        String(64), default="", nullable=False, index=True
-    )
-    document_id: Mapped[str] = mapped_column(
-        String(64), default="", nullable=False, index=True
-    )
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    knowledge_base_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(64), nullable=False)
     document_version_id: Mapped[str] = mapped_column(
-        String(64), default="", nullable=False, index=True
+        String(64), nullable=False, index=True
     )
-    section_id: Mapped[str] = mapped_column(String(256), default="", nullable=False)
-    index_version: Mapped[str] = mapped_column(String(64), default="v1", nullable=False)
+    section_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    index_version: Mapped[str] = mapped_column(String(64), nullable=False)
     acl_tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    content_hash: Mapped[str] = mapped_column(CHAR(64), default="", nullable=False)
+    content_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    filename: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_type: Mapped[str] = mapped_column(String(50), default="", nullable=False)
-    file_path: Mapped[str] = mapped_column(String(1024), default="", nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     parent_chunk_id: Mapped[str] = mapped_column(
         String(512), default="", nullable=False

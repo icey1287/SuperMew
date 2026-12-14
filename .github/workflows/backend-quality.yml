@@ -65,12 +65,12 @@ jobs:
       - name: Validate Skill and Tool Registry
         run: uv run --no-sync python -m backend.tools.registry_cli validate
 
-      - name: Exercise production Alembic chain on PostgreSQL
+      - name: Verify fresh Alembic schema on PostgreSQL
         env:
           DATABASE_URL: postgresql+psycopg2://supermew_ci:ci-only-password@127.0.0.1:5432/supermew_ci
         run: |
           uv run --no-sync alembic upgrade head
-          MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py::test_postgres_outbox_upgrade
+          MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py::test_postgres_fresh_baseline
 
       - name: Verify cross-instance refresh rotation on PostgreSQL
         env:

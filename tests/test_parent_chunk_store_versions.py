@@ -51,7 +51,6 @@ def parent_chunk(chunk_id, *, version="version-1", tenant="tenant-1", index="v2"
         text=f"text {chunk_id}",
         filename="doc.pdf",
         file_type="PDF",
-        file_path="/tmp/doc.pdf",
         page_number=1,
         parent_chunk_id="",
         root_chunk_id=chunk_id,
@@ -116,6 +115,16 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         cached = self.cache.values[f"parent_chunk:{document['chunk_id']}"]
         self.assertEqual("version-1", cached["document_version_id"])
         self.assertEqual("b" * 64, cached["content_hash"])
+        self.assertNotIn("file_path", cached)
+
+    def test_invalid_persisted_identity_cannot_masquerade_as_a_cache_miss(self):
+        row = parent_chunk("invalid")
+        row.content_hash = "bad"
+        with self.session_factory.begin() as db:
+            db.add(row)
+        with self.assertRaisesRegex(ValueError, "content_hash"):
+            self.store.get_documents_by_ids(["invalid"])
+        self.assertFalse(self.cache.writes)
 
     def test_batch_upsert_inserts_and_updates_without_a_read_per_chunk(self):
         docs = [self.store._to_dict(parent_chunk(str(i))) for i in range(10)]

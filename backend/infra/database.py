@@ -47,8 +47,9 @@ def assert_schema_current() -> None:
     if current != expected:
         raise RuntimeError(
             "数据库 schema 版本不匹配："
-            f"current={current or 'none'} expected={expected}；"
-            "请先执行 `uv run alembic upgrade head`"
+            f"current={current or 'none'} expected={expected}。"
+            "首次部署请在空库执行 `uv run alembic upgrade head`。"
+            "旧迁移链不能直接升级，参见 docs/runbooks/deployment.md。"
         )
 
 

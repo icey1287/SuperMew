@@ -251,7 +251,6 @@ class DocumentLoader:
             number = page.metadata.get("page", index)
             base_doc = {
                 "filename": sanitize_text(filename),
-                "file_path": sanitize_text(file_path),
                 "file_type": kind,
                 "page_number": number,
                 **self._artifact_metadata_for_page(page.metadata, metadata, number),

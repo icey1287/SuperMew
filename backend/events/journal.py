@@ -183,10 +183,7 @@ class RunEventJournal:
         with self._session_factory() as db:
             rows = (
                 self._events(db)
-                .filter(
-                    RunEvent.published_at.is_(None),
-                    RunEvent.publish_attempts.is_not(None),
-                )
+                .filter(RunEvent.published_at.is_(None))
                 .order_by(RunEvent.id)
                 .limit(limit)
             )

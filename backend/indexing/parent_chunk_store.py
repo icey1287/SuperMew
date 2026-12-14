@@ -72,7 +72,7 @@ def _artifact_identity(value: dict) -> dict[str, str]:
     return identity
 
 
-def _is_current_artifact(value: dict) -> bool:
+def _valid_cached_identity(value: dict) -> bool:
     try:
         _artifact_identity(value)
     except (TypeError, ValueError):
@@ -89,7 +89,6 @@ class ParentChunkStore:
             "text": item.text,
             "filename": item.filename,
             "file_type": item.file_type,
-            "file_path": item.file_path,
             "page_number": item.page_number,
             "chunk_id": item.chunk_id,
             "parent_chunk_id": item.parent_chunk_id,
@@ -149,7 +148,6 @@ class ParentChunkStore:
                         "text": doc.get("text", ""),
                         "filename": doc.get("filename", ""),
                         "file_type": doc.get("file_type", ""),
-                        "file_path": doc.get("file_path", ""),
                         "page_number": int(doc.get("page_number", 0) or 0),
                         "parent_chunk_id": doc.get("parent_chunk_id", ""),
                         "root_chunk_id": doc.get("root_chunk_id", ""),
@@ -202,7 +200,7 @@ class ParentChunkStore:
             if (
                 isinstance(item, dict)
                 and item.get("chunk_id") == chunk_id
-                and _is_current_artifact(item)
+                and _valid_cached_identity(item)
             ):
                 results[chunk_id] = item
             else:
@@ -220,9 +218,9 @@ class ParentChunkStore:
                 )
                 for row in rows:
                     payload = self._to_dict(row)
-                    if _is_current_artifact(payload):
-                        results[row.chunk_id] = payload
-                        refill[keys[row.chunk_id]] = payload
+                    _artifact_identity(payload)
+                    results[row.chunk_id] = payload
+                    refill[keys[row.chunk_id]] = payload
             if refill:
                 cache.set_many_json(refill)
 

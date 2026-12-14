@@ -194,6 +194,11 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             db.add(
                 ParentChunk(
                     chunk_id="v2::chunk",
+                    tenant_id="default",
+                    knowledge_base_id="kb",
+                    section_id="section",
+                    index_version="index",
+                    content_hash="b" * 64,
                     document_id="doc",
                     document_version_id="v2",
                     filename="说明.pdf",
