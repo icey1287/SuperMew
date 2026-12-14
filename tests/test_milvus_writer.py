@@ -92,7 +92,6 @@ def versioned_document(index, *, version="version-1", document="doc-1"):
         "section_id": "section-1",
         "acl_tags": ["team:legal", "team:legal", ""],
         "index_version": "index-v2",
-        "content_hash": f"{index + 1:064x}",
         "chunk_level": 3,
         "chunk_idx": index,
     }

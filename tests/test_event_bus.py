@@ -143,7 +143,6 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                     "document_version_id": "v1",
                     "index_version": "index",
                     "section_id": "section",
-                    "content_hash": "a" * 64,
                 }
             ]
         }
@@ -172,7 +171,6 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
             "document_version_id": "v1",
             "index_version": "index",
             "section_id": "section",
-            "content_hash": "a" * 64,
         }
         trace = {
             "retrieved_chunks": [chunk],
@@ -196,7 +194,6 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                     knowledge_base_id="kb",
                     section_id="section",
                     index_version="index",
-                    content_hash="b" * 64,
                     document_id="doc",
                     document_version_id="v2",
                     filename="说明.pdf",

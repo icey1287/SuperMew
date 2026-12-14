@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
-    CHAR,
     BigInteger,
     CheckConstraint,
     JSON,
@@ -824,7 +823,6 @@ class IndexManifest(Base):
     )
     section_id: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     chunk_level: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    content_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     indexed_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )
@@ -852,7 +850,6 @@ class ParentChunk(Base):
     section_id: Mapped[str] = mapped_column(String(256), nullable=False)
     index_version: Mapped[str] = mapped_column(String(64), nullable=False)
     acl_tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
-    content_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     # NULL 只表示本段完整复用直属 L1 的正文。ID、位置与层级始终独立。
     text: Mapped[str | None] = mapped_column(Text)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)

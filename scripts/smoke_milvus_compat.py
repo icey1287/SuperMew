@@ -40,7 +40,6 @@ def _row(
         "section_id": f"section-{index}",
         "acl_tags": ["public"],
         "index_version": "index-smoke",
-        "content_hash": ("a" if index == 0 else "b") * 64,
     }
 
 

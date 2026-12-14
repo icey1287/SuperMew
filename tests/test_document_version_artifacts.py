@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 
 from backend.indexing.document_loader import (
     DocumentArtifactMetadata,
@@ -59,7 +58,7 @@ def test_versioned_chunk_ids_are_stable_and_do_not_collide(tmp_path):
     ]
 
 
-def test_every_chunk_carries_normalized_artifact_metadata_and_content_hash(tmp_path):
+def test_every_chunk_carries_normalized_artifact_metadata(tmp_path):
     path = _write_html(tmp_path, "<h1>Guide</h1><p>Stable content.</p>")
 
     documents = _loader().load_document(
@@ -77,10 +76,7 @@ def test_every_chunk_carries_normalized_artifact_metadata_and_content_hash(tmp_p
         assert document["section_id"] == "section-explicit"
         assert document["acl_tags"] == ["reader", "研发"]
         assert document["index_version"] == "index-v3"
-        assert (
-            document["content_hash"]
-            == hashlib.sha256(document["text"].encode("utf-8")).hexdigest()
-        )
+        assert document["text"]
 
 
 def test_html_heading_is_context_for_sections_not_a_separate_hit(tmp_path):
@@ -127,10 +123,6 @@ def test_unbroken_html_paragraph_does_not_leave_an_empty_heading(tmp_path):
     assert "09:30" in leaves[0]
     assert sum("Opening hours" in text for text in leaves) == 1
     assert max(map(len, leaves)) <= 600
-    for chunk in chunks:
-        assert (
-            chunk["content_hash"] == hashlib.sha256(chunk["text"].encode()).hexdigest()
-        )
 
 
 def test_short_html_does_not_lose_text_outside_paragraph_tags(tmp_path):

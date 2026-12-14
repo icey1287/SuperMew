@@ -87,7 +87,6 @@ class RagTraceSchemaTests(unittest.TestCase):
                         "document_version_id": "version-v2",
                         "section_id": "page:3",
                         "index_version": "catalog-v1",
-                        "content_hash": "b" * 64,
                         "merged_from_children": False,
                         "private_metadata": "must-not-persist",
                     }
@@ -98,7 +97,6 @@ class RagTraceSchemaTests(unittest.TestCase):
         chunk = trace["retrieved_chunks"][0]
         self.assertEqual("doc-1", chunk["document_id"])
         self.assertEqual("version-v2", chunk["document_version_id"])
-        self.assertEqual("b" * 64, chunk["content_hash"])
         self.assertEqual(3, chunk["chunk_level"])
         self.assertNotIn("private_metadata", chunk)
 
@@ -118,7 +116,6 @@ class RagTraceSchemaTests(unittest.TestCase):
                             "filename": "guide.pdf",
                             "chunk_id": "version::chunk",
                             "document_version_id": "version-v2",
-                            "content_hash": "",
                         }
                     ]
                 }

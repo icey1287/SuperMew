@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from functools import cache
@@ -25,7 +24,6 @@ from backend.indexing.manifest import IndexVersionVerification, expected_chunk_s
 from backend.security.milvus_filters import version_scope_filter
 
 QUERY_MAX_LIMIT = 16384
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 CATALOG_METADATA_FIELDS = [
     "tenant_id",
@@ -35,7 +33,6 @@ CATALOG_METADATA_FIELDS = [
     "section_id",
     "acl_tags",
     "index_version",
-    "content_hash",
 ]
 RETRIEVAL_OUTPUT_FIELDS = [
     "text",
@@ -144,8 +141,6 @@ def _format_retrieval_hit(hit: Mapping) -> dict:
     tags = entity["acl_tags"]
     if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence):
         raise ValueError("invalid Milvus acl_tags")
-    if not _SHA256_RE.fullmatch(entity["content_hash"]):
-        raise ValueError("Milvus hit has an invalid content_hash")
     distance = hit.get("distance")
     if (
         isinstance(distance, bool)
@@ -301,7 +296,6 @@ class MilvusStore:
             max_length=256,
         )
         schema.add_field("index_version", DataType.VARCHAR, max_length=64)
-        schema.add_field("content_hash", DataType.VARCHAR, max_length=64)
 
         bm25_function = Function(
             name="text_bm25_emb",

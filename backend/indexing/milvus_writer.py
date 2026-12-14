@@ -1,6 +1,5 @@
 """文档版本向量化、精确核验与按版本清理。"""
 
-import re
 import time
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
@@ -28,7 +27,6 @@ _VERSION_SCOPE_FIELDS = (
     "document_version_id",
     "index_version",
 )
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 @dataclass(frozen=True)
@@ -245,8 +243,6 @@ class MilvusWriter:
                     normalized[field] = _normalize_acl_tags(document.get(field))
                 else:
                     normalized[field] = _required_string(document, field)
-            if not _SHA256_RE.fullmatch(normalized["content_hash"]):
-                raise ValueError("content_hash must be a SHA-256 hex digest")
 
             chunk_id = _required_string(document, "chunk_id")
             if chunk_id in rows:

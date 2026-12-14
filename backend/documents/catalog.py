@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -32,7 +31,6 @@ from backend.security.uploads import StoredUpload
 
 
 SessionFactory = Callable[[], Session]
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class DocumentVersionStatus(StrEnum):
@@ -82,7 +80,6 @@ class WorkerStatus(StrEnum):
 @dataclass(frozen=True)
 class ManifestEntry:
     chunk_id: str
-    content_hash: str
     store_kind: str = "vector"
     section_id: str = ""
     chunk_level: int = 0
@@ -265,17 +262,6 @@ def _required_text(value: str, field: str, maximum: int) -> str:
         raise AppError(
             ErrorCode.INVALID_REQUEST,
             f"{field} 必须为 1-{maximum} 个字符",
-            status_code=400,
-        )
-    return normalized
-
-
-def _content_hash(value: str) -> str:
-    normalized = str(value or "").strip().lower()
-    if not _SHA256_RE.fullmatch(normalized):
-        raise AppError(
-            ErrorCode.INVALID_REQUEST,
-            "content_sha256 必须是 64 位十六进制摘要",
             status_code=400,
         )
     return normalized
@@ -990,7 +976,6 @@ class DocumentCatalog:
             value if isinstance(value, ManifestEntry) else ManifestEntry(**dict(value))
         )
         chunk_id = _required_text(entry.chunk_id, "chunk_id", 512)
-        content_hash = _content_hash(entry.content_hash)
         store_kind = _required_text(entry.store_kind, "store_kind", 32)
         if store_kind not in {"vector", "parent"}:
             raise AppError(
@@ -1007,7 +992,6 @@ class DocumentCatalog:
             )
         return ManifestEntry(
             chunk_id=chunk_id,
-            content_hash=content_hash,
             store_kind=store_kind,
             section_id=section_id,
             chunk_level=int(entry.chunk_level),
@@ -1083,7 +1067,6 @@ class DocumentCatalog:
                             store_kind=entry.store_kind,
                             section_id=entry.section_id,
                             chunk_level=entry.chunk_level,
-                            content_hash=entry.content_hash,
                             indexed_at=now,
                         )
                         for entry in normalized.values()

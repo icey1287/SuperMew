@@ -1,6 +1,5 @@
 """文档加载和分片服务"""
 
-import hashlib
 import re
 import unicodedata
 from collections.abc import Iterator, Sequence
@@ -144,10 +143,6 @@ class DocumentLoader:
         return f"{document_version_id}::{chunk_path}"
 
     @staticmethod
-    def _content_hash(text: str) -> str:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    @staticmethod
     def _artifact_metadata_for_page(
         raw_metadata: dict,
         metadata: DocumentArtifactMetadata,
@@ -223,7 +218,6 @@ class DocumentLoader:
                         "root_chunk_id": root_id or chunk_id,
                         "chunk_level": level,
                         "chunk_idx": start_index + len(chunks),
-                        "content_hash": self._content_hash(chunk_text),
                     }
                 )
                 if level < len(splitters):

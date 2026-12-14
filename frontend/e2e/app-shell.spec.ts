@@ -92,7 +92,6 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
     document_version_id: 'version-e2e-1',
     section_id: 'section-e2e-1',
     index_version: 'index-e2e-1',
-    content_hash: 'b'.repeat(64),
   };
   let createRequest: Record<string, unknown> | null = null;
   let createThreadRequest: Record<string, unknown> | null = null;

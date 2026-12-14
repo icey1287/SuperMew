@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -43,7 +42,6 @@ def _chunk(version_id: str, level: int, index: int) -> dict:
         "section_id": "page:1",
         "acl_tags": [],
         "index_version": "catalog-v1",
-        "content_hash": hashlib.sha256(text.encode()).hexdigest(),
     }
 
 

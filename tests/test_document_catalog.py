@@ -1,4 +1,3 @@
-import hashlib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,10 +29,6 @@ from backend.documents.catalog import (
     IndexJobStatus,
     ManifestEntry,
 )
-
-
-def digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class DocumentCatalogTests(unittest.TestCase):
@@ -92,8 +87,6 @@ class DocumentCatalogTests(unittest.TestCase):
         }
 
     def stage(self, reservation, execution=None):
-        vector_hash = digest(f"{reservation.version.id}:vector")
-        parent_hash = digest(f"{reservation.version.id}:parent")
         return self.catalog.record_manifest(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
@@ -101,14 +94,12 @@ class DocumentCatalogTests(unittest.TestCase):
             entries=[
                 ManifestEntry(
                     chunk_id=f"{reservation.version.id}:chunk:0",
-                    content_hash=vector_hash,
                     store_kind="vector",
                     section_id="section-1",
                     chunk_level=1,
                 ),
                 ManifestEntry(
                     chunk_id=f"{reservation.version.id}:parent:0",
-                    content_hash=parent_hash,
                     store_kind="parent",
                     section_id="section-1",
                     chunk_level=0,
@@ -356,7 +347,6 @@ class DocumentCatalogTests(unittest.TestCase):
         reservation = self.reserve("version-one")
         duplicate = ManifestEntry(
             chunk_id="duplicate",
-            content_hash=digest("chunk"),
             store_kind="vector",
         )
         with self.assertRaises(AppError):

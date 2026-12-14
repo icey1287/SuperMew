@@ -33,9 +33,6 @@ class RetrievedChunk(StrictSchema):
     document_version_id: str = Field(min_length=1)
     section_id: str = Field(min_length=1)
     index_version: str = Field(min_length=1)
-    content_hash: str = Field(
-        pattern=r"^[0-9a-fA-F]{64}$",
-    )
     merged_from_children: Optional[bool] = None
     merged_child_count: Optional[int] = Field(default=None, ge=0)
 

@@ -1,6 +1,5 @@
 import asyncio
 import importlib.util
-import hashlib
 import inspect
 import types
 import time
@@ -108,7 +107,6 @@ def _doc(text, chunk_id="chunk-1", filename="doc.md"):
         "document_version_id": "version-1",
         "section_id": "section-1",
         "index_version": "catalog-v1",
-        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 

@@ -51,7 +51,7 @@ _Avoid_: Replacement file、latest upload
 _Avoid_: Run、BackgroundTask
 
 **Evidence**:
-带 Document Version、chunk、来源和内容哈希身份的可引用检索材料。
+可按文档版本、分块 ID 和来源定位的原文片段。
 _Avoid_: Context text、raw chunk
 
 **Web Source ID**:

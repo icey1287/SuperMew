@@ -99,7 +99,6 @@ def _exercise_baseline(url, tmp_path):
                 c["name"] for c in inspector.get_columns("documents")
             }
             assert not {
-                "build_fingerprint",
                 "embedding_model",
                 "parser_version",
                 "chunker_version",

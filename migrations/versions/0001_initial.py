@@ -28,7 +28,6 @@ def upgrade() -> None:
         sa.Column("section_id", sa.String(length=256), nullable=False),
         sa.Column("index_version", sa.String(length=64), nullable=False),
         sa.Column("acl_tags", sa.JSON(), nullable=False),
-        sa.Column("content_hash", sa.CHAR(length=64), nullable=False),
         sa.Column("text", sa.Text(), nullable=True),
         sa.Column("filename", sa.String(length=255), nullable=False),
         sa.Column("file_type", sa.String(length=50), nullable=False),
@@ -614,7 +613,6 @@ def upgrade() -> None:
         sa.Column("store_kind", sa.String(length=32), nullable=False),
         sa.Column("section_id", sa.String(length=256), nullable=False),
         sa.Column("chunk_level", sa.Integer(), nullable=False),
-        sa.Column("content_hash", sa.CHAR(length=64), nullable=False),
         sa.Column("indexed_at", sa.DateTime(), nullable=False),
         sa.ForeignKeyConstraint(
             ["document_version_id"], ["document_versions.id"], ondelete="CASCADE"

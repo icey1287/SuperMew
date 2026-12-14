@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -40,10 +39,6 @@ from backend.documents.worker import (
     IndexingWorkerConfig,
     default_indexing_worker_id,
 )
-
-
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def test_configured_worker_id_is_only_a_prefix_and_each_process_is_unique(monkeypatch):
@@ -118,14 +113,12 @@ def _manifest(version_id: str) -> list[ManifestEntry]:
     return [
         ManifestEntry(
             chunk_id=f"{version_id}:leaf:0",
-            content_hash=_digest(f"{version_id}:leaf"),
             store_kind="vector",
             section_id="section-1",
             chunk_level=3,
         ),
         ManifestEntry(
             chunk_id=f"{version_id}:parent:0",
-            content_hash=_digest(f"{version_id}:parent"),
             store_kind="parent",
             section_id="section-1",
             chunk_level=2,

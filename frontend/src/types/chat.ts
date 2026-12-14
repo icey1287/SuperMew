@@ -20,7 +20,6 @@ export interface RetrievedChunk {
   document_version_id: string;
   section_id: string;
   index_version: string;
-  content_hash: string;
   merged_from_children?: boolean;
   merged_child_count?: number;
 }

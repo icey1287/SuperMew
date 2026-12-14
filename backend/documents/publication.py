@@ -196,7 +196,6 @@ class DocumentPublication:
         return [
             ManifestEntry(
                 chunk_id=str(document["chunk_id"]),
-                content_hash=str(document["content_hash"]),
                 store_kind=store_kind,
                 section_id=str(document.get("section_id", "")),
                 chunk_level=int(document.get("chunk_level", 0) or 0),

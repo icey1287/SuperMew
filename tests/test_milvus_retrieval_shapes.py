@@ -28,7 +28,6 @@ def versioned_entity():
         "section_id": "section-1",
         "acl_tags": ["team:legal"],
         "index_version": "index-v2",
-        "content_hash": "a" * 64,
     }
 
 
@@ -169,10 +168,20 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
                 ):
                     self._hybrid(self._store([[hit]]))
 
-    def test_invalid_content_hash_cannot_be_used_as_evidence(self):
-        entity = {**versioned_entity(), "content_hash": "not-a-sha256"}
-        with self.assertRaises(ValueError):
-            self._hybrid(self._store([[{"id": 8, "distance": 0.9, "entity": entity}]]))
+    def test_catalog_projection_requires_only_document_scope_and_access(self):
+        self.assertCountEqual(
+            [
+                "tenant_id",
+                "knowledge_base_id",
+                "document_id",
+                "document_version_id",
+                "section_id",
+                "acl_tags",
+                "index_version",
+            ],
+            milvus.CATALOG_METADATA_FIELDS,
+        )
+        self.assertCountEqual(versioned_entity(), milvus.RETRIEVAL_OUTPUT_FIELDS)
 
     def test_invalid_hybrid_parameters_propagate(self):
         store = self._store([[]])

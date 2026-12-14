@@ -1,8 +1,6 @@
 """父级分块文档存储（用于 Auto-merging Retriever）。"""
 
-import re
 from collections.abc import Iterable
-from hashlib import sha256
 from itertools import batched
 
 from sqlalchemy.dialects.postgresql import insert
@@ -12,9 +10,6 @@ from backend.db.models import ParentChunk
 from backend.indexing.manifest import IndexVersionVerification, expected_chunk_set
 from backend.infra.cache import cache
 from backend.infra.database import SessionLocal
-
-
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _scope_value(field: str, value: str) -> str:
@@ -53,17 +48,11 @@ _SHARED_FIELDS = (
     "file_type",
     "page_number",
     "acl_tags",
-    "content_hash",
 )
 
 
 def _artifact_identity(value: dict) -> dict[str, str]:
-    identity = {field: _scope_value(field, value.get(field)) for field in _SCOPE_FIELDS}
-    content_hash = _scope_value("content_hash", value.get("content_hash"))
-    if not _SHA256_RE.fullmatch(content_hash):
-        raise ValueError("content_hash must be a SHA-256 hex digest")
-    identity["content_hash"] = content_hash
-    return identity
+    return {field: _scope_value(field, value.get(field)) for field in _SCOPE_FIELDS}
 
 
 def _valid_parent_row(value: dict) -> bool:
@@ -84,7 +73,7 @@ def _valid_parent_row(value: dict) -> bool:
 
 
 def _can_share_text(child: dict, root: dict | None) -> bool:
-    """只沿真实的 L2 → L1 链接共享，不能仅凭内容哈希或 ID 序号推断。"""
+    """只沿同一来源、同一权限下的 L2 → L1 链接读取共享正文。"""
     return (
         child["chunk_level"] == 2
         and root is not None
@@ -93,7 +82,6 @@ def _can_share_text(child: dict, root: dict | None) -> bool:
         and child["parent_chunk_id"] == child["root_chunk_id"] == root["chunk_id"]
         and root["chunk_id"] == root.get("root_chunk_id")
         and all(key in child and child[key] == root.get(key) for key in _SHARED_FIELDS)
-        and sha256(root["text"].encode()).hexdigest() == child["content_hash"]
     )
 
 

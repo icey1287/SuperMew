@@ -1,4 +1,3 @@
-from hashlib import sha256
 import unittest
 from unittest.mock import patch
 
@@ -48,7 +47,6 @@ def parent_chunk(chunk_id, *, version="version-1", tenant="tenant-1", index="v2"
         section_id="section-1",
         index_version=index,
         acl_tags=["team:legal"],
-        content_hash="a" * 64,
         text=f"text {chunk_id}",
         filename="doc.pdf",
         file_type="PDF",
@@ -82,7 +80,6 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
     def _same_text_pair(self, suffix):
         root = self.store._to_dict(parent_chunk(f"root-{suffix}"))
         root["text"] = "云帆复核周期为 17 天。"
-        root["content_hash"] = sha256(root["text"].encode()).hexdigest()
         child = {
             **root,
             "chunk_id": f"child-{suffix}",
@@ -95,8 +92,7 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
     def test_identical_levels_share_only_the_text_and_keep_every_logical_id(self):
         root, child = self._same_text_pair("a")
         root2, child2 = self._same_text_pair("b")
-        child2["text"] += "另一段"
-        child2["content_hash"] = sha256(child2["text"].encode()).hexdigest()
+        child2["text"] = child2["text"].replace("17", "18")
         docs = [child, root, root2, child2]
         self.assertEqual(4, self.store.upsert_documents(docs))
         with self.session_factory() as db:
@@ -164,7 +160,6 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
             ("filename", "other.pdf"),
             ("section_id", "other"),
             ("page_number", 2),
-            ("content_hash", "e" * 64),
             ("root_chunk_id", "wrong"),
         ]:
             with self.subTest(field=field):
@@ -211,12 +206,12 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         self.assertEqual([], self.store.get_documents_by_ids(["child-gone"]))
         self.assertNotIn("parent_chunk:child-gone", self.cache.values)
 
-    def test_shared_body_must_still_match_the_alias_after_independent_cache_expiry(
+    def test_missing_cached_root_text_is_refilled_for_a_shared_child(
         self,
     ):
         root, child = self._same_text_pair("a")
         self.store.upsert_documents([root, child])
-        self.cache.values["parent_chunk:root-a"] = {**root, "text": "corrupt"}
+        self.cache.values["parent_chunk:root-a"] = {**root, "text": None}
         self.assertEqual([child], self.store.get_documents_by_ids(["child-a"]))
         self.assertEqual(root, self.cache.values["parent_chunk:root-a"])
 
@@ -239,7 +234,6 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
             "section_id": "section-1",
             "index_version": "index-v2",
             "acl_tags": ["team:legal"],
-            "content_hash": "b" * 64,
         }
 
         self.assertEqual(1, self.store.upsert_documents([document]))
@@ -253,18 +247,16 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
             self.assertEqual("section-1", row.section_id)
             self.assertEqual("index-v2", row.index_version)
             self.assertEqual(["team:legal"], row.acl_tags)
-            self.assertEqual("b" * 64, row.content_hash)
         cached = self.cache.values[f"parent_chunk:{document['chunk_id']}"]
         self.assertEqual("version-1", cached["document_version_id"])
-        self.assertEqual("b" * 64, cached["content_hash"])
         self.assertNotIn("file_path", cached)
 
     def test_invalid_persisted_identity_cannot_masquerade_as_a_cache_miss(self):
         row = parent_chunk("invalid")
-        row.content_hash = "bad"
+        row.section_id = ""
         with self.session_factory.begin() as db:
             db.add(row)
-        with self.assertRaisesRegex(ValueError, "content_hash"):
+        with self.assertRaisesRegex(ValueError, "section_id"):
             self.store.get_documents_by_ids(["invalid"])
         self.assertFalse(self.cache.writes)
 
@@ -321,7 +313,6 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
 
         self.assertEqual(["db-chunk"], [item["chunk_id"] for item in results])
         self.assertEqual("version-1", results[0]["document_version_id"])
-        self.assertEqual("a" * 64, results[0]["content_hash"])
         self.assertEqual(["parent_chunk:stale"], self.cache.deleted)
 
     def test_mixed_hits_misses_and_repeated_ids_fetch_and_fill_once(self):
@@ -439,7 +430,7 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
 
         with self.session_factory() as db:
             row = db.get(ParentChunk, "chunk-2")
-            row.content_hash = ""
+            row.section_id = ""
             db.commit()
         mismatch = self.store.verify_version(
             tenant_id="tenant-1",
