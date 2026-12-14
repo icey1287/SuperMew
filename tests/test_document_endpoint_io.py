@@ -41,7 +41,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/documents/upload", status_by_path)
         self.assertNotIn("/documents/{filename}", status_by_path)
 
-    async def test_list_documents_runs_sync_milvus_work_off_event_loop(self):
+    async def test_list_documents_runs_catalog_query_off_event_loop(self):
         def slow_list():
             time.sleep(0.04)
             return []
@@ -86,16 +86,16 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[[record], []],
             ) as list_catalog,
             patch(
-                "backend.indexing.milvus_client.MilvusStore.session",
+                "backend.indexing.milvus_client.MilvusStore.client",
                 side_effect=AssertionError("document list must not query Milvus"),
-            ) as open_session,
+            ) as open_client,
         ):
             response = await documents.list_documents(None)
 
         self.assertEqual("doc-1", response.documents[0].document_id)
         self.assertEqual(5, response.documents[0].chunk_count)
         list_catalog.assert_called_once()
-        open_session.assert_not_called()
+        open_client.assert_not_called()
 
     async def test_delete_document_submission_runs_off_event_loop(self):
         def slow_delete(filename):
