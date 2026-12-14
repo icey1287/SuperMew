@@ -293,7 +293,6 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertIsNone(job.expected_current_version_id)
         self.assertEqual("publish", job.current_step)
         self.assertEqual([job], self.catalog.list_jobs(tenant_id="tenant-a"))
-        self.assertGreater(result.document.catalog_revision, 0)
 
         repeated = self.catalog.publish(
             job_id=second.job.id,
@@ -632,6 +631,25 @@ class DocumentCatalogTests(unittest.TestCase):
         with self.Session() as db:
             for table in (DocumentVersion, IndexJob, DocumentCleanupJob, IndexManifest):
                 self.assertEqual(0, db.query(table).count(), table.__tablename__)
+
+    def test_document_list_loads_both_versions_without_job_or_catalog_queries(self):
+        first = self.reserve("old")
+        self.publish(first)
+        pending = self.reserve("new")
+        self.reserve("other", name="other.pdf")
+        queries = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def capture(connection, cursor, sql, params, context, many):
+            queries.append(sql.lower())
+
+        docs = self.catalog.list_documents(tenant_id="tenant-a")
+        guide = next(row for row in docs if row.canonical_name == "guide.pdf")
+        self.assertEqual(first.version.id, guide.current_version.id)
+        self.assertEqual(pending.version.id, guide.pending_version.id)
+        self.assertEqual(1, len(queries))
+        self.assertNotIn("index_jobs", queries[0])
+        self.assertNotIn("knowledge_bases", queries[0])
 
     def test_delete_progress_loads_all_outstanding_cleanups_in_two_queries(self):
         for i in range(4):

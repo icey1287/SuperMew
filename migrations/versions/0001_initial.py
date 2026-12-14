@@ -155,7 +155,6 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=160), nullable=False),
         sa.Column("owner_id", sa.Integer(), nullable=False),
         sa.Column("status", sa.String(length=24), nullable=False),
-        sa.Column("catalog_revision", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.ForeignKeyConstraint(["owner_id"], ["users.id"], ondelete="CASCADE"),

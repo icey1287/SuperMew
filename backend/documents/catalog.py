@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from sqlalchemy import Select, and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Query, Session
+from sqlalchemy.orm import joinedload, Query, Session
 from sqlalchemy.orm.query import RowReturningQuery
 
 from backend.core.errors import AppError, ErrorCode
@@ -93,7 +93,6 @@ class KnowledgeBaseRecord:
     name: str
     owner_id: int
     status: str
-    catalog_revision: int
 
 
 @dataclass(frozen=True)
@@ -149,10 +148,8 @@ class DocumentRecord:
     owner_id: int
     status: str
     publication_fence: int
-    catalog_revision: int
     current_version: DocumentVersionRecord | None
     pending_version: DocumentVersionRecord | None
-    pending_job: IndexJobRecord | None
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -299,7 +296,6 @@ class DocumentCatalog:
             name=row.name,
             owner_id=row.owner_id,
             status=row.status,
-            catalog_revision=row.catalog_revision,
         )
 
     @staticmethod
@@ -394,11 +390,6 @@ class DocumentCatalog:
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
-
-    @staticmethod
-    def _bump_revision(knowledge_base: KnowledgeBase, now: datetime) -> None:
-        knowledge_base.catalog_revision += 1
-        knowledge_base.updated_at = now
 
     @staticmethod
     def _assert_index_execution(
@@ -555,9 +546,7 @@ class DocumentCatalog:
     ) -> DocumentVersion | None:
         if not version_id:
             return None
-        version = (
-            db.query(DocumentVersion).filter(DocumentVersion.id == version_id).first()
-        )
+        version = db.get(DocumentVersion, version_id)
         if not version or version.document_id != document.id:
             raise AppError(
                 ErrorCode.CONFLICT,
@@ -574,81 +563,27 @@ class DocumentCatalog:
             .first()
         )
 
-    def _document_records(
-        self,
-        db: Session,
-        documents: Iterable[Document],
-    ) -> list[DocumentRecord]:
-        rows = list(documents)
-        if not rows:
-            return []
-        version_ids = {
-            pointer
-            for row in rows
-            for pointer in (row.current_version_id, row.pending_version_id)
-            if pointer
-        }
-        versions = (
-            db.query(DocumentVersion).filter(DocumentVersion.id.in_(version_ids)).all()
-            if version_ids
-            else []
-        )
-        version_map = {row.id: row for row in versions}
-        pending_ids = {row.pending_version_id for row in rows if row.pending_version_id}
-        jobs = (
-            db.query(IndexJob)
-            .filter(IndexJob.document_version_id.in_(pending_ids))
-            .all()
-            if pending_ids
-            else []
-        )
-        job_map = {row.document_version_id: row for row in jobs}
-        knowledge_base_ids = {row.knowledge_base_id for row in rows}
-        revisions = {
-            row.id: row.catalog_revision
-            for row in db.query(KnowledgeBase)
-            .filter(KnowledgeBase.id.in_(knowledge_base_ids))
-            .all()
-        }
-        records: list[DocumentRecord] = []
-        for document in rows:
-            current = version_map.get(document.current_version_id)
-            pending = version_map.get(document.pending_version_id)
-            for pointer in (current, pending):
-                if pointer and pointer.document_id != document.id:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "文档版本指针不属于当前文档",
-                        status_code=409,
-                    )
-            pending_job = job_map.get(document.pending_version_id)
-            records.append(
-                DocumentRecord(
-                    id=document.id,
-                    tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
-                    canonical_name=document.canonical_name,
-                    owner_id=document.owner_id,
-                    status=document.status,
-                    publication_fence=document.publication_fence,
-                    catalog_revision=revisions.get(document.knowledge_base_id, 0),
-                    current_version=(
-                        self._version_record(current) if current else None
-                    ),
-                    pending_version=(
-                        self._version_record(pending) if pending else None
-                    ),
-                    pending_job=(
-                        self._job_record(pending_job, document=document)
-                        if pending_job
-                        else None
-                    ),
-                    deleted_at=document.deleted_at,
-                    created_at=document.created_at,
-                    updated_at=document.updated_at,
+    def _document_record(self, document: Document) -> DocumentRecord:
+        current, pending = document.current_version, document.pending_version
+        for version in (current, pending):
+            if version and version.document_id != document.id:
+                raise AppError(
+                    ErrorCode.CONFLICT, "文档版本指针不属于当前文档", status_code=409
                 )
-            )
-        return records
+        return DocumentRecord(
+            id=document.id,
+            tenant_id=document.tenant_id,
+            knowledge_base_id=document.knowledge_base_id,
+            canonical_name=document.canonical_name,
+            owner_id=document.owner_id,
+            status=document.status,
+            publication_fence=document.publication_fence,
+            current_version=self._version_record(current) if current else None,
+            pending_version=self._version_record(pending) if pending else None,
+            deleted_at=document.deleted_at,
+            created_at=document.created_at,
+            updated_at=document.updated_at,
+        )
 
     @staticmethod
     def _index_jobs(
@@ -669,13 +604,8 @@ class DocumentCatalog:
         job_id: str,
         tenant_id: str | None,
         lock: bool,
-    ) -> tuple[IndexJob, DocumentVersion, Document, KnowledgeBase]:
-        query = (
-            cls._index_jobs(db)
-            .add_entity(KnowledgeBase)
-            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(IndexJob.id == job_id)
-        )
+    ) -> tuple[IndexJob, DocumentVersion, Document]:
+        query = cls._index_jobs(db).filter(IndexJob.id == job_id)
         if tenant_id is not None:
             query = query.filter(Document.tenant_id == tenant_id)
         if lock:
@@ -722,7 +652,6 @@ class DocumentCatalog:
                         name=normalized_name,
                         owner_id=owner_id,
                         status="active",
-                        catalog_revision=0,
                     )
                     db.add(row)
                     db.flush()
@@ -777,7 +706,7 @@ class DocumentCatalog:
             db = self._session_factory()
             try:
                 with db.begin():
-                    knowledge_base = self._knowledge_base(
+                    self._knowledge_base(
                         db,
                         tenant_id=tenant,
                         knowledge_base_id=knowledge_base_key,
@@ -850,7 +779,7 @@ class DocumentCatalog:
                                 publication_fence=document.publication_fence,
                             )
                         return UploadReservation(
-                            document=self._document_records(db, [document])[0],
+                            document=self._document_record(document),
                             version=self._version_record(match),
                             job=self._job_record(job, document=document),
                             created=False,
@@ -914,9 +843,8 @@ class DocumentCatalog:
                         "active_step_percent": 100,
                     }
                     job.updated_at = now
-                    self._bump_revision(knowledge_base, now)
                     db.flush()
-                    record = self._document_records(db, [document])[0]
+                    record = self._document_record(document)
                     return UploadReservation(
                         document=record,
                         version=self._version_record(candidate),
@@ -1048,7 +976,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
+                job, version, document = self._job_graph(
                     db, job_id=job_id, tenant_id=None, lock=True
                 )
                 now = _database_now(db)
@@ -1084,11 +1012,10 @@ class DocumentCatalog:
                 job.progress = 95
                 job.step_state_json = {**job.step_state_json, "active_step_percent": 0}
                 job.updated_at = now
-                self._bump_revision(knowledge_base, now)
                 db.flush()
                 return VersionBuild(
                     job=self._job_record(job, document=document),
-                    document=self._document_records(db, [document])[0],
+                    document=self._document_record(document),
                     version=self._version_record(version),
                 )
         finally:
@@ -1142,7 +1069,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
+                job, version, document = self._job_graph(
                     db, job_id=job_id, tenant_id=None, lock=True
                 )
                 if (
@@ -1151,7 +1078,7 @@ class DocumentCatalog:
                     and job.status == IndexJobStatus.COMPLETED
                 ):
                     return PublicationResult(
-                        document=self._document_records(db, [document])[0],
+                        document=self._document_record(document),
                         version=self._version_record(version),
                         published=False,
                     )
@@ -1252,11 +1179,10 @@ class DocumentCatalog:
                 job.next_retry_at = None
                 job.finished_at = now
                 job.updated_at = now
-                self._bump_revision(knowledge_base, now)
                 db.flush()
                 db.expire(document)
                 return PublicationResult(
-                    document=self._document_records(db, [document])[0],
+                    document=self._document_record(document),
                     version=self._version_record(version),
                     published=True,
                 )
@@ -1270,7 +1196,6 @@ class DocumentCatalog:
         job: IndexJob,
         version: DocumentVersion,
         document: Document,
-        knowledge_base: KnowledgeBase,
         status: IndexJobStatus,
         error_code: str,
         error_detail_redacted: str | None,
@@ -1315,7 +1240,6 @@ class DocumentCatalog:
             next_retry_at=now,
             max_attempts=job.max_attempts,
         )
-        self._bump_revision(knowledge_base, now)
         db.flush()
         return self._job_record(job, document=document)
 
@@ -1331,7 +1255,7 @@ class DocumentCatalog:
         code = _required_text(error_code, "error_code", 64)
         detail = str(error_detail_redacted or "")[:2000] or None
         with self._session_factory() as db, db.begin():
-            job, version, document, knowledge_base = self._job_graph(
+            job, version, document = self._job_graph(
                 db, job_id=job_id, tenant_id=None, lock=True
             )
             now = _database_now(db)
@@ -1344,7 +1268,6 @@ class DocumentCatalog:
                 job=job,
                 version=version,
                 document=document,
-                knowledge_base=knowledge_base,
                 status=IndexJobStatus.FAILED,
                 error_code=code,
                 error_detail_redacted=detail,
@@ -1449,7 +1372,7 @@ class DocumentCatalog:
     ) -> VersionBuild:
         return VersionBuild(
             job=self._job_record(job, document=document),
-            document=self._document_records(db, [document])[0],
+            document=self._document_record(document),
             version=self._version_record(version),
         )
 
@@ -1471,11 +1394,7 @@ class DocumentCatalog:
         try:
             with db.begin():
                 clock = _lease_clock(db, now)
-                graph = (
-                    self._index_jobs(db)
-                    .add_entity(KnowledgeBase)
-                    .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-                )
+                graph = self._index_jobs(db)
                 owned = (
                     graph.filter(
                         IndexJob.owner_worker_id == worker,
@@ -1490,7 +1409,7 @@ class DocumentCatalog:
                     .first()
                 )
                 if owned is not None:
-                    job, version, document, _knowledge_base = owned
+                    job, version, document = owned
                     job.heartbeat_at = clock
                     job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                     job.updated_at = clock
@@ -1559,7 +1478,7 @@ class DocumentCatalog:
                     )
                     if row is None:
                         return None
-                    job, version, document, knowledge_base = row
+                    job, version, document = row
                     candidate_owned = (
                         document.deleted_at is None
                         and document.pending_version_id == version.id
@@ -1595,7 +1514,6 @@ class DocumentCatalog:
                             job=job,
                             version=version,
                             document=document,
-                            knowledge_base=knowledge_base,
                             status=IndexJobStatus.DEAD_LETTER,
                             error_code="INDEX_ATTEMPTS_EXHAUSTED",
                             error_detail_redacted=None,
@@ -1723,7 +1641,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
+                job, version, document = self._job_graph(
                     db, job_id=job_id, tenant_id=None, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -1740,7 +1658,6 @@ class DocumentCatalog:
                         job=job,
                         version=version,
                         document=document,
-                        knowledge_base=knowledge_base,
                         status=IndexJobStatus.DEAD_LETTER,
                         error_code=code,
                         error_detail_redacted=detail,
@@ -1770,7 +1687,7 @@ class DocumentCatalog:
     ) -> VersionBuild:
         db = self._session_factory()
         try:
-            job, version, document, _knowledge_base = self._job_graph(
+            job, version, document = self._job_graph(
                 db,
                 job_id=job_id,
                 tenant_id=tenant_id,
@@ -1778,7 +1695,7 @@ class DocumentCatalog:
             )
             return VersionBuild(
                 job=self._job_record(job, document=document),
-                document=self._document_records(db, [document])[0],
+                document=self._document_record(document),
                 version=self._version_record(version),
             )
         finally:
@@ -1807,12 +1724,16 @@ class DocumentCatalog:
             if not include_deleted:
                 query = query.filter(Document.deleted_at.is_(None))
             rows = (
-                query.order_by(Document.updated_at.desc(), Document.id.asc())
+                query.options(
+                    joinedload(Document.current_version),
+                    joinedload(Document.pending_version),
+                )
+                .order_by(Document.updated_at.desc(), Document.id.asc())
                 .offset(offset)
                 .limit(limit)
                 .all()
             )
-            return self._document_records(db, rows)
+            return [self._document_record(row) for row in rows]
         finally:
             db.close()
 
@@ -1866,7 +1787,7 @@ class DocumentCatalog:
     def _withdraw_document(
         self, db: Session, document: Document, now: datetime
     ) -> list[str]:
-        knowledge_base = self._knowledge_base(
+        self._knowledge_base(
             db,
             tenant_id=document.tenant_id,
             knowledge_base_id=document.knowledge_base_id,
@@ -1892,26 +1813,26 @@ class DocumentCatalog:
         document.status = "deleted"
         document.deleted_at = now
         document.updated_at = now
-        self._bump_revision(knowledge_base, now)
         return ids
 
     @staticmethod
-    def _cleanup_graph(
+    def _cleanup_jobs(
         db: Session,
-        *,
-        job_id: str,
-        lock: bool,
-    ) -> tuple[DocumentCleanupJob, DocumentVersion, Document, KnowledgeBase]:
-        query = (
-            db.query(DocumentCleanupJob, DocumentVersion, Document, KnowledgeBase)
+    ) -> RowReturningQuery[tuple[DocumentCleanupJob, DocumentVersion, Document]]:
+        return (
+            db.query(DocumentCleanupJob, DocumentVersion, Document)
             .join(
                 DocumentVersion,
                 DocumentVersion.id == DocumentCleanupJob.document_version_id,
             )
             .join(Document, Document.id == DocumentVersion.document_id)
-            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(DocumentCleanupJob.id == job_id)
         )
+
+    @classmethod
+    def _cleanup_graph(
+        cls, db: Session, *, job_id: str, lock: bool
+    ) -> tuple[DocumentCleanupJob, DocumentVersion, Document]:
+        query = cls._cleanup_jobs(db).filter(DocumentCleanupJob.id == job_id)
         if lock:
             query = query.with_for_update()
         row = query.first()
@@ -1929,7 +1850,7 @@ class DocumentCatalog:
     ) -> CleanupBuild:
         return CleanupBuild(
             job=self._cleanup_job_record(job),
-            document=self._document_records(db, [document])[0],
+            document=self._document_record(document),
             version=self._version_record(version),
         )
 
@@ -1951,23 +1872,7 @@ class DocumentCatalog:
         try:
             with db.begin():
                 clock = _lease_clock(db, now)
-                graph = (
-                    db.query(
-                        DocumentCleanupJob,
-                        DocumentVersion,
-                        Document,
-                        KnowledgeBase,
-                    )
-                    .join(
-                        DocumentVersion,
-                        DocumentVersion.id == DocumentCleanupJob.document_version_id,
-                    )
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(
-                        KnowledgeBase,
-                        KnowledgeBase.id == Document.knowledge_base_id,
-                    )
-                )
+                graph = self._cleanup_jobs(db)
                 owned = (
                     graph.filter(
                         DocumentCleanupJob.owner_worker_id == worker,
@@ -1983,7 +1888,7 @@ class DocumentCatalog:
                     .first()
                 )
                 if owned is not None:
-                    job, version, document, _knowledge_base = owned
+                    job, version, document = owned
                     job.heartbeat_at = clock
                     job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                     job.updated_at = clock
@@ -2039,7 +1944,7 @@ class DocumentCatalog:
                     )
                     if row is None:
                         return None
-                    job, version, document, _knowledge_base = row
+                    job, version, document = row
                     safe_scope = (
                         version.status
                         in {
@@ -2108,7 +2013,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, _version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -2133,7 +2038,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, _version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
@@ -2196,7 +2101,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -2241,7 +2146,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
@@ -2299,7 +2204,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._cleanup_graph(
+                job, version, document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
@@ -2319,7 +2224,6 @@ class DocumentCatalog:
                         status_code=409,
                     )
                 self._release_artifacts(db, document, version, clock)
-                self._bump_revision(knowledge_base, clock)
         finally:
             db.close()
 
@@ -2339,7 +2243,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, _knowledge_base = self._cleanup_graph(
+                job, version, document = self._cleanup_graph(
                     db,
                     job_id=job_id,
                     lock=True,
