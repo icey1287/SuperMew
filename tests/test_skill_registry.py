@@ -322,6 +322,14 @@ def test_skill_version_and_activation_source_fit_the_run_snapshot(
         registry.activate("analysis", SkillAccess(), "s" * 33)
 
 
+def test_yaml_alias_cannot_supply_a_manifest_field(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path, description="&label Analysis", extra_manifest="alias: *label"
+    )
+    with pytest.raises(SkillRegistryError, match="invalid skill manifest YAML"):
+        SkillRegistry.load(tmp_path, {"query_data"})
+
+
 def test_manifest_rejects_extra_duplicate_and_unknown_tool(tmp_path: Path) -> None:
     extra_root = tmp_path / "extra"
     extra_root.mkdir()

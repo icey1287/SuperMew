@@ -62,15 +62,14 @@ class SkillAlreadyActiveError(SkillRegistryError):
 class _UniqueKeySafeLoader(yaml.SafeLoader):
     """Safe YAML loader that also rejects aliases and duplicate keys."""
 
-    def compose_node(self, parent, index):  # type: ignore[no-untyped-def]
-        if self.check_event(yaml.AliasEvent):
+    def get_event(self) -> yaml.Event | None:
+        event = super().get_event()
+        if isinstance(event, yaml.AliasEvent):
             raise ConstructorError(
-                None,
-                None,
-                "YAML aliases are not allowed in skill manifests",
-                self.peek_event().start_mark,
+                problem="YAML aliases are not allowed in skill manifests",
+                note=str(event.start_mark),
             )
-        return super().compose_node(parent, index)
+        return event
 
 
 def _construct_unique_mapping(
