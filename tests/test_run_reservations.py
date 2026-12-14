@@ -7,7 +7,7 @@ from sqlalchemy.pool import StaticPool
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import Base, Message, Thread, Run, User
 from backend.threads.repository import ThreadRepository
-from backend.runs.repository import RunRepository, hash_run_request
+from backend.runs.repository import RunRepository
 from backend.runs.state import MultitaskStrategy, RunStatus
 from tests.support import TEST_MODEL_SNAPSHOT
 
@@ -46,7 +46,7 @@ class RunReservationTests(unittest.TestCase):
         self.assertEqual("answer-model", run.model_name)
         self.assertEqual(TEST_MODEL_SNAPSHOT.catalog_hash, run.model_catalog_hash)
 
-    def test_same_key_and_hash_returns_same_run_without_duplicate_messages(self):
+    def test_same_key_and_message_returns_same_run_without_duplicate_messages(self):
         first = self.reserve("request-1")
         second = self.reserve("request-1")
 
@@ -57,7 +57,7 @@ class RunReservationTests(unittest.TestCase):
             self.assertEqual(1, db.query(Run).count())
             self.assertEqual(2, db.query(Message).count())
 
-    def test_same_key_with_different_hash_is_rejected(self):
+    def test_same_key_with_different_message_is_rejected(self):
         self.reserve("request-1", "first")
         with self.assertRaises(AppError) as raised:
             self.reserve("request-1", "second")
@@ -115,32 +115,24 @@ class RunReservationTests(unittest.TestCase):
         self.assertEqual(RunStatus.PENDING, first.run.status)
         self.assertEqual(RunStatus.PENDING, second.run.status)
 
-    def test_security_context_participates_in_request_idempotency_hash(self):
-        base = hash_run_request(
-            "hello", model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash
-        )
-        approved = hash_run_request(
-            "hello",
-            model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
-            tenant_id="tenant-a",
-            channel="run",
-            approved_tools=frozenset({"export_report"}),
-        )
-        other_channel = hash_run_request(
-            "hello",
-            model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
-            tenant_id="tenant-a",
-            channel="worker",
-            approved_tools=frozenset({"export_report"}),
-        )
-        other_model_catalog = hash_run_request(
-            "hello",
-            model_catalog_hash="f" * 64,
-        )
-
-        self.assertNotEqual(base, approved)
-        self.assertNotEqual(approved, other_channel)
-        self.assertNotEqual(base, other_model_catalog)
+    def test_retry_compares_the_saved_message_and_authorization(self):
+        first = self.reserve("send", approved_tools=frozenset({"export_report"}))
+        for changes in (
+            {"tenant_id": "tenant-b"},
+            {"channel": "worker"},
+            {"approved_tools": frozenset()},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(AppError) as raised:
+                self.reserve(
+                    "send",
+                    **{"approved_tools": frozenset({"export_report"}), **changes},
+                )
+            self.assertEqual(ErrorCode.IDEMPOTENCY_CONFLICT, raised.exception.code)
+        again = self.reserve("send", approved_tools=frozenset({"export_report"}))
+        self.assertEqual(first.run.id, again.run.id)
+        self.assertFalse(again.created)
+        with self.Session() as db:
+            self.assertEqual(db.query(Message).count(), 2)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,6 @@ function runRecord(runId = 'run_1', threadId = 'thread-1', status = 'pending') {
     thread_id: threadId,
     status,
     idempotency_key: 'run_stable_key',
-    request_hash: 'hash',
     multitask_strategy: 'reject',
     fencing_token: 1,
     user_message_id: Number(runId.replace(/\D/g, '') || '1') * 10 + 1,

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -55,7 +53,6 @@ class RunRecord:
     thread_id: str
     status: str
     idempotency_key: str
-    request_hash: str
     multitask_strategy: str
     fencing_token: int
     user_message_id: int
@@ -111,31 +108,6 @@ class RunExecutionSnapshot:
     model_snapshot: ModelCatalogSnapshot
 
 
-def hash_run_request(
-    message: str,
-    *,
-    model_catalog_hash: str,
-    tenant_id: str = "default",
-    channel: str = "run",
-    approved_tools: frozenset[str] = frozenset(),
-    schema_version: int = 2,
-) -> str:
-    payload = json.dumps(
-        {
-            "message": message,
-            "model_catalog_hash": model_catalog_hash,
-            "tenant_id": tenant_id,
-            "channel": channel,
-            "approved_tools": sorted(approved_tools),
-            "schema_version": schema_version,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 def _cancelled_public_error() -> PublicError:
     return PublicError(
         code=ErrorCode.RUN_CANCELLED,
@@ -161,7 +133,6 @@ class RunRepository:
             thread_id=thread_id,
             status=run.status,
             idempotency_key=run.idempotency_key,
-            request_hash=run.request_hash,
             multitask_strategy=run.multitask_strategy,
             fencing_token=run.fencing_token,
             user_message_id=int(run.user_message_id or 0),
@@ -272,23 +243,6 @@ class RunRepository:
         raise AppError(ErrorCode.NOT_FOUND, "Thread 不存在", status_code=404)
 
     @staticmethod
-    def _existing_run(
-        db: Session,
-        user_id: int,
-        thread_ref_id: int,
-        idempotency_key: str,
-    ) -> Run | None:
-        return (
-            db.query(Run)
-            .filter(
-                Run.user_id == user_id,
-                Run.thread_ref_id == thread_ref_id,
-                Run.idempotency_key == idempotency_key,
-            )
-            .first()
-        )
-
-    @staticmethod
     def _active_run(db: Session, thread_ref_id: int) -> Run | None:
         return (
             db.query(Run)
@@ -300,31 +254,6 @@ class RunRepository:
             .with_for_update()
             .first()
         )
-
-    def _load_reservation(
-        self,
-        username: str,
-        thread_id: str,
-        idempotency_key: str,
-    ) -> RunReservation | None:
-        db = self._session_factory()
-        try:
-            user = db.query(User).filter(User.username == username).first()
-            if not user:
-                return None
-            thread = self._thread_query(db, user.id, thread_id).first()
-            if not thread:
-                return None
-            run = self._existing_run(db, user.id, thread.id, idempotency_key)
-            if not run:
-                return None
-            return RunReservation(
-                run=self._record(run, thread_id),
-                created=False,
-                thread_version=thread.version,
-            )
-        finally:
-            db.close()
 
     def reserve(
         self,
@@ -355,17 +284,44 @@ class RunRepository:
             maximum=32,
         )
         normalized_approved_tools = self._approved_tools(approved_tools)
-        calculated_hash = hash_run_request(
-            message,
-            model_catalog_hash=model_snapshot.catalog_hash,
-            tenant_id=normalized_tenant,
-            channel=normalized_channel,
-            approved_tools=normalized_approved_tools,
-        )
         settings = get_settings().runs
         strategy = MultitaskStrategy(multitask_strategy or settings.multitask_strategy)
         now = utcnow()
         db = self._session_factory()
+        thread = None
+
+        def existing_reservation(thread: Thread) -> RunReservation | None:
+            # 重试只比对请求本身。部署配置变化不应重复创建消息。
+            row = (
+                db.query(Run, Message.content)
+                .outerjoin(Message, Message.id == Run.user_message_id)
+                .filter(
+                    Run.user_id == thread.user_id,
+                    Run.thread_ref_id == thread.id,
+                    Run.idempotency_key == key,
+                )
+                .first()
+            )
+            if row is None:
+                return None
+            run, original_message = row
+            if (
+                original_message != message
+                or run.tenant_id != normalized_tenant
+                or run.channel != normalized_channel
+                or frozenset(run.approved_tools_json) != normalized_approved_tools
+            ):
+                raise AppError(
+                    ErrorCode.IDEMPOTENCY_CONFLICT,
+                    "相同 idempotency_key 对应了不同请求",
+                    status_code=409,
+                )
+            return RunReservation(
+                run=self._record(run, thread_id),
+                created=False,
+                thread_version=thread.version,
+            )
+
         try:
             with db.begin():
                 user = db.query(User).filter(User.username == username).first()
@@ -381,19 +337,8 @@ class RunRepository:
                     thread_id,
                     title=title,
                 )
-                existing = self._existing_run(db, user.id, thread.id, key)
-                if existing:
-                    if existing.request_hash != calculated_hash:
-                        raise AppError(
-                            ErrorCode.IDEMPOTENCY_CONFLICT,
-                            "相同 idempotency_key 对应了不同请求",
-                            status_code=409,
-                        )
-                    return RunReservation(
-                        run=self._record(existing, thread_id),
-                        created=False,
-                        thread_version=thread.version,
-                    )
+                if existing := existing_reservation(thread):
+                    return existing
 
                 if (
                     expected_thread_version is not None
@@ -431,7 +376,6 @@ class RunRepository:
                     approved_tools_json=sorted(normalized_approved_tools),
                     status=initial_status,
                     idempotency_key=key,
-                    request_hash=calculated_hash,
                     model_name=model_snapshot.require(ModelRole.ANSWER).model_name,
                     model_catalog_hash=model_snapshot.catalog_hash,
                     model_snapshot_json=model_snapshot.model_dump(mode="json"),
@@ -505,8 +449,7 @@ class RunRepository:
                 )
         except IntegrityError as exc:
             db.rollback()
-            existing = self._load_reservation(username, thread_id, key)
-            if existing and existing.run.request_hash == calculated_hash:
+            if thread is not None and (existing := existing_reservation(thread)):
                 return existing
             raise AppError(
                 ErrorCode.RUN_ACTIVE,

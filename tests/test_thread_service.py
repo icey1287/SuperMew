@@ -198,7 +198,6 @@ def test_delete_fails_closed_for_every_nonterminal_status(
                 model_snapshot_json=TEST_MODEL_SNAPSHOT.model_dump(mode="json"),
                 status=run_status,
                 idempotency_key=f"request-{run_status}",
-                request_hash="a" * 64,
             )
         )
 
@@ -232,7 +231,6 @@ def test_delete_is_owner_scoped_and_allows_terminal_history(
                 model_snapshot_json=TEST_MODEL_SNAPSHOT.model_dump(mode="json"),
                 status=RunStatus.SUCCEEDED.value,
                 idempotency_key="request-terminal",
-                request_hash="b" * 64,
             )
         )
 

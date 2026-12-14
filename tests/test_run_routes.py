@@ -32,7 +32,6 @@ def _run_record(
         thread_id=thread_id,
         status="queued",
         idempotency_key="request-1",
-        request_hash="request-hash",
         multitask_strategy="reject",
         fencing_token=1,
         user_message_id=10,

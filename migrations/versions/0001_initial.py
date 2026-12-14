@@ -371,7 +371,6 @@ def upgrade() -> None:
         sa.Column("approved_tools_json", sa.JSON(), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("idempotency_key", sa.String(length=128), nullable=False),
-        sa.Column("request_hash", sa.String(length=64), nullable=False),
         sa.Column("model_name", sa.String(length=160), nullable=False),
         sa.Column("model_catalog_hash", sa.CHAR(length=64), nullable=False),
         sa.Column("model_snapshot_json", sa.JSON(), nullable=False),

@@ -14,7 +14,7 @@
 
 ## 预授权的生命周期
 
-管理员在创建 Run 前确认需要批准的工具。`approved_tools` 只包含注册表里标明 `requires_approval=true` 的工具名称，最多 32 个。名称、租户和渠道参与幂等哈希。运行时根据已保存的快照和当前权限重新构造 `RunToolApprovalGrant`，并在调用前再次核对。授权绑定用户、租户、Thread 和 Run。
+管理员在创建 Run 前确认需要批准的工具。`approved_tools` 只包含注册表里标明 `requires_approval=true` 的工具名称，最多 32 个。相同幂等键的请求会比对已保存的用户消息、授权工具、租户和渠道。运行时根据已保存的快照和当前权限重新构造 `RunToolApprovalGrant`，并在调用前再次核对。授权绑定用户、租户、Thread 和 Run。
 
 HITL 用于补充检索条件。回答澄清问题不会新增工具权限。审批材料不进入提示词、事件或日志。
 

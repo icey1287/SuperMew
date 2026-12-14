@@ -139,7 +139,6 @@ class Run(Base):
         String(32), default="pending", nullable=False, index=True
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
-    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     model_name: Mapped[str] = mapped_column(String(160), nullable=False)
     model_catalog_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     model_snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)

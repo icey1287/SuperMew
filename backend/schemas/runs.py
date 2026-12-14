@@ -53,7 +53,6 @@ class RunResponse(RunSchema):
     thread_id: ThreadId
     status: str
     idempotency_key: str
-    request_hash: str
     multitask_strategy: str
     fencing_token: int
     user_message_id: int
