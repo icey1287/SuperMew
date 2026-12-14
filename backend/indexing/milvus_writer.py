@@ -41,14 +41,7 @@ class IndexVersionScope:
     index_version: str
 
     def __post_init__(self) -> None:
-        for field in (
-            "collection_name",
-            "tenant_id",
-            "knowledge_base_id",
-            "document_id",
-            "document_version_id",
-            "index_version",
-        ):
+        for field in ("collection_name", *_VERSION_SCOPE_FIELDS):
             value = getattr(self, field)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field} must be a non-empty string")
@@ -85,7 +78,7 @@ def _required_string(document: Mapping, field: str) -> str:
     return value.strip()
 
 
-def _normalize_acl_tags(value) -> list[str]:
+def _normalize_acl_tags(value: object) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, (list, tuple)):
@@ -249,10 +242,10 @@ class MilvusWriter:
                 raise ValueError(f"duplicate versioned chunk_id: {chunk_id}")
             normalized["chunk_id"] = chunk_id
 
-            scope = tuple(normalized[field] for field in _VERSION_SCOPE_FIELDS)
+            row_scope = tuple(normalized[field] for field in _VERSION_SCOPE_FIELDS)
             if expected_scope is None:
-                expected_scope = scope
-            elif scope != expected_scope:
+                expected_scope = row_scope
+            elif row_scope != expected_scope:
                 raise ValueError("all versioned documents must share one version scope")
             rows[chunk_id] = normalized
 

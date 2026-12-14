@@ -191,7 +191,7 @@ class DocumentLoader:
             )
             for size, overlap in self._levels
         ]
-        chunks = []
+        chunks: list[dict] = []
         counters = [0] * len(splitters)
 
         def visit(source: str, depth: int, parent_id: str, root_id: str) -> None:

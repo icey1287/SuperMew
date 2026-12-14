@@ -105,7 +105,7 @@ def _version_chunk_id(row: Mapping) -> str:
     return chunk_id
 
 
-def _single_query_hits(results) -> list[Mapping]:
+def _single_query_hits(results: Iterable[Iterable[Mapping]] | None) -> list[Mapping]:
     """Validate the MilvusClient one-query response before empty-result semantics."""
 
     if isinstance(results, (str, bytes, Mapping)) or results is None:
@@ -326,7 +326,7 @@ class MilvusStore:
     def init_versioned_collection(self, dense_dim: int) -> None:
         self.ensure_collection(self.client(), self.collection_name, dense_dim)
 
-    def insert(self, data: list[dict]):
+    def insert(self, data: list[dict]) -> dict:
         return self.client().insert(
             self.collection_name, data, timeout=self._settings.timeout
         )
@@ -403,7 +403,7 @@ class MilvusStore:
             return count
         return 0
 
-    def delete(self, filter_expr: str):
+    def delete(self, filter_expr: str) -> dict[str, int]:
         return self.client().delete(
             collection_name=self.collection_name,
             filter=filter_expr,
