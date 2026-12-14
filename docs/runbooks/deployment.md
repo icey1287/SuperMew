@@ -108,7 +108,7 @@ curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
 
 ## 使用新存储初始化
 
-本版本从 [`0001_initial`](../../migrations/versions/0001_initial.py) 建库。旧的 Alembic 修订号、密码格式、断点和向量集合不属于这条迁移链。不要在旧库执行 `stamp head`，也无需删除旧数据卷。
+本版本从 [`0001_initial`](../../migrations/versions/0001_initial.py) 建库。旧的密码格式、断点和向量集合不再兼容。即使旧开发库也显示 `0001_initial`，`alembic upgrade head` 也不会重建已执行过的表。移除模型管理表和业务摘要字段后，首次部署请使用空库和新集合。不要在旧库执行 `stamp head`，也无需删除旧数据卷。
 
 1. 保留旧配置和备份。开发和生产 Compose 都使用固定容器名和端口。在同一主机切换时先停止旧应用和依赖，或在独立主机部署。
 2. 将 `DOCKER_VOLUME_DIRECTORY` 设为新的绝对路径。Compose 在其 `volumes/` 下初始化 PostgreSQL、Redis、Milvus、etcd 和 MinIO。另选空目录作为 `UPLOAD_DIR`，让 API 与索引进程共享。`cp -n` 不会覆盖已有的 `.env`，请核对实际连接地址。
