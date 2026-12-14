@@ -131,6 +131,38 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
                 db.query(RunEvent).filter(RunEvent.published_at.is_(None)).count(),
             )
 
+    async def test_single_passage_replays_without_a_text_table(self):
+        run = self.service.claim_run(
+            run_id=self.create_run().run.id, worker_id="worker-1"
+        )
+        trace = {
+            "retrieved_chunks": [
+                {
+                    "filename": "手册.pdf",
+                    "text": "节能模式可使用 180 分钟。",
+                    "chunk_id": "c1",
+                    "document_id": "doc",
+                    "document_version_id": "v1",
+                    "index_version": "index",
+                    "section_id": "section",
+                    "content_hash": "a" * 64,
+                }
+            ]
+        }
+        self.service.complete_run(
+            run_id=run.id,
+            content="180 分钟 [1]",
+            fencing_token=run.fencing_token,
+            rag_trace=trace,
+        )
+        replay = self.journal.read_after(username="alice", run_id=run.id, after=2)
+        self.assertEqual(trace, replay[0].data["rag_trace"])
+        with self.Session() as db:
+            stored = db.scalar(
+                text("SELECT rag_trace FROM messages WHERE message_type='ai'")
+            )
+        self.assertEqual(trace, json.loads(stored))
+
     async def test_completed_message_replays_original_evidence_after_reindex(self):
         reservation = self.create_run()
         run = self.service.claim_run(run_id=reservation.run.id, worker_id="worker-1")
@@ -192,20 +224,28 @@ class EventBusTests(unittest.IsolatedAsyncioTestCase):
         await OutboxPublisher(transport, self.Session).publish_pending()
         self.assertEqual(replay, transport.events[-2:])
 
-        # 旧版内联事件按原样回放，不改写历史。
-        with self.Session.begin() as db:
-            event = db.query(RunEvent).filter_by(event_type="message.completed").one()
-            event.payload_json = {**expected, "content": "旧版内联回答"}
-        self.assertEqual(
-            "旧版内联回答",
-            self.journal.read_after(run_id=run.id, after=2)[0].data["content"],
-        )
+        for invalid in (expected, {"message_ref": run.user_message_id}):
+            with self.Session.begin() as db:
+                event = (
+                    db.query(RunEvent).filter_by(event_type="message.completed").one()
+                )
+                event.payload_json = invalid
+            with self.assertRaises(AppError):
+                self.journal.read_after(username="alice", run_id=run.id, after=2)
 
+    async def test_missing_answer_cannot_be_replaced_by_an_inline_event(self):
+        reservation = self.create_run()
+        run = self.service.claim_run(run_id=reservation.run.id, worker_id="worker-1")
         with self.Session.begin() as db:
-            event = db.query(RunEvent).filter_by(event_type="message.completed").one()
-            event.payload_json = {"message_ref": run.user_message_id}
+            db.delete(db.get(Message, run.assistant_message_id))
         with self.assertRaises(AppError):
-            self.journal.read_after(username="alice", run_id=run.id, after=2)
+            self.service.complete_run(
+                run_id=run.id, content="answer", fencing_token=run.fencing_token
+            )
+        self.assertEqual(
+            "running", self.service.get_run(username="alice", run_id=run.id).status
+        )
+        self.assertEqual([], self.journal.read_after(run_id=run.id, after=2))
 
     async def test_replay_after_sequence_and_sse_projection(self):
         reservation = self.create_run()

@@ -47,6 +47,10 @@ def append_event_in_session(
     data: dict | None = None,
     completed_message: Message | None = None,
 ) -> JournalAppend:
+    if (event_type == RunEventType.MESSAGE_COMPLETED) != (
+        completed_message is not None
+    ):
+        raise ValueError("message.completed 只能由助手消息提交生成")
     run.last_event_sequence += 1
     event = new_run_event(
         sequence=run.last_event_sequence,
@@ -62,7 +66,7 @@ def append_event_in_session(
         sequence=event.sequence,
         schema_version=event.schema_version,
         event_type=event.type.value,
-        # 已终结的助手消息不可修改。只保存同一事务中的引用，历史事件仍可内联。
+        # 已终结的助手消息不可修改，事件只保存同一事务中的引用。
         payload_json={"message_ref": completed_message.id}
         if completed_message
         else event.data,
@@ -123,8 +127,8 @@ class RunEventJournal:
     @staticmethod
     def _to_event(row: RunEvent, thread_id: str, message: Message | None) -> RunEventV1:
         data = row.payload_json or {}
-        if row.event_type == RunEventType.MESSAGE_COMPLETED and "message_ref" in data:
-            if message is None or data["message_ref"] != message.id:
+        if row.event_type == RunEventType.MESSAGE_COMPLETED:
+            if message is None or data.get("message_ref") != message.id:
                 raise AppError(
                     ErrorCode.RUN_STATE_CONFLICT,
                     "完成事件缺少所属的助手消息",

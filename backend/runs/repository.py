@@ -1149,12 +1149,6 @@ class RunRepository:
                     .with_for_update()
                     .first()
                 )
-                assistant = (
-                    db.query(Message)
-                    .filter(Message.id == run.assistant_message_id)
-                    .with_for_update()
-                    .first()
-                )
                 self._assert_fencing(run, fencing_token)
                 if _lease_expired_before is not None and (
                     run.status
@@ -1194,13 +1188,29 @@ class RunRepository:
                 run.input_tokens = max(0, input_tokens)
                 run.output_tokens = max(0, output_tokens)
                 run.cost = Decimal(str(cost))
-                if assistant:
-                    assistant.content = content
-                    assistant.status = self._message_status(target, partial)
-                    assistant.rag_trace = rag_trace
-                    assistant.updated_at = now
-                    if target == RunStatus.SUCCEEDED.value:
-                        link_final_evidence(db, assistant)
+                assistant = (
+                    db.query(Message)
+                    .filter_by(
+                        id=run.assistant_message_id,
+                        thread_ref_id=thread.id,
+                        run_id=run.id,
+                        message_type="ai",
+                    )
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if assistant is None:
+                    raise AppError(
+                        ErrorCode.RUN_STATE_CONFLICT,
+                        "Run 缺少所属的助手消息",
+                        status_code=409,
+                    )
+                assistant.content = content
+                assistant.status = self._message_status(target, partial)
+                assistant.rag_trace = rag_trace
+                assistant.updated_at = now
+                if target == RunStatus.SUCCEEDED.value:
+                    link_final_evidence(db, assistant)
                 thread.updated_at = now
                 if input_tokens or output_tokens or Decimal(str(cost)) != Decimal("0"):
                     append_event_in_session(
@@ -1220,14 +1230,6 @@ class RunRepository:
                     thread_id=thread.thread_id,
                     event_type=RunEventType.MESSAGE_COMPLETED,
                     completed_message=assistant,
-                    data=None
-                    if assistant
-                    else {
-                        "message_id": run.assistant_message_id,
-                        "content": content,
-                        "status": self._message_status(target, partial),
-                        "rag_trace": rag_trace,
-                    },
                 )
                 terminal_type = {
                     RunStatus.SUCCEEDED.value: RunEventType.RUN_COMPLETED,

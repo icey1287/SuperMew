@@ -23,7 +23,7 @@ def _map_texts(trace: dict, transform) -> dict:
 
 
 class RagTraceJSON(TypeDecorator):
-    """数据库仍使用 JSON，读取时兼容旧版内联片段。"""
+    """同一条消息内正文有重复时才提取文本表，无重复时直接存原始 JSON。"""
 
     impl = JSON
     cache_ok = True
