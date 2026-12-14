@@ -220,7 +220,8 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
             def has_collection(self, _name):
                 return False
 
-            def create_schema(self, **_kwargs):
+            def create_schema(self, **kwargs):
+                self.options = kwargs
                 return self.schema
 
             def prepare_index_params(self):
@@ -235,9 +236,18 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
             client,
             "candidate_v2",
             1024,
-            include_catalog_fields=True,
         )
 
+        self.assertFalse(client.options["enable_dynamic_field"])
+        self.assertEqual(
+            {
+                "id",
+                "dense_embedding",
+                "sparse_embedding",
+                *milvus.RETRIEVAL_OUTPUT_FIELDS,
+            },
+            set(client.schema.fields),
+        )
         for field in milvus.CATALOG_METADATA_FIELDS:
             self.assertIn(field, client.schema.fields)
         self.assertEqual("candidate_v2", client.created["collection_name"])
@@ -255,7 +265,6 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
                 Client(),
                 "candidate_v2",
                 1024,
-                include_catalog_fields=True,
             )
 
     def test_query_version_chunk_ids_uses_safe_exact_scope(self):
@@ -326,15 +335,6 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
         )
 
         self.assertTrue(result.exact)
-        self.assertEqual(
-            2,
-            self.store.count_by_version(
-                tenant_id="tenant-1",
-                knowledge_base_id="kb-1",
-                document_id="doc-1",
-                document_version_id="version-1",
-            ),
-        )
 
     def test_delete_by_version_returns_count_and_keeps_scope_isolated(self):
         captured = {}

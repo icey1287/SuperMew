@@ -33,9 +33,6 @@ class VersionedStore:
             VersionedStore(self.events, name, self.registry)
         return self.registry[name]
 
-    def init_collection(self, dense_dim):
-        self.events.append(("base_init", self.collection_name, dense_dim))
-
     def init_versioned_collection(self, dense_dim):
         self.events.append(("versioned_init", self.collection_name, dense_dim))
 
@@ -135,6 +132,7 @@ class MilvusWriterTests(unittest.TestCase):
             all(event[1] == "documents_catalog_v1" for event in versioned_inserts)
         )
         first_payload = versioned_inserts[0][2][0]
+        self.assertNotIn("file_path", first_payload)
         self.assertEqual(["team:legal"], first_payload["acl_tags"])
         self.assertEqual("version-1", first_payload["document_version_id"])
         self.assertEqual("index-v2", first_payload["index_version"])

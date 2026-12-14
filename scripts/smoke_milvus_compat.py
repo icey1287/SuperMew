@@ -27,7 +27,6 @@ def _row(
         "text": text,
         "filename": "smoke.txt",
         "file_type": "txt",
-        "file_path": "smoke/smoke.txt",
         "page_number": 1,
         "chunk_idx": index,
         "chunk_id": chunk_id,

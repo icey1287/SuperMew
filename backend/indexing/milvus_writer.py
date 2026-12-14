@@ -1,6 +1,5 @@
 """文档版本向量化、精确核验与按版本清理。"""
 
-import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -8,7 +7,11 @@ from typing import TYPE_CHECKING
 
 from backend.providers.embedding import EmbeddingService
 from backend.providers.runtime import provider_runtime
-from backend.indexing.milvus_client import MilvusStore, get_milvus_store
+from backend.indexing.milvus_client import (
+    CATALOG_METADATA_FIELDS,
+    MilvusStore,
+    get_milvus_store,
+)
 
 if TYPE_CHECKING:
     from backend.indexing.milvus_client import IndexVersionVerification
@@ -21,12 +24,6 @@ _VERSION_SCOPE_FIELDS = (
     "document_id",
     "document_version_id",
     "index_version",
-)
-_VERSION_METADATA_FIELDS = (
-    *_VERSION_SCOPE_FIELDS,
-    "section_id",
-    "acl_tags",
-    "content_hash",
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -125,31 +122,18 @@ class MilvusWriter:
         self,
         embedding_service: EmbeddingService | None = None,
         milvus_manager: MilvusStore | None = None,
-        versioned_milvus_manager: MilvusStore | None = None,
     ):
         self.embedding_service = embedding_service or provider_runtime.embedding_service
         self.milvus_manager = milvus_manager or get_milvus_store()
-        self.versioned_milvus_manager = versioned_milvus_manager
 
-    def _store_for_collection(self, collection_name: str) -> MilvusStore:
-        if self.versioned_milvus_manager is not None:
-            if self.versioned_milvus_manager.collection_name == collection_name:
-                return self.versioned_milvus_manager
-        if self.milvus_manager.collection_name == collection_name:
+    def _store_for_collection(self, collection_name: str | None) -> MilvusStore:
+        if collection_name is None:
+            collection_name = (
+                f"{self.milvus_manager.collection_name}{CATALOG_COLLECTION_SUFFIX}"
+            )
+        if collection_name == self.milvus_manager.collection_name:
             return self.milvus_manager
         return self.milvus_manager.with_collection(collection_name)
-
-    def _versioned_store(self, collection_name: str | None) -> MilvusStore:
-        if collection_name is not None:
-            normalized = collection_name.strip()
-            if not normalized:
-                raise ValueError("collection_name must not be empty")
-            return self._store_for_collection(normalized)
-        if self.versioned_milvus_manager is not None:
-            return self.versioned_milvus_manager
-        return self.milvus_manager.with_collection(
-            f"{self.milvus_manager.collection_name}{CATALOG_COLLECTION_SUFFIX}"
-        )
 
     def build_version_scope(
         self,
@@ -163,7 +147,7 @@ class MilvusWriter:
     ) -> IndexVersionScope:
         """在写入前创建可供失败补偿使用的稳定 scope。"""
 
-        store = self._versioned_store(collection_name)
+        store = self._store_for_collection(collection_name)
         return IndexVersionScope(
             collection_name=store.collection_name,
             tenant_id=tenant_id,
@@ -200,7 +184,7 @@ class MilvusWriter:
             normalized["text"] = _required_string(document, "text")
             normalized["filename"] = _required_string(document, "filename")
             normalized["file_type"] = _required_string(document, "file_type")
-            for field in _VERSION_METADATA_FIELDS:
+            for field in CATALOG_METADATA_FIELDS:
                 if field == "acl_tags":
                     normalized[field] = _normalize_acl_tags(document.get(field))
                 else:
@@ -223,9 +207,8 @@ class MilvusWriter:
             normalized_documents.append(normalized)
 
         assert expected_scope is not None
-        store = self._versioned_store(collection_name)
-        dense_dim = int(os.getenv("DENSE_EMBEDDING_DIM", "1024"))
-        store.init_versioned_collection(dense_dim)
+        store = self._store_for_collection(collection_name)
+        store.init_versioned_collection(provider_runtime.settings.embedding.dimension)
 
         tenant_id, knowledge_base_id, document_id, version_id, index_version = (
             expected_scope
@@ -269,14 +252,13 @@ class MilvusWriter:
                     "text": document["text"],
                     "filename": document["filename"],
                     "file_type": document["file_type"],
-                    "file_path": document.get("file_path", ""),
                     "page_number": int(document.get("page_number", 0) or 0),
                     "chunk_idx": int(document.get("chunk_idx", 0) or 0),
                     "chunk_id": document["chunk_id"],
                     "parent_chunk_id": document.get("parent_chunk_id", ""),
                     "root_chunk_id": document.get("root_chunk_id", ""),
                     "chunk_level": int(document.get("chunk_level", 0) or 0),
-                    **{field: document[field] for field in _VERSION_METADATA_FIELDS},
+                    **{field: document[field] for field in CATALOG_METADATA_FIELDS},
                 }
                 for document, dense_embedding in zip(batch, dense_embeddings)
             ]

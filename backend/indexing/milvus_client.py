@@ -60,17 +60,7 @@ _CATALOG_SCHEMA_FIELDS = {
     "id",
     "dense_embedding",
     "sparse_embedding",
-    "text",
-    "filename",
-    "file_type",
-    "file_path",
-    "page_number",
-    "chunk_idx",
-    "chunk_id",
-    "parent_chunk_id",
-    "root_chunk_id",
-    "chunk_level",
-    *CATALOG_METADATA_FIELDS,
+    *RETRIEVAL_OUTPUT_FIELDS,
 }
 
 
@@ -142,10 +132,6 @@ def milvus_client_session(
         yield client
     finally:
         client.close()
-
-
-def _normalize_filter(filter_expr: str) -> str:
-    return filter_expr.strip() if filter_expr.strip() else "id >= 0"
 
 
 def _single_query_hits(results) -> list[Mapping]:
@@ -331,29 +317,26 @@ class MilvusStore:
         client: MilvusClient,
         collection_name: str,
         dense_dim: int,
-        *,
-        include_catalog_fields: bool = False,
     ) -> None:
         if client.has_collection(collection_name):
-            if include_catalog_fields:
-                description = client.describe_collection(collection_name)
-                if not isinstance(description, Mapping):
-                    raise RuntimeError("invalid Milvus collection description")
-                fields = description.get("fields")
-                if not isinstance(fields, (list, tuple)):
-                    raise RuntimeError("Milvus collection description has no fields")
-                field_names = {
-                    field.get("name") for field in fields if isinstance(field, Mapping)
-                }
-                missing = sorted(_CATALOG_SCHEMA_FIELDS - field_names)
-                if missing:
-                    raise RuntimeError(
-                        "versioned Milvus collection is missing fields: "
-                        + ", ".join(missing)
-                    )
+            description = client.describe_collection(collection_name)
+            if not isinstance(description, Mapping):
+                raise RuntimeError("invalid Milvus collection description")
+            fields = description.get("fields")
+            if not isinstance(fields, (list, tuple)):
+                raise RuntimeError("Milvus collection description has no fields")
+            field_names = {
+                field.get("name") for field in fields if isinstance(field, Mapping)
+            }
+            missing = sorted(_CATALOG_SCHEMA_FIELDS - field_names)
+            if missing:
+                raise RuntimeError(
+                    "versioned Milvus collection is missing fields: "
+                    + ", ".join(missing)
+                )
             return
 
-        schema = client.create_schema(auto_id=True, enable_dynamic_field=True)
+        schema = client.create_schema(auto_id=True, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True, auto_id=True)
         schema.add_field("dense_embedding", DataType.FLOAT_VECTOR, dim=dense_dim)
         schema.add_field("sparse_embedding", DataType.SPARSE_FLOAT_VECTOR)
@@ -367,28 +350,26 @@ class MilvusStore:
         )
         schema.add_field("filename", DataType.VARCHAR, max_length=255)
         schema.add_field("file_type", DataType.VARCHAR, max_length=50)
-        schema.add_field("file_path", DataType.VARCHAR, max_length=1024)
         schema.add_field("page_number", DataType.INT64)
         schema.add_field("chunk_idx", DataType.INT64)
         schema.add_field("chunk_id", DataType.VARCHAR, max_length=512)
         schema.add_field("parent_chunk_id", DataType.VARCHAR, max_length=512)
         schema.add_field("root_chunk_id", DataType.VARCHAR, max_length=512)
         schema.add_field("chunk_level", DataType.INT64)
-        if include_catalog_fields:
-            schema.add_field("tenant_id", DataType.VARCHAR, max_length=64)
-            schema.add_field("knowledge_base_id", DataType.VARCHAR, max_length=64)
-            schema.add_field("document_id", DataType.VARCHAR, max_length=64)
-            schema.add_field("document_version_id", DataType.VARCHAR, max_length=64)
-            schema.add_field("section_id", DataType.VARCHAR, max_length=256)
-            schema.add_field(
-                "acl_tags",
-                DataType.ARRAY,
-                element_type=DataType.VARCHAR,
-                max_capacity=128,
-                max_length=256,
-            )
-            schema.add_field("index_version", DataType.VARCHAR, max_length=64)
-            schema.add_field("content_hash", DataType.VARCHAR, max_length=64)
+        schema.add_field("tenant_id", DataType.VARCHAR, max_length=64)
+        schema.add_field("knowledge_base_id", DataType.VARCHAR, max_length=64)
+        schema.add_field("document_id", DataType.VARCHAR, max_length=64)
+        schema.add_field("document_version_id", DataType.VARCHAR, max_length=64)
+        schema.add_field("section_id", DataType.VARCHAR, max_length=256)
+        schema.add_field(
+            "acl_tags",
+            DataType.ARRAY,
+            element_type=DataType.VARCHAR,
+            max_capacity=128,
+            max_length=256,
+        )
+        schema.add_field("index_version", DataType.VARCHAR, max_length=64)
+        schema.add_field("content_hash", DataType.VARCHAR, max_length=64)
 
         bm25_function = Function(
             name="text_bm25_emb",
@@ -417,81 +398,31 @@ class MilvusStore:
             index_params=index_params,
         )
 
-    def init_collection(self, dense_dim: int | None = None) -> None:
-        if dense_dim is None:
-            dense_dim = int(os.getenv("DENSE_EMBEDDING_DIM", "1024"))
-
-        def _init(client: MilvusClient) -> None:
+    def init_versioned_collection(self, dense_dim: int) -> None:
+        with self.session() as client:
             self.ensure_collection(client, self.collection_name, dense_dim)
-
-        self._run(_init)
-
-    def init_versioned_collection(self, dense_dim: int | None = None) -> None:
-        """初始化 Document Version Catalog 使用的显式 schema。"""
-
-        if dense_dim is None:
-            dense_dim = int(os.getenv("DENSE_EMBEDDING_DIM", "1024"))
-
-        def _init(client: MilvusClient) -> None:
-            self.ensure_collection(
-                client,
-                self.collection_name,
-                dense_dim,
-                include_catalog_fields=True,
-            )
-
-        self._run(_init)
 
     def insert(self, data: list[dict]):
         return self._run(lambda client: client.insert(self.collection_name, data))
 
-    def query(
-        self,
-        filter_expr: str = "",
-        output_fields: list[str] | None = None,
-        limit: int = 10000,
-        offset: int = 0,
-    ):
-        expr = _normalize_filter(filter_expr)
-        fields = output_fields or ["filename", "file_type"]
-
-        def _query(client: MilvusClient):
-            return client.query(
-                collection_name=self.collection_name,
-                filter=expr,
-                output_fields=fields,
-                limit=min(limit, QUERY_MAX_LIMIT),
-                offset=offset,
-            )
-
-        return self._run(_query)
-
     def query_all(
         self,
-        filter_expr: str = "",
-        output_fields: list[str] | None = None,
+        filter_expr: str,
+        output_fields: list[str],
         *,
-        consistency_level: str | None = None,
+        consistency_level: str,
     ) -> list:
-        """分页拉取；单次 session 内完成，避免每页新建连接。"""
-        fields = output_fields or ["filename", "file_type"]
-        expr = _normalize_filter(filter_expr)
-
         def _query_all(client: MilvusClient) -> list:
             out: list = []
             offset = 0
             while True:
-                query_kwargs = {
-                    "collection_name": self.collection_name,
-                    "filter": expr,
-                    "output_fields": fields,
-                    "limit": QUERY_MAX_LIMIT,
-                    "offset": offset,
-                }
-                if consistency_level is not None:
-                    query_kwargs["consistency_level"] = consistency_level
                 batch = client.query(
-                    **query_kwargs,
+                    collection_name=self.collection_name,
+                    filter=filter_expr,
+                    output_fields=output_fields,
+                    limit=QUERY_MAX_LIMIT,
+                    offset=offset,
+                    consistency_level=consistency_level,
                 )
                 if not batch:
                     break
@@ -535,27 +466,6 @@ class MilvusStore:
                 raise ValueError("Milvus version row is missing chunk_id")
             chunk_ids.append(chunk_id)
         return chunk_ids
-
-    def count_by_version(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str,
-        document_id: str,
-        document_version_id: str,
-        index_version: str | None = None,
-    ) -> int:
-        """统计一个精确版本 scope 的物理记录数。"""
-
-        return len(
-            self.query_version_chunk_ids(
-                tenant_id=tenant_id,
-                knowledge_base_id=knowledge_base_id,
-                document_id=document_id,
-                document_version_id=document_version_id,
-                index_version=index_version,
-            )
-        )
 
     def verify_version(
         self,
