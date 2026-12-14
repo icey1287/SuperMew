@@ -140,6 +140,8 @@ async def test_retry_after_is_owned_by_provider_executor():
         {},
         {"results": []},
         {"results": [{"index": 0}]},
+        {"results": [{"index": "0", "relevance_score": 0.9}]},
+        {"results": [{"index": False, "relevance_score": 0.9}]},
         {"results": [{"index": 0, "relevance_score": float("nan")}]},
         {"results": [{"index": 2, "relevance_score": 0.5}]},
         {

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
-from pydantic import BaseModel, Field, FiniteFloat, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from backend.core.settings import RerankSettings
 from backend.providers.core import (
@@ -25,8 +25,10 @@ from backend.providers.core import (
 CancellationProbe = Callable[[], bool]
 
 
-class RerankItem(BaseModel, strict=True, frozen=True):
+class RerankItem(BaseModel):
     """索引对应实际提交的候选，允许服务返回额外元数据。"""
+
+    model_config = ConfigDict(strict=True, frozen=True)
 
     index: int = Field(ge=0)
     score: FiniteFloat = Field(alias="relevance_score")
