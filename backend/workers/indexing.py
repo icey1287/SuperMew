@@ -10,6 +10,7 @@ import signal
 from collections.abc import Sequence
 from contextlib import ExitStack
 from threading import Event
+from types import FrameType
 
 from backend.env import load_env
 
@@ -112,7 +113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     stop_event = Event()
 
-    def request_stop(signum, _frame) -> None:
+    def request_stop(signum: int, _frame: FrameType | None) -> None:
         logger.info("indexing worker draining", extra={"signal": signum})
         stop_event.set()
 

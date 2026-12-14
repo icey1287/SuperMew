@@ -1064,6 +1064,29 @@ def test_stale_worker_stops_when_another_worker_has_released_the_records(cleanup
     assert catalog.cleanup_dead_letters == []
 
 
+def test_worker_alternates_index_and_cleanup_when_both_queues_have_work():
+    catalog = _WorkerCatalog(
+        index_build=_worker_index_build(), cleanup_build=_worker_cleanup_build()
+    )
+    publication = _WorkerPublication()
+    worker = IndexingWorker(
+        catalog=catalog,
+        publication=publication,
+        worker_id="worker",
+        config=_worker_config(),
+    )
+    assert worker.run_once()
+    catalog.index_build = _worker_index_build()
+    assert worker.run_once()
+    jobs = [h["metadata"] for h in catalog.worker_heartbeats if h["metadata"]]
+    assert jobs == [
+        {"current_job_id": "index-job-1", "current_job_kind": "index"},
+        {"current_job_id": "cleanup-job-1", "current_job_kind": "cleanup"},
+    ]
+    assert len(publication.index_calls) == len(publication.cleanup_calls) == 1
+    assert catalog.index_build is not None
+
+
 def test_worker_schedules_retry_for_retryable_index_failure():
     catalog = _WorkerCatalog(index_build=_worker_index_build())
     publication = _WorkerPublication(
