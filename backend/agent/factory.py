@@ -12,7 +12,6 @@ from backend.agent.middleware import build_default_middleware
 from backend.agent.models import ModelRegistry, ModelRole, model_registry
 from backend.agent.runtime import AgentRuntime
 from backend.runs.request_context import RunRequestContext
-from backend.model_control import ModelCatalogSnapshot
 from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import AppSettings, get_settings
 from backend.guardrails import (
@@ -282,7 +281,6 @@ class AgentRuntimeFactory:
         pinned_skill_source: str | None = None,
         routed_skill: str | None = None,
         on_skill_activate: Callable[[ActivatedSkill], None] | None = None,
-        model_snapshot: ModelCatalogSnapshot,
     ) -> AgentRuntime:
         budget = self.budget()
         remaining = (
@@ -290,7 +288,6 @@ class AgentRuntimeFactory:
             if deadline_seconds is None
             else max(deadline_seconds, 0.0)
         )
-        request_context.configure_model_snapshot(model_snapshot)
         if approval_grant is not None and not approval_grant.is_bound_to(
             user_id=request_context.user_id,
             tenant_id=tenant_id,
@@ -381,7 +378,7 @@ class AgentRuntimeFactory:
         except SkillRegistryError as exc:
             self._raise_skill_access_error(exc)
 
-        answer_model = self.models.get(ModelRole.ANSWER, snapshot=model_snapshot)
+        answer_model = self.models.get(ModelRole.ANSWER)
         agent = self.agent_builder(
             model=answer_model,
             tools=list(tool_session.tools),

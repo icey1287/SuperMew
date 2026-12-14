@@ -12,7 +12,6 @@ from backend.rag.checkpoint_runner import HitlCheckpointRepository
 from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
 from backend.runs.state import MultitaskStrategy, RunStatus, can_transition
-from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 
 
 class RunServiceTests(unittest.TestCase):
@@ -35,7 +34,6 @@ class RunServiceTests(unittest.TestCase):
         self.repository = RunRepository(self.Session)
         self.service = RunService(
             self.repository,
-            model_control=static_model_control,
         )
 
     def tearDown(self):
@@ -72,14 +70,6 @@ class RunServiceTests(unittest.TestCase):
                 db.query(Message).filter(Message.id == run.assistant_message_id).one()
             )
             self.assertEqual("succeeded", run.status)
-            self.assertEqual(
-                TEST_MODEL_SNAPSHOT.catalog_hash,
-                run.model_catalog_hash,
-            )
-            self.assertEqual(
-                TEST_MODEL_SNAPSHOT.model_dump(mode="json"),
-                run.model_snapshot_json,
-            )
             self.assertEqual("answer", message.content)
             self.assertEqual("completed", message.status)
 

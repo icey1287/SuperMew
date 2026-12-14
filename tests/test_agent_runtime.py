@@ -49,10 +49,6 @@ from backend.core.settings import (
     RunSettings,
 )
 from backend.guardrails import DEFAULT_GUARDRAIL_POLICY, ToolGuardrail
-from backend.model_control import (
-    ModelRuntimeSpec,
-    build_model_catalog_snapshot,
-)
 from backend.providers import (
     ProviderCode,
     ProviderError,
@@ -61,7 +57,7 @@ from backend.providers import (
 )
 from backend.tools.contracts import new_tool_failure, new_tool_success
 from backend.web_research.contracts import WebEvidence, WebResearchResult
-from tests.support import TEST_MODEL_SNAPSHOT, stream_result
+from tests.support import stream_result
 
 
 DEFAULT_MIDDLEWARE_ORDER = (
@@ -194,22 +190,19 @@ def _web_tool_result(*, content_bytes: int = 20 * 1024) -> str:
 class ModelRegistryTests(unittest.TestCase):
     def test_model_roles_are_allowlisted_lazy_and_cached(self):
         initializer = Mock(side_effect=lambda **kwargs: object())
-        settings = SimpleNamespace(
-            models=ModelSettings(
-                _env_file=None,
-                ARK_API_KEY="test-key",
-                BASE_URL="https://models.test/v1",
-                MODEL="answer-model",
-                FAST_MODEL="fast-model",
-                GRADE_MODEL="",
-                MODEL_TIMEOUT_SECONDS=12.5,
-            )
+        settings = ModelSettings(
+            _env_file=None,
+            ARK_API_KEY="test-key",
+            BASE_URL="https://models.test/v1",
+            MODEL="answer-model",
+            FAST_MODEL="fast-model",
+            GRADE_MODEL="",
+            MODEL_TIMEOUT_SECONDS=12.5,
         )
         registry = ModelRegistry(settings=settings, initializer=initializer)
 
-        snapshot = registry.environment_snapshot()
-        first = registry.get(ModelRole.ANSWER, snapshot=snapshot)
-        second = registry.get("answer", snapshot=snapshot)
+        first = registry.get(ModelRole.ANSWER)
+        second = registry.get("answer")
 
         self.assertIs(first, second)
         initializer.assert_called_once_with(
@@ -222,87 +215,63 @@ class ModelRegistryTests(unittest.TestCase):
             max_retries=0,
             timeout=12.5,
         )
-        registry.get(ModelRole.GRADER, snapshot=snapshot)
+        registry.get(ModelRole.GRADER)
         self.assertEqual(initializer.call_args.kwargs["model"], "answer-model")
         self.assertEqual(initializer.call_args.kwargs["temperature"], 0.0)
 
     def test_deepseek_flash_uses_non_thinking_mode_on_the_intern_endpoint(self):
         initializer = Mock(return_value=object())
-        settings = SimpleNamespace(
-            models=ModelSettings(
-                _env_file=None,
-                ARK_API_KEY="test-key",
-                BASE_URL="https://discovery-api.intern-ai.org.cn/v1",
-                MODEL="deepseek-v4.1-flash-1017",
-                FAST_MODEL="another-fast-model",
-            )
+        settings = ModelSettings(
+            _env_file=None,
+            ARK_API_KEY="test-key",
+            BASE_URL="https://discovery-api.intern-ai.org.cn/v1",
+            MODEL="deepseek-v4.1-flash-1017",
+            FAST_MODEL="another-fast-model",
         )
         registry = ModelRegistry(settings=settings, initializer=initializer)
-        registry.get("answer", snapshot=registry.environment_snapshot())
+        registry.get("answer")
         self.assertEqual(
             {"thinking": {"type": "disabled"}},
             initializer.call_args.kwargs["extra_body"],
         )
-        registry.get("fast", snapshot=registry.environment_snapshot())
+        registry.get("fast")
         self.assertNotIn("extra_body", initializer.call_args.kwargs)
 
-    def test_explicit_model_snapshots_get_independent_cached_clients(self):
-        initializer = Mock(side_effect=lambda **kwargs: object())
-        settings = SimpleNamespace(
-            models=ModelSettings(
+    def test_one_model_can_handle_all_roles_at_their_own_temperatures(self):
+        initializer = Mock(side_effect=lambda **kw: object())
+        registry = ModelRegistry(
+            ModelSettings(
                 _env_file=None,
+                MODEL="single",
+                FAST_MODEL="",
+                GRADE_MODEL="",
                 ARK_API_KEY="test-key",
-                MODEL="environment-answer",
-            )
+            ),
+            initializer=initializer,
         )
-        registry = ModelRegistry(settings=settings, initializer=initializer)
-
-        def snapshot(profile_id: str, model_name: str):
-            return build_model_catalog_snapshot(
-                {
-                    ModelRole.ANSWER: ModelRuntimeSpec(
-                        profile_id=profile_id,
-                        profile_version=1,
-                        display_name=model_name,
-                        model_name=model_name,
-                        timeout_seconds=17,
-                        supports_stream=True,
-                        supports_structured_output=True,
-                        structured_output_method="json_schema",
-                    )
-                }
-            )
-
-        first_snapshot = snapshot("model_" + "1" * 32, "answer-v1")
-        second_snapshot = snapshot("model_" + "2" * 32, "answer-v2")
-
-        first = registry.get(ModelRole.ANSWER, snapshot=first_snapshot)
-        repeated = registry.get(ModelRole.ANSWER, snapshot=first_snapshot)
-        second = registry.get(ModelRole.ANSWER, snapshot=second_snapshot)
-
-        self.assertIs(first, repeated)
-        self.assertIsNot(first, second)
-        self.assertEqual(2, initializer.call_count)
+        for role in ModelRole:
+            self.assertIs(registry.get(role), registry.get(role))
         self.assertEqual(
-            ["answer-v1", "answer-v2"],
-            [call.kwargs["model"] for call in initializer.call_args_list],
+            [("single", 0.3), ("single", 0.2), ("single", 0.0)],
+            [
+                (call.kwargs["model"], call.kwargs["temperature"])
+                for call in initializer.call_args_list
+            ],
         )
 
     def test_real_openai_adapter_has_no_hidden_retry_and_has_native_timeout(self):
-        settings = SimpleNamespace(
-            models=ModelSettings(
-                _env_file=None,
-                ARK_API_KEY="test-key",
-                BASE_URL="https://models.test/v1",
-                MODEL="answer-model",
-                FAST_MODEL="",
-                GRADE_MODEL="",
-                MODEL_TIMEOUT_SECONDS=9.5,
-            )
+        settings = ModelSettings(
+            _env_file=None,
+            ARK_API_KEY="test-key",
+            BASE_URL="https://models.test/v1",
+            MODEL="answer-model",
+            FAST_MODEL="",
+            GRADE_MODEL="",
+            MODEL_TIMEOUT_SECONDS=9.5,
         )
 
         registry = ModelRegistry(settings=settings)
-        model = registry.get(ModelRole.ANSWER, snapshot=registry.environment_snapshot())
+        model = registry.get(ModelRole.ANSWER)
 
         self.assertEqual(0, model.root_client.max_retries)
         self.assertEqual(9.5, model.request_timeout)
@@ -1242,7 +1211,6 @@ class AgentRuntimeFactoryTests(unittest.TestCase):
                 persistent_note="remember this",
                 run_id="run_1",
                 allowed_tools=frozenset({"search_knowledge_base"}),
-                model_snapshot=TEST_MODEL_SNAPSHOT,
                 tenant_id="default",
             )
         finally:

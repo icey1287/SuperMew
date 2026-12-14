@@ -30,7 +30,6 @@ from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
-from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from backend.runs.state import MultitaskStrategy
 from backend.skills import ActivatedSkill, SkillPin
 from backend.tools.catalog import build_default_tool_registry
@@ -306,7 +305,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.repository = RunRepository(self.Session)
         self.service = RunService(
             self.repository,
-            model_control=static_model_control,
         )
         self.journal = RunEventJournal(self.Session)
         self.events = PersistentEventBus(self.journal, transport=None)
@@ -409,11 +407,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual("run", self.runtime_factory.create_kwargs[0]["channel"])
         self.assertIsNone(self.runtime_factory.create_kwargs[0]["approval_grant"])
-        self.assertEqual(
-            reservation.run.model_catalog_hash,
-            self.runtime_factory.create_kwargs[0]["model_snapshot"].catalog_hash,
-        )
-
         self.threads.create_thread(username="alice", thread_id="thread-1")
         replay = self.service.create_run(
             username="alice",
@@ -1265,12 +1258,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 audit = db.query(ToolAudit).filter_by(run_id=reservation.run.id).one()
                 self.assertEqual("search_knowledge_base", audit.tool_name)
                 self.assertTrue(audit.success)
-            # 管理员此时切换了模型。重启恢复只能使用 Run 已保存的目录。
-            self.service.model_control = Mock()
-            self.service.model_control.runtime_snapshot.side_effect = AssertionError(
-                "resume must not fetch a new model catalog"
-            )
-
             accepted = coordinator.accept(
                 username="alice",
                 run_id=reservation.run.id,
@@ -1350,7 +1337,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
-        self.assertEqual([TEST_MODEL_SNAPSHOT] * 3, pipeline.model_registry.snapshots)
+        self.assertEqual(["fast", "grader", "grader"], pipeline.model_registry.roles)
         self.assertEqual(2, len(runtime_factory.create_kwargs))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual("user", runtime_factory.validation_requests[0].role)

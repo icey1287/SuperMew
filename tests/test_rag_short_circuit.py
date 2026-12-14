@@ -10,7 +10,6 @@ from threading import Barrier, Lock
 from unittest.mock import AsyncMock, Mock
 
 from langgraph.runtime import Runtime
-from tests.support import TEST_MODEL_SNAPSHOT
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
 
@@ -42,10 +41,10 @@ class FakeStructuredModel:
 
 class ScriptedModels:
     def __init__(self):
-        self.snapshots = []
+        self.roles = []
 
-    def get(self, role, *, snapshot):
-        self.snapshots.append(snapshot)
+    def get(self, role):
+        self.roles.append(role.value)
         return getattr(self, role.value)()
 
 
@@ -135,7 +134,6 @@ class RagShortCircuitTests(unittest.TestCase):
             user_id="u",
             thread_id="s",
             tenant_id="tenant-a",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
 
     def test_two_tenants_keep_initial_retrieval_scoped_to_their_context(self):
@@ -169,7 +167,6 @@ class RagShortCircuitTests(unittest.TestCase):
                 user_id="u",
                 thread_id=f"thread-{tenant_id}",
                 tenant_id=tenant_id,
-                model_snapshot=TEST_MODEL_SNAPSHOT,
             )
             try:
                 results[tenant_id] = pipeline.run_rag_graph("scoped question", ctx)
@@ -245,7 +242,6 @@ class RagShortCircuitTests(unittest.TestCase):
             user_id="u",
             thread_id="thread-a",
             tenant_id="tenant-a",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)

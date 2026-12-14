@@ -70,3 +70,14 @@ def test_only_chat_model_in_environment_does_not_replace_embedding_or_reranker(
     monkeypatch.setenv("RERANK_MODEL", "rerank")
     assert EmbeddingSettings(_env_file=None).model == "embedding"
     assert RerankSettings(_env_file=None).model == "rerank"
+
+
+def test_configuration_does_not_create_http_routes_or_tables():
+    from backend.app import create_app
+    from backend.db.models import Base, Run
+
+    assert not any(
+        path.startswith("/v1/models") for path in create_app().openapi()["paths"]
+    )
+    assert not ({"model_profiles", "model_assignments"} & set(Base.metadata.tables))
+    assert not any(c.name.startswith("model_") for c in Run.__table__.columns)

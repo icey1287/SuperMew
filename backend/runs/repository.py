@@ -10,7 +10,6 @@ from uuid import uuid4
 from sqlalchemy import and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
-from pydantic import ValidationError
 
 from backend.core.errors import (
     AppError,
@@ -32,7 +31,6 @@ from backend.db.models import (
 from backend.events.generated.run_event_v1 import RunEventType, RunEventV1
 from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
-from backend.model_control import ModelCatalogSnapshot, ModelRole
 from backend.rag.checkpoint_state import link_final_evidence
 from backend.runs.state import (
     ACTIVE_RUN_STATUSES,
@@ -58,8 +56,6 @@ class RunRecord:
     user_message_id: int
     assistant_message_id: int
     supersedes_run_id: str | None
-    model_name: str
-    model_catalog_hash: str
     on_disconnect: str
     owner_worker_id: str | None
     lease_expires_at: str | None
@@ -105,7 +101,6 @@ class RunExecutionSnapshot:
     user_text: str
     history: tuple[ExecutionMessage, ...]
     persistent_note: str
-    model_snapshot: ModelCatalogSnapshot
 
 
 def _cancelled_public_error() -> PublicError:
@@ -138,8 +133,6 @@ class RunRepository:
             user_message_id=int(run.user_message_id or 0),
             assistant_message_id=int(run.assistant_message_id or 0),
             supersedes_run_id=run.supersedes_run_id,
-            model_name=run.model_name,
-            model_catalog_hash=run.model_catalog_hash,
             on_disconnect=run.on_disconnect,
             owner_worker_id=run.owner_worker_id,
             lease_expires_at=(
@@ -263,7 +256,6 @@ class RunRepository:
         message: str,
         idempotency_key: str,
         expected_thread_version: int | None = None,
-        model_snapshot: ModelCatalogSnapshot,
         on_disconnect: str | None = None,
         multitask_strategy: MultitaskStrategy | str | None = None,
         title: str | None = None,
@@ -376,9 +368,6 @@ class RunRepository:
                     approved_tools_json=sorted(normalized_approved_tools),
                     status=initial_status,
                     idempotency_key=key,
-                    model_name=model_snapshot.require(ModelRole.ANSWER).model_name,
-                    model_catalog_hash=model_snapshot.catalog_hash,
-                    model_snapshot_json=model_snapshot.model_dump(mode="json"),
                     on_disconnect=on_disconnect or settings.disconnect_policy,
                     multitask_strategy=strategy.value,
                     fencing_token=1,
@@ -622,26 +611,6 @@ class RunRepository:
                 .order_by(Message.sequence.asc())
                 .all()
             )
-            try:
-                model_snapshot = ModelCatalogSnapshot.model_validate(
-                    run.model_snapshot_json
-                )
-            except ValidationError as exc:
-                raise AppError(
-                    ErrorCode.RUN_STATE_CONFLICT,
-                    "Run 的模型快照无效",
-                    status_code=409,
-                    category="model",
-                    stage="snapshot",
-                ) from exc
-            if model_snapshot.catalog_hash != run.model_catalog_hash:
-                raise AppError(
-                    ErrorCode.RUN_STATE_CONFLICT,
-                    "Run 的模型目录哈希不匹配",
-                    status_code=409,
-                    category="model",
-                    stage="snapshot",
-                )
             return RunExecutionSnapshot(
                 run=self._record(run, thread_id),
                 user_db_id=run.user_id,
@@ -656,7 +625,6 @@ class RunRepository:
                     for item in history_rows
                 ),
                 persistent_note=str((metadata or {}).get("persistent_note") or ""),
-                model_snapshot=model_snapshot,
             )
         finally:
             db.close()

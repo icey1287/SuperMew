@@ -563,7 +563,6 @@ class RunAgentExecutor:
         context = RunRequestContext.create(
             user_id=snapshot.username,
             thread_id=snapshot.run.thread_id,
-            model_snapshot=snapshot.model_snapshot,
             tenant_id=snapshot.tenant_id,
         )
         remaining = _remaining_deadline(snapshot.run.deadline_at)
@@ -711,7 +710,6 @@ class RunAgentExecutor:
             pinned_skill_source=snapshot.run.skill_activation_source,
             routed_skill=routed_skill,
             on_skill_activate=pin_skill,
-            model_snapshot=snapshot.model_snapshot,
         )
         result: AgentRuntimeResult | None = None
 

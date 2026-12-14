@@ -6,7 +6,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Optional
 
-from backend.model_control import ModelCatalogSnapshot
 from backend.schemas.rag import normalize_rag_trace
 from backend.web_research.citations import (
     WebSourceLedger,
@@ -42,7 +41,6 @@ class RunRequestContext:
     _pending_clarification: Optional[dict] = None
     _provider_deadline_at: Optional[float] = None
     _provider_cancellation_probe: Optional[Callable[[], bool]] = None
-    _model_snapshot: ModelCatalogSnapshot | None = field(default=None, repr=False)
     _rag_retrieval_snapshot: object | None = field(default=None, repr=False)
     _web_source_ledger: WebSourceLedger = field(
         default_factory=WebSourceLedger,
@@ -59,14 +57,12 @@ class RunRequestContext:
         *,
         user_id: str,
         thread_id: str,
-        model_snapshot: ModelCatalogSnapshot | None = None,
         tenant_id: str | None = None,
     ) -> RunRequestContext:
         return cls(
             user_id=user_id,
             thread_id=thread_id,
             _tenant_id=_optional_tenant_id(tenant_id),
-            _model_snapshot=model_snapshot,
         )
 
     @property
@@ -80,21 +76,6 @@ class RunRequestContext:
         if tenant_id is None:
             raise ValueError("tenant_id is required for tenant-scoped operations")
         return tenant_id
-
-    def configure_model_snapshot(self, snapshot: ModelCatalogSnapshot) -> None:
-        with self._lock:
-            if not self._active:
-                raise RuntimeError("request context is closed")
-            current = self._model_snapshot
-            if current is not None and current.catalog_hash != snapshot.catalog_hash:
-                raise ValueError("RunRequestContext model snapshot cannot be rebound")
-            self._model_snapshot = snapshot
-
-    def require_model_snapshot(self) -> ModelCatalogSnapshot:
-        with self._lock:
-            if self._model_snapshot is None:
-                raise ValueError("model_snapshot is required for RAG model calls")
-            return self._model_snapshot
 
     def get_or_resolve_rag_retrieval_snapshot(
         self,

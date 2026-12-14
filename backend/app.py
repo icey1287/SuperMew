@@ -24,7 +24,6 @@ from backend.core.settings import get_settings
 from backend.events.outbox import default_publisher
 from backend.indexing.milvus_client import get_milvus_store
 from backend.infra.database import init_db
-from backend.model_control import model_control_service
 from backend.providers.runtime import provider_runtime
 from backend.rate_limits.http import RateLimitMiddleware
 from backend.rate_limits.runtime import build_rate_limiter
@@ -51,7 +50,6 @@ def create_app() -> FastAPI:
         try:
             settings.validate_startup()
             await asyncio.to_thread(init_db)
-            await asyncio.to_thread(model_control_service.ensure_environment_defaults)
             await asyncio.to_thread(capability_control_service.ensure_defaults)
             capability_runtime = await asyncio.to_thread(
                 capability_control_service.build_runtime

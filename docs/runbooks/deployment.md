@@ -24,7 +24,7 @@
 - `JWT_SECRET_KEY` 与 `RATE_LIMIT_HMAC_KEY` 均为至少 32 字符的独立随机 Secret。
 - `AUTH_REFRESH_COOKIE_SECURE=true`、`RATE_LIMIT_ENABLED=true`、
   `RATE_LIMIT_BACKEND=redis`、`INDEX_WORKER_REQUIRED=true`。
-- `ARK_API_KEY`、模型控制面首次种子、Embedding revision、Milvus 地址和文档 build version
+- `ARK_API_KEY`、`BASE_URL`、`MODEL`、Embedding revision、Milvus 地址和文档 build version
   已按目标环境设置。
 - API 与索引 worker 的 `UPLOAD_DIR` 指向同一个持久卷；多主机部署不能使用各自的本地目录。
 - 生产前端优先与 API 同源部署。跨源时只配置一个明确的 HTTPS `CORS_ORIGINS`。
@@ -82,7 +82,7 @@ uv run --frozen python -c \
 uv run --frozen python -m backend.tools.registry_cli validate
 ```
 
-管理员在模型中心选用 JSON Schema 或 Function Calling。已有配置和运行快照沿用原模式。修改环境变量不会覆盖数据库中的角色分配。
+在服务端 `.env` 填写 `MODEL`。留空的 `FAST_MODEL` 和 `GRADE_MODEL` 分别使用 `MODEL`。`SYSTEM_ONE_MODEL` 留空时关闭快速判断。结构化输出默认使用 `json_schema`，可设置 `MODEL_STRUCTURED_OUTPUT_METHOD=function_calling`。更改后重启所有服务实例，等待用户澄清的任务会按新配置继续执行。
 
 ### 4. 启动常驻进程
 
@@ -113,7 +113,7 @@ curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
 1. 保留旧配置和备份。开发和生产 Compose 都使用固定容器名和端口。在同一主机切换时先停止旧应用和依赖，或在独立主机部署。
 2. 将 `DOCKER_VOLUME_DIRECTORY` 设为新的绝对路径。Compose 在其 `volumes/` 下初始化 PostgreSQL、Redis、Milvus、etcd 和 MinIO。另选空目录作为 `UPLOAD_DIR`，让 API 与索引进程共享。`cp -n` 不会覆盖已有的 `.env`，请核对实际连接地址。
 3. 使用外部服务时提供空的 PostgreSQL 数据库、独立的 Redis 实例或新的 `REDIS_KEY_PREFIX` 和 `RATE_LIMIT_KEY_PREFIX`，并为 `MILVUS_COLLECTION` 指定一个新集合名（默认 `embeddings_collection_catalog_v1`）。更新 `JWT_SECRET_KEY`，避免新账号收到旧登录会话。
-4. 按[首次部署](#首次部署)初始化并校验。创建管理员，配置模型与工具，重新上传需要的文件。核对检索命中的文件、版本和段落。用同名文件换版后，确认新提问命中新版，已完成对话仍显示原文。再验证人工澄清可在重启后继续。
+4. 按[首次部署](#首次部署)初始化并校验。创建管理员，配置工具，重新上传需要的文件。核对检索命中的文件、版本和段落。用同名文件换版后，确认新提问命中新版，已完成对话仍显示原文。再验证人工澄清可在重启后继续。
 5. 如需恢复原服务，停止新进程，切回原发布版本及配套配置和存储。两套数据独立，不合并期间产生的写入。
 
 ## 周期清理

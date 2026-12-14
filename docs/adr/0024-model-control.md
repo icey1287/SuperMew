@@ -1,22 +1,20 @@
-# ADR-0024 模型分配与运行快照
+# ADR-0024 模型分工与服务配置
 
-## 运行中的对话如何固定模型
+## 服务启动时读取一次配置
 
-管理员在模型中心管理模型配置和角色分配。[ModelControlService](../../backend/model_control/service.py)在 PostgreSQL 中保存模型名称、服务地址、超时、能力、结构化输出方式和版本。API 密钥由服务端读取。首次初始化时才用 `MODEL`、`FAST_MODEL`、`GRADE_MODEL` 为未分配的角色提供默认值。
+[ModelSettings](../../backend/core/settings.py) 从服务端 `.env` 读取模型名、`BASE_URL`、`ARK_API_KEY` 和请求超时。三个角色共用一个 OpenAI 兼容接口。[ModelRegistry](../../backend/agent/models.py) 按角色按需创建客户端，即使共用同一模型也能分别设置温度。
 
-| 角色 | 调用位置 | 必需能力 |
-| --- | --- | --- |
-| Answer | 最终回答、工具调用 | 流式输出 |
-| Fast | 复杂度规划、Step-back 或 HyDE 改写 | 结构化输出 |
-| Grader | 判断相关性、证据覆盖和歧义 | 结构化输出 |
+| 角色 | 环境变量 | 调用位置 | 温度 |
+| --- | --- | --- | --- |
+| Answer | `MODEL`，必填 | 流式回答和工具调用 | 0.3 |
+| Fast | `FAST_MODEL`，留空复用 `MODEL` | 复杂度规划、Step-back 或 HyDE 改写 | 0.2 |
+| Grader | `GRADE_MODEL`，留空复用 `MODEL` | 判断相关性、证据覆盖和歧义 | 0.0 |
 
-已分配的配置不能直接删除或停用。新 Run 在预留事务中写入 `model_snapshot_json` 和 `model_catalog_hash`。快照包含模型配置 ID、版本及各角色的调用参数。同一请求重试会复用原 Run。并行子问题、重试和 HITL 恢复沿用该快照。已创建的对话轮次不会因管理员编辑模型而切换服务。快照只包含当前的 Answer、Fast、Grader 角色。
-
-规划、改写和评分从请求上下文读取同一份模型快照。模型名、调用超时和结构化输出协议均由对应角色提供。子图和澄清断点只保存检索状态，恢复时由执行器从原 Run 加载模型配置。
+修改配置后重启服务。Run 只保存任务和对话状态。幂等重试仍会找到原 Run，重启后继续执行的步骤使用本次启动的模型配置。已完成的事件可以直接回放，无需调用模型。
 
 ## 结构化输出
 
-新增模型默认使用 `json_schema`，也可以选择 `function_calling`。快照显式保存协议，所有参数都参与哈希，切换协议会增加配置版本。两种模式都按同一份 Pydantic 结构解析结果，调用失败时不自动切换协议。
+规划、改写和评分共用 `MODEL_STRUCTURED_OUTPUT_METHOD`，默认 `json_schema`。仅支持工具调用的服务可改为 `function_calling`。两种模式都用同一份 Pydantic 结构解析结果，调用失败时不自动切换协议。
 
 ## 可选的快速判断
 

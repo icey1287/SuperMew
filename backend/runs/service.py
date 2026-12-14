@@ -10,7 +10,6 @@ from backend.core.errors import (
     public_error_from_exception,
     serialize_public_error,
 )
-from backend.model_control import ModelControlService, ModelRole, model_control_service
 from backend.runs.repository import RunRecord, RunRepository, RunReservation, repository
 from backend.runs.state import MultitaskStrategy, RunStatus
 
@@ -18,14 +17,8 @@ from backend.runs.state import MultitaskStrategy, RunStatus
 class RunService:
     """Run 生命周期的应用 interface；HTTP 与执行 worker 共享。"""
 
-    def __init__(
-        self,
-        run_repository: RunRepository = repository,
-        *,
-        model_control: ModelControlService = model_control_service,
-    ) -> None:
+    def __init__(self, run_repository: RunRepository = repository) -> None:
         self.repository = run_repository
-        self.model_control = model_control
 
     def create_run(
         self,
@@ -42,16 +35,12 @@ class RunService:
         approved_tools: frozenset[str] = frozenset(),
     ) -> RunReservation:
         compact_message = message.strip()
-        model_snapshot = self.model_control.runtime_snapshot(
-            required_roles=frozenset({ModelRole.ANSWER})
-        )
         return self.repository.reserve(
             username=username,
             thread_id=thread_id,
             message=compact_message,
             idempotency_key=idempotency_key,
             expected_thread_version=expected_thread_version,
-            model_snapshot=model_snapshot,
             on_disconnect=on_disconnect,
             multitask_strategy=multitask_strategy,
             title=(" ".join(compact_message.split())[:16] or "新会话"),

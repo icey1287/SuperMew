@@ -18,7 +18,6 @@ from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
 from backend.runs.state import RunStatus
 from backend.schemas.runs import RunResponse
-from tests.support import static_model_control
 
 
 class FakeCancellationTransport:
@@ -57,7 +56,6 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.repository = RunRepository(self.Session)
         self.service = RunService(
             self.repository,
-            model_control=static_model_control,
         )
         self.registry = CancellationRegistry(transport=None)
         self.manager = RunExecutionManager(self.service, self.registry)

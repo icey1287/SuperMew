@@ -65,17 +65,8 @@ _Avoid_: Chain of thought、debug dump
 
 ### Models
 
-**Model Profile**:
-一个持久化、无 Secret 的 OpenAI-compatible 模型配置；包含模型标识、Base URL、超时与能力声明，API Key 不属于该身份。
-_Avoid_: Model env、API Key 配置、模型单例
-
-**Model Assignment**:
-控制面中从 Answer、Fast 或 Grader 角色到一个已启用 Model Profile 的当前映射；修改只影响后续创建的 Run。
-_Avoid_: 当前 Run 模型、全局 MODEL 值
-
-**Model Snapshot**:
-创建 Run 时冻结的模型目录，含角色、Model Profile 版本和目录哈希。重试及 HITL 恢复沿用同一份快照，密钥由服务端单独读取。
-_Avoid_: 动态模型查找、环境变量快照、Secret snapshot
+**Model Role**:
+Answer 负责最终回答和工具调用，Fast 负责规划与改写，Grader 判断证据是否足够。服务启动时读取 `.env`，Fast 和 Grader 可以各自复用 Answer。
 
 ### Identity and ingress
 
@@ -128,7 +119,6 @@ _Avoid_: Workspace、organization（除非产品未来明确引入独立概念�
   Message 的正文或终态不会推进 Thread append version。
 - 一个 **Run** 产生多个 **Event**，最多有一个当前 **Checkpoint**，并投影到一个 assistant Message。
 - 一个 **Document** 最多有一份已发布内容和一份在建内容。替换成功就清理旧内容，失败只清理临时数据。
-- 一个 **Model Assignment** 恰好把一个模型角色映射到零或一个 **Model Profile**；新 Run 创建时把所有当前 Assignment 冻结成同一个 **Model Snapshot**。
 - 一个 **Skill** 允许零到多个 **Tool**；每次 Tool 调用都必须先产生 **Guardrail Decision**。
 - **Evidence** 来自已发布 Document Version，并由 RAG Trace 记录其公开身份；Web Research 使用
   非持久、Run-local 的 **Web Source ID**。
@@ -145,7 +135,6 @@ _Avoid_: Workspace、organization（除非产品未来明确引入独立概念�
 ## Flagged ambiguities
 
 - **Task**：只用于面向用户描述工作，不用于持久化模型。Agent 执行称 **Run**，文档后台工作称 **Index Job**。
-- **Model**：运行时谈具体角色时使用 Model Profile、Model Assignment 或 Model Snapshot；不要用 `MODEL`、`FAST_MODEL` 等环境变量名代替领域身份。
 - **Bearer**：描述受保护 HTTP Interface 的 access credential 传输协议，不表示浏览器可把
   Access Token 持久化；正式前端只从内存认证状态读取它。
 - **Same-site**：不是认证来源信任边界。Auth 使用严格 same-origin；跨 origin 即使 same-site，
@@ -181,6 +170,6 @@ _Avoid_: Workspace、organization（除非产品未来明确引入独立概念�
 > 领域专家：不可以。只有可信 ProxyHeaders/forwarded allowlist 可以先修正 `scope.client`；
 > Module 直接信任任意转发头会允许客户端伪造 quota identity。
 >
-> 开发：管理员为 Grader 分配了新模型，等待用户澄清的对话也要切换吗？
+> 开发：我改了 `GRADE_MODEL`，等待澄清的对话会用哪个模型？
 >
-> 领域专家：当前 Run 恢复后继续使用创建时冻结的 Model Snapshot。新的分配只影响之后创建的 Run。
+> 领域专家：服务启动时读取配置。重启后恢复对话时，检索状态来自断点，评分使用新配置。

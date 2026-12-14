@@ -170,49 +170,6 @@ def upgrade() -> None:
         op.f("ix_knowledge_bases_tenant_id"), "knowledge_bases", ["tenant_id"]
     )
     op.create_table(
-        "model_profiles",
-        sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("display_name", sa.String(length=120), nullable=False),
-        sa.Column("provider", sa.String(length=32), nullable=False),
-        sa.Column("model_name", sa.String(length=160), nullable=False),
-        sa.Column("base_url", sa.String(length=512), nullable=False),
-        sa.Column("timeout_seconds", sa.Numeric(precision=10, scale=3), nullable=False),
-        sa.Column("supports_stream", sa.Boolean(), nullable=False),
-        sa.Column("supports_structured_output", sa.Boolean(), nullable=False),
-        sa.Column(
-            "structured_output_method",
-            sa.String(length=32),
-            server_default="json_schema",
-            nullable=False,
-        ),
-        sa.Column("enabled", sa.Boolean(), nullable=False),
-        sa.Column("source", sa.String(length=24), nullable=False),
-        sa.Column("version", sa.Integer(), nullable=False),
-        sa.Column("created_by_user_id", sa.Integer(), nullable=True),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-        sa.CheckConstraint(
-            "structured_output_method IN ('json_schema', 'function_calling')",
-            name="ck_model_profile_structured_output_method",
-        ),
-        sa.CheckConstraint(
-            "timeout_seconds > 0 AND timeout_seconds <= 600",
-            name="ck_model_profile_timeout_range",
-        ),
-        sa.CheckConstraint("version >= 1", name="ck_model_profile_version_positive"),
-        sa.ForeignKeyConstraint(
-            ["created_by_user_id"], ["users.id"], ondelete="SET NULL"
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("display_name", name="uq_model_profile_display_name"),
-    )
-    op.create_index(
-        op.f("ix_model_profiles_created_by_user_id"),
-        "model_profiles",
-        ["created_by_user_id"],
-    )
-    op.create_index(op.f("ix_model_profiles_provider"), "model_profiles", ["provider"])
-    op.create_table(
         "refresh_tokens",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=False),
@@ -340,28 +297,6 @@ def upgrade() -> None:
     op.create_index(op.f("ix_documents_owner_id"), "documents", ["owner_id"])
     op.create_index(op.f("ix_documents_tenant_id"), "documents", ["tenant_id"])
     op.create_table(
-        "model_assignments",
-        sa.Column("role", sa.String(length=32), nullable=False),
-        sa.Column("profile_id", sa.String(length=64), nullable=False),
-        sa.Column("updated_by_user_id", sa.Integer(), nullable=True),
-        sa.Column("updated_at", sa.DateTime(), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["profile_id"], ["model_profiles.id"], ondelete="RESTRICT"
-        ),
-        sa.ForeignKeyConstraint(
-            ["updated_by_user_id"], ["users.id"], ondelete="SET NULL"
-        ),
-        sa.PrimaryKeyConstraint("role"),
-    )
-    op.create_index(
-        op.f("ix_model_assignments_profile_id"), "model_assignments", ["profile_id"]
-    )
-    op.create_index(
-        op.f("ix_model_assignments_updated_by_user_id"),
-        "model_assignments",
-        ["updated_by_user_id"],
-    )
-    op.create_table(
         "runs",
         sa.Column("id", sa.String(length=64), nullable=False),
         sa.Column("thread_ref_id", sa.Integer(), nullable=False),
@@ -371,9 +306,6 @@ def upgrade() -> None:
         sa.Column("approved_tools_json", sa.JSON(), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("idempotency_key", sa.String(length=128), nullable=False),
-        sa.Column("model_name", sa.String(length=160), nullable=False),
-        sa.Column("model_catalog_hash", sa.CHAR(length=64), nullable=False),
-        sa.Column("model_snapshot_json", sa.JSON(), nullable=False),
         sa.Column("on_disconnect", sa.String(length=16), nullable=False),
         sa.Column("multitask_strategy", sa.String(length=24), nullable=False),
         sa.Column("fencing_token", sa.Integer(), nullable=False),
@@ -400,9 +332,6 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "(skill_name IS NULL AND skill_version IS NULL AND skill_content_hash IS NULL AND skill_activation_source IS NULL) OR (skill_name IS NOT NULL AND skill_version IS NOT NULL AND skill_content_hash IS NOT NULL AND skill_activation_source IS NOT NULL)",
             name="ck_runs_skill_snapshot_complete",
-        ),
-        sa.CheckConstraint(
-            "length(model_catalog_hash) = 64", name="ck_runs_model_catalog_hash_length"
         ),
         sa.ForeignKeyConstraint(["thread_ref_id"], ["threads.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
@@ -750,12 +679,10 @@ def downgrade() -> None:
     op.drop_table("document_versions")
     op.drop_table("document_retirement_jobs")
     op.drop_table("runs")
-    op.drop_table("model_assignments")
     op.drop_table("documents")
     op.drop_table("threads")
     op.drop_table("sql_assistant_profiles")
     op.drop_table("refresh_tokens")
-    op.drop_table("model_profiles")
     op.drop_table("knowledge_bases")
     op.drop_table("capability_skill_profiles")
     op.drop_table("capability_http_tool_profiles")

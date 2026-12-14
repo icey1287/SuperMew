@@ -6,38 +6,23 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-from backend.agent.models import ModelRegistry
+from backend.agent.models import ModelRegistry, ModelRole
 from backend.core.settings import ModelSettings
-from backend.model_control import (
-    ModelCatalogSnapshot,
-    ModelRole,
-    build_model_catalog_snapshot,
-)
 from backend.providers import ProviderError
 from backend.rag import pipeline
 from backend.runs.request_context import RunRequestContext
-from tests.support import TEST_MODEL_SNAPSHOT
 
 
 class Decision(BaseModel):
     relevant: bool
 
 
-def snapshot_with_method(method):
-    return build_model_catalog_snapshot(
-        {
-            role: spec.model_copy(update={"structured_output_method": method})
-            for role, spec in TEST_MODEL_SNAPSHOT.assignments.items()
-        }
-    )
-
-
 @pytest.mark.parametrize("method", ["json_schema", "function_calling"])
 @pytest.mark.parametrize("reject", [False, True])
-def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
-    method, reject
+def test_configured_method_controls_wire_protocol_without_automatic_fallback(
+    monkeypatch, method, reject
 ):
     requests = []
 
@@ -83,33 +68,36 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
             kwargs.pop("model_provider")
             return ChatOpenAI(**kwargs, http_client=client)
 
-        registry = ModelRegistry(
-            settings=SimpleNamespace(
-                models=ModelSettings(_env_file=None, ARK_API_KEY="offline-test")
-            ),
-            initializer=initialize,
+        settings = ModelSettings(
+            _env_file=None,
+            MODEL="main",
+            GRADE_MODEL="grader",
+            ARK_API_KEY="offline-test",
+            BASE_URL="https://models.test/v1",
+            MODEL_STRUCTURED_OUTPUT_METHOD=method,
         )
-        snapshot = snapshot_with_method(method)
-        model = registry.get(ModelRole.GRADER, snapshot=snapshot)
+        registry = ModelRegistry(settings=settings, initializer=initialize)
+        model = registry.get(ModelRole.GRADER)
+        monkeypatch.setattr(
+            pipeline, "get_settings", lambda: SimpleNamespace(models=settings)
+        )
 
         def invoke():
             return pipeline._invoke_structured_model(
                 ctx,
                 model,
-                snapshot.require(ModelRole.GRADER),
                 Decision,
                 "Is this relevant?",
             )
 
-        ctx = RunRequestContext.create(
-            user_id="u", thread_id="test", model_snapshot=snapshot
-        )
+        ctx = RunRequestContext.create(user_id="u", thread_id="test")
         if reject:
             with pytest.raises(ProviderError):
                 invoke()
         else:
             assert invoke() == Decision(relevant=True)
     assert len(requests) == 1
+    assert requests[0]["model"] == "grader"
     if method == "json_schema":
         assert requests[0]["response_format"]["type"] == "json_schema"
         assert "tools" not in requests[0]
@@ -118,21 +106,8 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
         assert "response_format" not in requests[0]
 
 
-def test_snapshot_hash_includes_structured_method_and_rejects_tampering():
-    payload = TEST_MODEL_SNAPSHOT.model_dump(mode="json")
-    assert (
-        snapshot_with_method("function_calling").catalog_hash != payload["catalog_hash"]
-    )
-    payload["assignments"]["fast"]["structured_output_method"] = "function_calling"
-    with pytest.raises(ValidationError, match="hash does not match"):
-        ModelCatalogSnapshot.model_validate(payload)
-    payload["assignments"]["fast"]["structured_output_method"] = "auto"
-    with pytest.raises(ValidationError, match="Input should be"):
-        ModelCatalogSnapshot.model_validate(payload)
-
-
 @pytest.mark.parametrize("method", ["json_schema", "function_calling"])
-def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
+def test_query_rewrite_uses_configured_fast_mode(monkeypatch, method):
     observed = []
 
     class Model:
@@ -148,29 +123,19 @@ def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
                 hyde_document="",
             )
 
-    snapshot = snapshot_with_method(method)
-    ctx = RunRequestContext.create(
-        user_id="u", thread_id="test", model_snapshot=snapshot
+    settings = ModelSettings(
+        _env_file=None, MODEL="main", MODEL_STRUCTURED_OUTPUT_METHOD=method
     )
+    monkeypatch.setattr(
+        pipeline, "get_settings", lambda: SimpleNamespace(models=settings)
+    )
+    ctx = RunRequestContext.create(user_id="u", thread_id="test")
 
-    def get_model(role, *, snapshot):
+    def get_model(role):
         assert role == ModelRole.FAST
-        assert snapshot is ctx.require_model_snapshot()
         return Model()
 
     monkeypatch.setattr(pipeline.model_registry, "get", get_model)
     result = pipeline.rewrite_query_once("How do I deploy?", ctx)
     assert result["rewrite_method"] == "step_back"
     assert observed == [method]
-
-
-def test_rag_model_calls_require_the_run_snapshot(monkeypatch):
-    def unexpected_model(*args, **kwargs):
-        pytest.fail("model selection was attempted without a Run snapshot")
-
-    monkeypatch.setattr(pipeline.model_registry, "get", unexpected_model)
-    ctx = RunRequestContext.create(user_id="u", thread_id="test")
-    with (
-        pytest.raises(ValueError, match="model_snapshot"),
-    ):
-        pipeline.rewrite_query_once("How do I deploy?", ctx)

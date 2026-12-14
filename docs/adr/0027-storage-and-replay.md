@@ -60,12 +60,11 @@ Milvus 用中文分词器和 BM25 函数生成稀疏向量，与 Granite 97M FP3
 | 表 | 谁在什么时候使用 |
 | --- | --- |
 | `users`、`refresh_tokens` | 登录和刷新令牌轮换。到期后的保留与清理见[认证手册](../runbooks/auth-token-lifecycle.md) |
-| `threads`、`runs` | 会话管理、幂等创建、运行所有权、模型快照、取消和恢复 |
+| `threads`、`runs` | 会话管理、幂等创建、运行所有权、取消和恢复 |
 | `messages` | 用户和助手的消息历史。终结时写入回答和当时的来源快照 |
 | `run_events` | 按轮次、序号追加流式增量和状态变化，同时记录 Redis 投递进度。断线后按序号重放 |
 | `run_checkpoints` | 需要用户澄清时写断点，接受回答后保存幂等键及恢复所需数据。普通问答不写断点 |
 | `tool_audits` | 工具调用的决策、耗时和错误码，排障时独立查询 |
-| `model_profiles`、`model_assignments` | 管理员维护模型及分配，新建运行时冻结到 `runs` |
 | `capability_state`、`capability_skill_profiles`、`capability_http_tool_profiles`、`sql_assistant_profiles` | 管理员保存能力开关、技能、自定义接口和只读 SQL 配置，运行时据此构建当前工具目录 |
 
 一次写入和后续读取遵循以下约定。
@@ -79,7 +78,7 @@ Milvus 用中文分词器和 BM25 函数生成稀疏向量，与 Granite 97M FP3
 
 [初始迁移](../../migrations/versions/0001_initial.py)建立 23 张业务表，另有 Alembic 的修订表。PostgreSQL 先建文档和版本表，再添加当前版本及候选版本的外键。SQLite 测试库在建表时内联外键。旧部署需要[独立存储](../runbooks/deployment.md#使用新存储初始化)。
 
-- 断点通过 `run_id` 关联用户和会话。恢复请求只存答案及幂等键。重启扫描只读每个待运行 Run 最新一轮的恢复参数，不取回用户密码摘要、模型快照或文档正文。
+- 断点通过 `run_id` 关联用户和会话。恢复请求只存答案及幂等键。重启扫描只读每个待运行 Run 最新一轮的恢复参数，不取回用户密码摘要或文档正文。
 - `run_events.published_at IS NULL` 的部分索引支持按 ID 拉取待投递事件。投递次数从 0 开始。按 Run 回放用 `(run_id, sequence)` 唯一索引，断点按 Run 查找也有复合唯一索引。
 - 父块按 `chunk_id` 主键批量读取，按 `document_version_id` 索引定位核验和清理范围。实际落盘路径只在构建记录中保存，父块与向量只保存展示来源和检索身份。消息正文由 `content` 保存。
 - 保留外键、唯一约束、任务领取与重试索引。删除没有独立过滤查询的单列索引，例如父块文件名、消息客户端 ID 和文档状态。按文档查询上传进度直接使用 `index_jobs.document_id`，无需连接已清理的构建记录。版本核对、租户过滤和 ACL 判断仍作用于原始字段。

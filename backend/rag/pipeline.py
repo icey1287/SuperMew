@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field
 from backend.core.settings import MAX_SUBQUERIES, get_settings
 from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
-from backend.model_control import ModelRuntimeSpec
 from backend.runs.request_context import RunRequestContext
 from backend.schemas.rag import normalize_rag_sub_trace
 from backend.rag.utils import (
@@ -42,13 +41,6 @@ from backend.providers import (
 logger = logging.getLogger(__name__)
 _provider_executor = ProviderExecutor()
 _model_policy = ProviderPolicy(max_attempts=2)
-
-
-def _model_for(
-    ctx: RunRequestContext, role: ModelRole
-) -> tuple[BaseChatModel, ModelRuntimeSpec]:
-    snapshot = ctx.require_model_snapshot()
-    return model_registry.get(role, snapshot=snapshot), snapshot.require(role)
 
 
 EVIDENCE_GRADE_PROMPT = (
@@ -242,19 +234,19 @@ def _retrieve(
 def _invoke_structured_model(
     ctx: RunRequestContext,
     model: BaseChatModel,
-    spec: ModelRuntimeSpec,
     schema,
     prompt: str,
 ):
+    settings = get_settings().models
     run_deadline, cancellation = ctx.provider_runtime()
     return _provider_executor.call(
         lambda: model.with_structured_output(
-            schema, method=spec.structured_output_method
+            schema, method=settings.structured_output_method
         ).invoke([{"role": "user", "content": prompt}]),
         context=ProviderCallContext(
-            provider=spec.model_name,
+            provider="openai",
             operation=ProviderOperation.MODEL,
-            deadline=_provider_deadline(run_deadline, spec.timeout_seconds),
+            deadline=_provider_deadline(run_deadline, settings.timeout_seconds),
             cancellation=cancellation,
         ),
         policy=_model_policy,
@@ -480,7 +472,6 @@ def _fast_evidence_grade(
     state: RAGState,
     grader,
     evidence: EvidencePack,
-    timeout_seconds: float,
 ) -> EvidenceGrade | None:
     """只提前接受高置信的完整答案。澄清、改写和拒答都由原评分器决定。"""
     settings = get_settings().models
@@ -499,7 +490,7 @@ def _fast_evidence_grade(
         return None
 
     run_deadline, cancellation = runtime.context.provider_runtime()
-    deadline = _provider_deadline(run_deadline, min(1.0, timeout_seconds))
+    deadline = _provider_deadline(run_deadline, min(1.0, settings.timeout_seconds))
     context = ProviderCallContext(
         provider=model,
         operation=ProviderOperation.MODEL,
@@ -551,18 +542,16 @@ def grade_documents_node(
     if not docs:
         grade = _grade_for_no_docs()
     else:
-        grader, spec = _model_for(ctx, ModelRole.GRADER)
+        grader = model_registry.get(ModelRole.GRADER)
         question = state["question"]
         grader_evidence = _pack_grader_docs(docs)
-        grade = _fast_evidence_grade(
-            runtime, state, grader, grader_evidence, spec.timeout_seconds
-        )
+        grade = _fast_evidence_grade(runtime, state, grader, grader_evidence)
         if grade is None:
             prompt = EVIDENCE_GRADE_PROMPT.format(
                 question=question,
                 context=grader_evidence.text,
             )
-            grade = _invoke_structured_model(ctx, grader, spec, EvidenceGrade, prompt)
+            grade = _invoke_structured_model(ctx, grader, EvidenceGrade, prompt)
         else:
             _emit(runtime, state, "⚡", "System One 已确认问题明确且证据充分")
 
@@ -661,9 +650,9 @@ REWRITE_PROMPT = (
 
 
 def rewrite_query_once(query: str, ctx: RunRequestContext) -> dict:
-    model, spec = _model_for(ctx, ModelRole.FAST)
+    model = model_registry.get(ModelRole.FAST)
     result = _invoke_structured_model(
-        ctx, model, spec, RewritePlan, REWRITE_PROMPT.format(query=query)
+        ctx, model, RewritePlan, REWRITE_PROMPT.format(query=query)
     )
     method = result.method
     step_back_question = (result.step_back_question or "").strip()
@@ -897,10 +886,10 @@ def classify_complexity(
             "sub_questions": [],
         }
 
-    model, spec = _model_for(ctx, ModelRole.FAST)
+    model = model_registry.get(ModelRole.FAST)
     count = f"2-{limit}" if limit > 2 else str(limit)
     prompt = COMPLEXITY_PROMPT.format(question=question, count=count)
-    result = _invoke_structured_model(ctx, model, spec, ComplexityResult, prompt)
+    result = _invoke_structured_model(ctx, model, ComplexityResult, prompt)
     reason = result.reason.strip()
     sub_questions = list(
         dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())

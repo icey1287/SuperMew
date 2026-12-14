@@ -17,12 +17,12 @@ from backend.core.settings import (
 )
 from backend.guardrails import RunToolApprovalGrant
 from backend.skills import SkillRegistry
-from tests.support import TEST_MODEL_SNAPSHOT, registry_with_approval_tool
+from tests.support import registry_with_approval_tool
 
 
 class _Models:
     @staticmethod
-    def get(_role, *, snapshot):
+    def get(_role):
         return object()
 
 
@@ -59,7 +59,6 @@ def _runtime(*, approval_grant: RunToolApprovalGrant):
     context = RunRequestContext.create(user_id="admin", thread_id="thread-1")
     runtime = _factory().create(
         context,
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         roles=frozenset({"admin"}),
         run_id="run-1",
         allowed_network_policies=frozenset({"restricted", "none"}),
@@ -115,7 +114,6 @@ def test_factory_rejects_a_cross_run_approval_grant() -> None:
     with pytest.raises(AppError) as raised:
         _factory().create(
             request_context,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             roles=frozenset({"admin"}),
             run_id="run-1",
             allowed_tools=frozenset({"export_report"}),

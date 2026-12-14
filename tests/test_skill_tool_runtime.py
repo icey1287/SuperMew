@@ -31,7 +31,7 @@ from backend.tools.catalog import build_default_tool_registry
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
 from backend.tools.control import describe_skill, tool_search
 from backend.tools.registry import ToolDescriptor, ToolExposure, ToolRegistry
-from tests.support import TEST_MODEL_SNAPSHOT, stream_result
+from tests.support import stream_result
 
 
 class ScriptedChatModel(BaseChatModel):
@@ -68,7 +68,7 @@ class _FixedModels:
     def __init__(self, model: BaseChatModel) -> None:
         self.model = model
 
-    def get(self, role: ModelRole | str, *, snapshot):
+    def get(self, role: ModelRole | str):
         assert ModelRole(role) is ModelRole.ANSWER
         return self.model
 
@@ -77,7 +77,7 @@ class _QueuedModels:
     def __init__(self, *models: BaseChatModel) -> None:
         self.models = list(models)
 
-    def get(self, role: ModelRole | str, *, snapshot):
+    def get(self, role: ModelRole | str):
         assert ModelRole(role) is ModelRole.ANSWER
         return self.models.pop(0)
 
@@ -227,7 +227,6 @@ def test_factory_defaults_to_an_empty_tool_ceiling():
     try:
         runtime = factory.create(
             request_context,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -338,7 +337,6 @@ def test_factory_authorizes_sql_only_with_configured_and_caller_secret():
             available_secrets=frozenset({"SQL_ASSISTANT_DSN"}),
             allowed_network_policies=frozenset({"none", "restricted", "private-data"}),
             routed_skill="sql-assistant",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -377,7 +375,6 @@ def test_factory_disabled_sql_cannot_be_enabled_by_a_forged_secret_name():
             allowed_tools=factory.tool_ceiling,
             available_secrets=frozenset({"SQL_ASSISTANT_DSN"}),
             allowed_network_policies=frozenset({"none", "restricted", "private-data"}),
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -412,7 +409,6 @@ def test_factory_authorizes_web_only_with_configured_and_caller_runtime():
             available_secrets=frozenset({"WEB_RESEARCH_RUNTIME"}),
             allowed_network_policies=frozenset({"none", "restricted"}),
             routed_skill="web-research",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -451,7 +447,6 @@ def test_factory_disabled_web_cannot_be_enabled_by_a_forged_secret_name():
             allowed_tools=factory.tool_ceiling,
             available_secrets=frozenset({"WEB_RESEARCH_RUNTIME"}),
             allowed_network_policies=frozenset({"none", "restricted"}),
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -488,7 +483,6 @@ def test_factory_excludes_secret_gated_weather_and_sets_explicit_allowed_tools()
         runtime = factory.create(
             request_context,
             allowed_tools=factory.tool_ceiling,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -526,7 +520,6 @@ def test_trusted_router_can_activate_a_pinned_skill_before_graph_creation():
             request_context,
             routed_skill="knowledge-base",
             allowed_tools=factory.tool_ceiling,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_" + request_context.thread_id,
         )
@@ -558,7 +551,6 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
             factory.create(
                 unavailable_context,
                 routed_skill="missing",
-                model_snapshot=TEST_MODEL_SNAPSHOT,
                 tenant_id="default",
                 run_id="run_" + unavailable_context.thread_id,
             )
@@ -580,7 +572,6 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
                     content_hash="0" * 64,
                 ),
                 pinned_skill_source="explicit_slash",
-                model_snapshot=TEST_MODEL_SNAPSHOT,
                 tenant_id="default",
                 run_id="run_" + drift_context.thread_id,
             )
@@ -763,7 +754,6 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
             allowed_tools=frozenset()
             if scenario == "disabled"
             else factory.tool_ceiling,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_knowledge",
             persistent_note="保留之前的型号" if scenario == "note" else "",
@@ -832,7 +822,6 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         request_context,
         allowed_tools=factory.tool_ceiling,
         persistent_note="测试技能内的工具权限",
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + request_context.thread_id,
     )
@@ -930,7 +919,6 @@ async def test_tool_search_remains_available_without_an_active_skill(
     runtime = factory.create(
         request_context,
         allowed_tools=frozenset({"tool_search", "analysis_query"}),
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + request_context.thread_id,
     )
@@ -996,7 +984,6 @@ async def test_describe_skill_returns_only_activation_acknowledgement():
     runtime = factory.create(
         request_context,
         allowed_tools=factory.tool_ceiling,
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + request_context.thread_id,
     )
@@ -1070,14 +1057,12 @@ async def test_runtime_skill_and_reveal_state_do_not_leak_between_runs(
     first_runtime = factory.create(
         first_request_context,
         allowed_tools=factory.tool_ceiling,
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + first_request_context.thread_id,
     )
     second_runtime = factory.create(
         second_request_context,
         allowed_tools=factory.tool_ceiling,
-        model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + second_request_context.thread_id,
     )

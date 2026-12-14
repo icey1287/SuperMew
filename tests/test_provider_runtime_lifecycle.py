@@ -273,11 +273,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db", side_effect=init_db),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
@@ -350,11 +345,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db"),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
@@ -412,11 +402,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db"),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
@@ -466,11 +451,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(app_module, "get_settings", return_value=settings),
             patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
             patch.object(
                 app_module,
                 "capability_control_service",
@@ -534,11 +514,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(app_module, "get_settings", return_value=settings),
             patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
             patch.object(
                 app_module,
                 "capability_control_service",

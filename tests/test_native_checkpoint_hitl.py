@@ -25,7 +25,6 @@ from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
 from backend.runs.state import RunStatus
-from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from test_rag_short_circuit import FakeStructuredModel, _doc, _meta, load_pipeline
 
 
@@ -165,7 +164,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.run_repository = RunRepository(self.Session)
         self.run_service = RunService(
             self.run_repository,
-            model_control=static_model_control,
         )
         self.checkpoints = HitlCheckpointRepository(self.Session)
         self.coordinator = RunResumeCoordinator(
@@ -499,7 +497,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-no-checkpoint",
             tenant_id="default",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runner = CheckpointedRagRunner(checkpoint_repository=self.checkpoints)
         try:
@@ -545,7 +542,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-runner",
             tenant_id="default",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runner1 = CheckpointedRagRunner(
             checkpoint_repository=self.checkpoints,
@@ -568,7 +564,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 )
                 with self.Session() as db:
                     durable_state = db.query(RunCheckpoint).one().state_json
-                self.assertNotIn("model_snapshot", durable_state)
                 self.assertNotIn("docs", durable_state)
                 self.assertNotIn("context", durable_state)
                 self.assertNotIn("sub_results", durable_state)
@@ -615,7 +610,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 self.assertEqual(trace, replayed.result["rag_trace"])
                 with self.Session() as db:
                     state = db.query(RunCheckpoint).one().state_json
-                    self.assertNotIn("model_snapshot", state)
                     self.assertEqual(resumed.result["docs"], state["docs"])
                     self.assertEqual(
                         1,
@@ -682,7 +676,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-1",
             tenant_id="default",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
@@ -730,7 +723,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-two-clarifications",
             tenant_id="default",
-            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runners = [
             CheckpointedRagRunner(checkpoint_repository=self.checkpoints)

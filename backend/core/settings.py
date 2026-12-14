@@ -50,6 +50,9 @@ class ModelSettings(_EnvSettings):
     fast_model: str = Field(default="", validation_alias="FAST_MODEL")
     grade_model: str = Field(default="", validation_alias="GRADE_MODEL")
     system_one_model: str = Field(default="", validation_alias="SYSTEM_ONE_MODEL")
+    structured_output_method: Literal["json_schema", "function_calling"] = Field(
+        default="json_schema", validation_alias="MODEL_STRUCTURED_OUTPUT_METHOD"
+    )
     timeout_seconds: float = Field(
         default=30.0,
         gt=0,

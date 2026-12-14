@@ -9,7 +9,6 @@ from backend.db.models import Base, Message, Thread, Run, User
 from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.state import MultitaskStrategy, RunStatus
-from tests.support import TEST_MODEL_SNAPSHOT
 
 
 class RunReservationTests(unittest.TestCase):
@@ -37,14 +36,8 @@ class RunReservationTests(unittest.TestCase):
             thread_id=thread_id,
             message=message,
             idempotency_key=key,
-            model_snapshot=TEST_MODEL_SNAPSHOT,
             **kwargs,
         )
-
-    def test_reservation_reads_model_identity_from_the_snapshot(self):
-        run = self.reserve("model-identity").run
-        self.assertEqual("answer-model", run.model_name)
-        self.assertEqual(TEST_MODEL_SNAPSHOT.catalog_hash, run.model_catalog_hash)
 
     def test_same_key_and_message_returns_same_run_without_duplicate_messages(self):
         first = self.reserve("request-1")

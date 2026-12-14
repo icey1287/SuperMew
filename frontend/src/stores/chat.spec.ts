@@ -74,7 +74,6 @@ function runRecord(runId = 'run_1', threadId = 'thread-1', status = 'pending') {
     fencing_token: 1,
     user_message_id: Number(runId.replace(/\D/g, '') || '1') * 10 + 1,
     assistant_message_id: Number(runId.replace(/\D/g, '') || '1') * 10 + 2,
-    model_name: 'test-model',
     on_disconnect: 'continue',
     input_tokens: 0,
     output_tokens: 0,

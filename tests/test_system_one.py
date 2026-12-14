@@ -10,7 +10,6 @@ from langchain_openai import ChatOpenAI
 from backend.rag import pipeline
 from langgraph.runtime import Runtime
 from backend.runs.request_context import RunRequestContext
-from tests.support import TEST_MODEL_SNAPSHOT
 
 
 @pytest.fixture
@@ -19,7 +18,6 @@ def request_context():
         user_id="alice",
         thread_id="one",
         tenant_id="a",
-        model_snapshot=TEST_MODEL_SNAPSHOT,
     )
     yield ctx
     ctx.close()
@@ -60,7 +58,9 @@ def decide(
             pipeline,
             "get_settings",
             lambda: SimpleNamespace(
-                models=SimpleNamespace(system_one_model=model, base_url=endpoint)
+                models=SimpleNamespace(
+                    system_one_model=model, base_url=endpoint, timeout_seconds=15
+                )
             ),
         )
         slow = Mock(

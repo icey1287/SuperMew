@@ -13,7 +13,7 @@ from alembic.util import CommandError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from backend.db.models import Base, DocumentVersion, ModelProfile, RunEvent, User
+from backend.db.models import Base, DocumentVersion, RunEvent, User
 from backend.documents.catalog import DocumentCatalog, IndexJobExecution
 from backend.events.journal import RunEventJournal
 from backend.infra.database import alembic_config, schema_revisions
@@ -21,7 +21,6 @@ from backend.rag.checkpoint_runner import HitlCheckpointRepository
 from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
 from backend.threads.repository import ThreadRepository
-from tests.support import static_model_control
 
 
 def test_fresh_baseline(tmp_path):
@@ -123,11 +122,6 @@ def _exercise_baseline(url):
         sessions = sessionmaker(bind=engine, expire_on_commit=False)
         with sessions.begin() as db:
             db.add(User(username="alice", password_hash="hash"))
-            db.add(ModelProfile(id="profile", model_name="test", display_name="Test"))
-        with pytest.raises(sa.exc.IntegrityError), sessions.begin() as db:
-            db.execute(
-                sa.update(ModelProfile).values(structured_output_method="invalid")
-            )
         with pytest.raises(sa.exc.IntegrityError), sessions.begin() as db:
             db.add(User(username="alice", password_hash="duplicate"))
         if engine.dialect.name == "postgresql":
@@ -174,7 +168,7 @@ def _check_index_write_lock(sessions):
 
 def _check_pause_and_replay(sessions, config):
     threads = ThreadRepository(sessions)
-    service = RunService(RunRepository(sessions), model_control=static_model_control)
+    service = RunService(RunRepository(sessions))
     journal = RunEventJournal(sessions)
     checkpoints = HitlCheckpointRepository(sessions)
     threads.create_thread(username="alice", thread_id="t")

@@ -8,7 +8,6 @@ from backend.core.settings import EmbeddingSettings, RagSettings, RerankSettings
 from backend.providers.runtime import ProviderRuntime, provider_runtime
 from backend.rag import pipeline
 from backend.runs.request_context import RunRequestContext
-from tests.support import TEST_MODEL_SNAPSHOT
 from backend.documents import retrieval as retrieval_module
 from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
 from backend.indexing import milvus_client, parent_chunk_store
@@ -156,9 +155,7 @@ class RagLatencyGuardTests(unittest.TestCase):
         self.assertEqual("hybrid", result["meta"]["retrieval_mode"])
 
     def test_rewrite_single_choice_uses_one_model_call(self):
-        ctx = RunRequestContext.create(
-            user_id="u", thread_id="t", model_snapshot=TEST_MODEL_SNAPSHOT
-        )
+        ctx = RunRequestContext.create(user_id="u", thread_id="t")
         self.addCleanup(ctx.close)
 
         class Model:
