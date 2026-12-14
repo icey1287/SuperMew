@@ -2,9 +2,10 @@
 
 from collections.abc import Iterable
 from itertools import batched
+from typing import TypeGuard
 
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Query, Session, aliased
 
 from backend.db.models import ParentChunk
 from backend.indexing.manifest import IndexVersionVerification, expected_chunk_set
@@ -12,26 +13,20 @@ from backend.infra.cache import cache
 from backend.infra.database import SessionLocal
 
 
-def _scope_value(field: str, value: str) -> str:
+def _scope_value(field: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
     return value.strip()
 
 
-def _acl_tags(value) -> list[str]:
+def _acl_tags(value: object) -> list[str]:
     if not isinstance(value, (list, tuple)):
         return []
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, str):
-            continue
-        tag = item.strip()
-        if not tag or tag in seen:
-            continue
-        seen.add(tag)
-        normalized.append(tag)
-    return normalized
+    return list(
+        dict.fromkeys(
+            tag for item in value if isinstance(item, str) and (tag := item.strip())
+        )
+    )
 
 
 _SCOPE_FIELDS = (
@@ -72,7 +67,7 @@ def _valid_parent_row(value: dict) -> bool:
     )
 
 
-def _can_share_text(child: dict, root: dict | None) -> bool:
+def _can_share_text(root: dict | None, child: dict) -> TypeGuard[dict]:
     """只沿同一来源、同一权限下的 L2 → L1 链接读取共享正文。"""
     return (
         child["chunk_level"] == 2
@@ -106,14 +101,14 @@ class ParentChunkStore:
 
     @staticmethod
     def _version_query(
-        db,
+        db: Session,
         *,
         tenant_id: str,
         knowledge_base_id: str,
         document_id: str,
         document_version_id: str,
         index_version: str | None,
-    ):
+    ) -> Query[ParentChunk]:
         query = db.query(ParentChunk).filter(
             ParentChunk.tenant_id == _scope_value("tenant_id", tenant_id),
             ParentChunk.knowledge_base_id
@@ -160,7 +155,7 @@ class ParentChunkStore:
         roots = {row["chunk_id"]: row for row in rows if row["chunk_level"] == 1}
         for row in rows:
             root = roots.get(row["parent_chunk_id"])
-            if root and row["text"] == root["text"] and _can_share_text(row, root):
+            if _can_share_text(root, row) and row["text"] == root["text"]:
                 row["text"] = None
 
         # chunk_id 已包含文档版本。冲突时只允许同一作用域的幂等更新。
@@ -227,7 +222,7 @@ class ParentChunkStore:
                 _artifact_identity(item)
                 if item["text"] is None:
                     parent = self._to_dict(source) if source is not None else None
-                    if not _can_share_text(item, parent):
+                    if not _can_share_text(parent, item):
                         raise ValueError("父块正文的来源缺失或作用域不一致")
                     results[row.parent_chunk_id] = parent
                 results[row.chunk_id] = item
@@ -254,14 +249,14 @@ class ParentChunkStore:
             rows.update(self._cached_rows(extra))
 
         # 根块与子块可能独立过期。缺失时按原请求回源，冲突时两边都失效。
-        invalid = set()
+        invalid: set[str] = set()
         for key in ids:
             item = rows.get(key)
             if item is None or item["text"] is not None:
                 continue
             parent_id = item["parent_chunk_id"]
             root = rows.get(parent_id)
-            if not _can_share_text(item, root):
+            if not _can_share_text(root, item):
                 rows.pop(key)
                 if root is not None:
                     invalid.update((key, parent_id))
@@ -333,7 +328,7 @@ class ParentChunkStore:
                 or not _valid_parent_row(item)
                 or (
                     row.text is None
-                    and not _can_share_text(item, roots.get(row.parent_chunk_id))
+                    and not _can_share_text(roots.get(row.parent_chunk_id), item)
                 )
             ):
                 mismatches.append(row.chunk_id)
