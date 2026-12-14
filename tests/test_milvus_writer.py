@@ -1,4 +1,8 @@
+import time
 import unittest
+
+from backend.core.errors import AppError, ErrorCode
+from backend.providers.core import ProviderCallContext, ProviderError, ProviderOperation
 
 from backend.indexing import milvus_writer as module
 
@@ -7,13 +11,13 @@ class FakeEmbeddingService:
     def __init__(self, events):
         self.events = events
 
-    def embed_documents(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         self.events.append(("embed", list(texts)))
         return [[float(idx)] for idx, _ in enumerate(texts, start=1)]
 
 
 class ShortEmbeddingService:
-    def embed_documents(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         return [[1.0]] * max(len(texts) - 1, 0)
 
 
@@ -67,7 +71,7 @@ class FailSecondEmbeddingOnce:
     def __init__(self):
         self.calls = 0
 
-    def embed_documents(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         self.calls += 1
         if self.calls == 2:
             raise RuntimeError("synthetic embedding failure")
@@ -94,6 +98,68 @@ def versioned_document(index, *, version="version-1", document="doc-1"):
 
 
 class MilvusWriterTests(unittest.TestCase):
+    def test_slow_encoding_shrinks_only_the_unwritten_slice_and_keeps_order(self):
+        store = VersionedStore([])
+        calls = []
+        started = time.monotonic()
+
+        class SlowBatch:
+            def embed_documents(self, texts, *, deadline=None, scope=None):
+                assert scope.tenant_id == "tenant-1"
+                calls.append((texts, deadline))
+                if len(calls) == 2:
+                    raise ProviderError.deadline_exceeded(
+                        ProviderCallContext("local", ProviderOperation.EMBEDDING)
+                    )
+                return [[float(text.split()[-1])] for text in texts]
+
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 4, "document_timeout_seconds": 120}
+        )
+        writer = module.MilvusWriter(SlowBatch(), store, embedding_settings=settings)
+        receipt = writer.write_versioned_documents(
+            [versioned_document(i) for i in range(15)], batch_size=10
+        )
+
+        self.assertEqual([4, 4, 2, 2, 2, 2, 2, 1], [len(batch) for batch, _ in calls])
+        self.assertTrue(all(end >= started + 120 for _, end in calls))
+        self.assertEqual(2, receipt.batch_count)
+        rows = store.registry[receipt.collection_name].records
+        self.assertEqual([row["chunk_id"] for row in rows], list(receipt.chunk_ids))
+        self.assertEqual([row["dense_embedding"][0] for row in rows], list(range(15)))
+
+    def test_one_slow_leaf_becomes_a_retryable_index_error_without_inserting(self):
+        store = VersionedStore([])
+
+        class SlowLeaf:
+            def embed_documents(self, texts, *, deadline=None, scope=None):
+                raise ProviderError.deadline_exceeded(
+                    ProviderCallContext("local", ProviderOperation.EMBEDDING)
+                )
+
+        writer = module.MilvusWriter(SlowLeaf(), store)
+        with self.assertRaises(AppError) as caught:
+            writer.write_versioned_documents([versioned_document(0)])
+        self.assertEqual(ErrorCode.EMBEDDING_TIMEOUT, caught.exception.code)
+        self.assertEqual("embedding", caught.exception.stage)
+        self.assertTrue(caught.exception.retryable)
+        self.assertFalse(any(event[0] == "versioned_insert" for event in store.events))
+
+    def test_lost_lease_during_encoding_does_not_allow_an_insert(self):
+        events = []
+        store = VersionedStore(events)
+
+        def guard():
+            if any(event[0] == "embed" for event in events):
+                raise RuntimeError("lease lost")
+
+        writer = module.MilvusWriter(FakeEmbeddingService(events), store)
+        with self.assertRaisesRegex(RuntimeError, "lease lost"):
+            writer.write_versioned_documents(
+                [versioned_document(0)], ownership_guard=guard
+            )
+        self.assertFalse(any(event[0] == "versioned_insert" for event in events))
+
     def test_versioned_write_defaults_to_isolated_catalog_collection_and_receipt(self):
         events = []
         base_store = VersionedStore(events)

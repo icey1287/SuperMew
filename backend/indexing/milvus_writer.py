@@ -1,10 +1,15 @@
 """文档版本向量化、精确核验与按版本清理。"""
 
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import batched
 
-from backend.providers.embedding import EmbeddingService
+from backend.core.errors import AppError, ErrorCode
+from backend.core.settings import EmbeddingSettings
+from backend.providers.core import ProviderCode, ProviderError
+from backend.providers.embedding import EmbeddingScope, EmbeddingService
 from backend.providers.runtime import provider_runtime
 from backend.indexing.manifest import IndexVersionVerification
 from backend.indexing.milvus_client import (
@@ -118,7 +123,12 @@ class MilvusWriter:
         self,
         embedding_service: EmbeddingService | None = None,
         milvus_manager: MilvusStore | None = None,
+        *,
+        embedding_settings: EmbeddingSettings | None = None,
     ):
+        self.embedding_settings = (
+            embedding_settings or provider_runtime.settings.embedding
+        )
         self.embedding_service = embedding_service or provider_runtime.embedding_service
         self.milvus_manager = milvus_manager or get_milvus_store()
 
@@ -204,7 +214,7 @@ class MilvusWriter:
 
         assert expected_scope is not None
         store = self._store_for_collection(collection_name)
-        store.init_versioned_collection(provider_runtime.settings.embedding.dimension)
+        store.init_versioned_collection(self.embedding_settings.dimension)
 
         tenant_id, knowledge_base_id, document_id, version_id, index_version = (
             expected_scope
@@ -229,19 +239,51 @@ class MilvusWriter:
         if ownership_guard:
             ownership_guard()
 
+        embedding_scope = EmbeddingScope(
+            namespace=self.embedding_settings.cache_namespace,
+            tenant_id=tenant_id,
+            index_id=version_id,
+        )
+        encode_size = self.embedding_settings.document_batch_size
         inserted_count = 0
         batch_count = 0
         total = len(normalized_documents)
-        for index in range(0, total, batch_size):
+        for batch in batched(normalized_documents, batch_size):
+            dense_embeddings = []
+            while len(dense_embeddings) < len(batch):
+                if ownership_guard:
+                    ownership_guard()
+                offset = len(dense_embeddings)
+                texts = [doc["text"] for doc in batch[offset : offset + encode_size]]
+                try:
+                    vectors = self.embedding_service.embed_documents(
+                        texts,
+                        scope=embedding_scope,
+                        deadline=time.monotonic()
+                        + self.embedding_settings.document_timeout_seconds,
+                    )
+                except ProviderError as exc:
+                    if exc.code != ProviderCode.PROVIDER_TIMEOUT:
+                        raise
+                    # 只缩小尚未计算完的窗口。Milvus 尚未接收这些向量。
+                    if len(texts) == 1:
+                        raise AppError(
+                            ErrorCode.EMBEDDING_TIMEOUT,
+                            "单个片段的向量计算超时",
+                            status_code=504,
+                            retryable=True,
+                            stage="embedding",
+                        ) from exc
+                    encode_size = len(texts) // 2
+                    continue
+                if len(vectors) != len(texts):
+                    raise RuntimeError(
+                        "embedding provider returned an unexpected vector count"
+                    )
+                dense_embeddings.extend(vectors)
+
             if ownership_guard:
                 ownership_guard()
-            batch = normalized_documents[index : index + batch_size]
-            texts = [document["text"] for document in batch]
-            dense_embeddings = self.embedding_service.embed_documents(texts)
-            if len(dense_embeddings) != len(batch):
-                raise RuntimeError(
-                    "embedding provider returned an unexpected vector count"
-                )
             insert_data = [
                 {
                     "dense_embedding": dense_embedding,
@@ -264,7 +306,7 @@ class MilvusWriter:
             inserted_count += _insert_count(response, len(batch))
             batch_count += 1
             if progress_callback:
-                progress_callback(min(index + batch_size, total), total)
+                progress_callback(inserted_count, total)
 
         return IndexWriteReceipt(
             collection_name=store.collection_name,
