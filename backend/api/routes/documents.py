@@ -96,10 +96,10 @@ def _list_documents_sync() -> list[DocumentInfo]:
 
 
 _DELETE_STEPS = (
-    ("prepare", "原子撤销检索范围"),
+    ("prepare", "停止检索文档"),
     ("milvus", "清理向量索引"),
     ("parent_store", "清理父级分块与缓存"),
-    ("object_store", "清理版本对象"),
+    ("object_store", "删除文件"),
     ("finalize", "确认清理状态"),
 )
 
@@ -127,19 +127,19 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
     dead_letter = bool(dead_letter_jobs)
     if operation_failed:
         status = "failed"
-        message = "文档删除 scope 未能完整持久化，请重试"
+        message = "删除请求保存失败，请重试"
     elif ledger_incomplete:
         status = "failed"
-        message = "文档清理账本不完整，不能确认物理数据已清理"
+        message = "部分清理记录缺失，请检查删除进度"
     elif completed:
         status = "completed"
-        message = "文档物理数据已完成清理"
+        message = "文件和索引已删除"
     elif dead_letter:
         status = "cleanup_failed"
-        message = "文档已不可检索，但物理清理失败，需要管理员受控重试"
+        message = "文档已停止检索，清理失败，请联系管理员重试"
     else:
         status = "running"
-        message = "文档已不可检索，持久化 worker 正在清理物理数据"
+        message = "文档已停止检索，正在清理文件和索引"
 
     diagnostic = next(iter(dead_letter_jobs or jobs), None)
     if operation_failed:
@@ -266,15 +266,15 @@ async def upload_document_async(
     except Exception as exc:
         raise AppError(
             ErrorCode.STORAGE_UNAVAILABLE,
-            "文件保存或候选版本预留失败",
+            "保存文件或创建入库任务失败",
             status_code=503,
             retryable=True,
         ) from exc
 
     message = (
-        "相同内容与构建版本已发布，无需重复入库"
+        "内容相同，无需重复入库"
         if reservation.already_current
-        else "文件已上传，候选版本已进入持久化 worker 队列；发布前旧版本保持可用"
+        else "文件已上传，等待入库"
     )
     return DocumentUploadStartResponse(
         job_id=reservation.job.id,
@@ -329,9 +329,9 @@ async def delete_document_async(
         job_id=outcome.retirement_job_id,
         filename=filename,
         message=(
-            f"{filename} 已从检索目录撤销，物理清理已进入持久化队列"
+            f"{filename} 已停止检索，等待清理文件和索引"
             if outcome.cleanup_required
-            else f"{filename} 已从检索目录撤销，无待清理数据"
+            else f"{filename} 已删除"
         ),
     )
 

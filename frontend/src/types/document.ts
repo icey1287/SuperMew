@@ -35,14 +35,13 @@ export type UploadJobStatus =
 
 export interface UploadJob {
   job_id: string;
-  cleanup_job_id?: string | null;
   filename?: string;
   status: UploadJobStatus;
   current_step?: string;
   message: string;
-  total_chunks?: number;
-  encoded_chunks?: number;
-  processed_chunks?: number;
+  total_chunks: number;
+  encoded_chunks: number;
+  processed_chunks: number;
   chunks_per_second?: number | null;
   eta_seconds?: number | null;
   error?: string | null;

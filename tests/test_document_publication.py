@@ -518,8 +518,7 @@ def test_job_view_uses_candidate_publication_semantics():
         next_retry_at=None,
         error_code=None,
         step_state={
-            "message": "正在计算候选向量",
-            "active_step": "vector_store",
+            "message": "正在计算向量",
             "encoded_chunks": 60,
             "chunks_per_second": 1.7,
             "active_step_percent": 50,
@@ -574,7 +573,7 @@ def test_job_view_uses_candidate_publication_semantics():
     assert waiting["steps"][4]["status"] == "pending"
     assert waiting["next_retry_at"] == "2026-07-15T12:00:00+00:00"
     staged = index_job_view(
-        replace(job, status=IndexJobStatus.STAGED, current_step="verified")
+        replace(job, status=IndexJobStatus.STAGED, current_step="publish")
     )
     assert "已核验" in staged["message"]
     assert staged["steps"][5]["status"] == "completed"
@@ -583,12 +582,12 @@ def test_job_view_uses_candidate_publication_semantics():
     published = replace(
         job,
         status=IndexJobStatus.COMPLETED,
-        current_step="published",
+        current_step="publish",
         progress=100,
-        step_state={"message": "正在核验候选索引"},
+        step_state={"message": "正在核验索引"},
     )
     complete = index_job_view(published)
-    assert complete["message"] == "文档版本已发布"
+    assert complete["message"] == "文档已发布"
     assert complete["chunks_per_second"] is None and complete["eta_seconds"] is None
     assert complete["steps"][-1]["message"] == complete["message"]
 
@@ -603,7 +602,7 @@ def test_failed_job_view_preserves_the_actual_failed_stage(failed_stage):
         canonical_name="guide.pdf",
         tenant_id="default",
         status=IndexJobStatus.FAILED,
-        current_step="failed",
+        current_step=failed_stage,
         progress=40,
         attempts=1,
         max_attempts=3,
@@ -615,7 +614,6 @@ def test_failed_job_view_preserves_the_actual_failed_stage(failed_stage):
         next_retry_at=None,
         error_code="INDEX_BUILD_FAILED",
         step_state={
-            "active_step": failed_stage,
             "active_step_percent": 35,
             "message": "构建失败",
         },

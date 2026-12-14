@@ -1001,8 +1001,7 @@ class DocumentCatalog:
                     job.error_detail_redacted = None
                     job.finished_at = None
                     job.step_state_json = {
-                        "message": "文件已保存，候选版本等待持久化 worker 构建",
-                        "active_step": "upload",
+                        "message": "文件已保存，等待入库",
                         "active_step_percent": 100,
                     }
                     job.updated_at = now
@@ -1052,7 +1051,6 @@ class DocumentCatalog:
                 IndexJobStatus.DEAD_LETTER,
             }:
                 job.status = IndexJobStatus.CANCELLED
-                job.current_step = "superseded"
                 job.finished_at = now
                 job.owner_worker_id = None
                 job.lease_expires_at = None
@@ -1176,14 +1174,9 @@ class DocumentCatalog:
                 version.parent_chunk_count = int(parent_count)
                 version.updated_at = now
                 job.status = IndexJobStatus.STAGED
-                job.current_step = "verified"
+                job.current_step = "publish"
                 job.progress = 95
-                job.step_state_json = {
-                    **(job.step_state_json or {}),
-                    "manifest_entry_count": len(normalized),
-                    "vector_chunk_count": vector_count,
-                    "parent_chunk_count": parent_count,
-                }
+                job.step_state_json = {**job.step_state_json, "active_step_percent": 0}
                 job.updated_at = now
                 self._bump_revision(knowledge_base, now)
                 db.flush()
@@ -1347,7 +1340,7 @@ class DocumentCatalog:
                 version.updated_at = now
                 job.status = IndexJobStatus.COMPLETED
                 job.expected_current_version_id = None
-                job.current_step = "published"
+                job.current_step = "publish"
                 job.progress = 100
                 job.owner_worker_id = None
                 job.lease_expires_at = None
@@ -1404,7 +1397,6 @@ class DocumentCatalog:
             )
         db.expire(document)
         job.status = status
-        job.current_step = status.value
         job.error_code = error_code
         job.error_detail_redacted = error_detail_redacted
         job.owner_worker_id = None
@@ -1686,7 +1678,6 @@ class DocumentCatalog:
                     )
                     if not candidate_owned:
                         job.status = IndexJobStatus.CANCELLED
-                        job.current_step = "superseded"
                         job.owner_worker_id = None
                         job.lease_expires_at = None
                         job.finished_at = clock
@@ -1741,8 +1732,7 @@ class DocumentCatalog:
                     if not preserve_staged:
                         version.status = (
                             DocumentVersionStatus.PARSING
-                            if job.current_step
-                            in {"upload", "uploaded", "reserve", "parse", "parsing"}
+                            if job.current_step in {"upload", "reserve", "parse"}
                             else DocumentVersionStatus.INDEXING
                         )
                         version.updated_at = clock
@@ -1871,7 +1861,6 @@ class DocumentCatalog:
                 job.status = (
                     IndexJobStatus.STAGED if staged else IndexJobStatus.RETRY_WAIT
                 )
-                job.current_step = "publish" if staged else job.current_step
                 job.next_retry_at = clock + timedelta(seconds=delay)
                 job.error_code = code
                 job.error_detail_redacted = detail

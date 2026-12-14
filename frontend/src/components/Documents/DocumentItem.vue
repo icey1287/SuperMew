@@ -7,7 +7,7 @@
         </span>
         <span class="document-details">
           <strong class="document-name">{{ doc.filename }}</strong>
-          <small>{{ doc.file_type }} · {{ versionLabel }}</small>
+          <small>{{ doc.file_type }} · {{ indexLabel }}</small>
         </span>
       </div>
 
@@ -29,7 +29,7 @@
           deleteJob?.status === 'failed'
             ? '重试删除'
             : deleteJob?.status === 'cleanup_failed'
-              ? '已不可检索，物理清理失败，需管理员受控重试'
+              ? '文档已停止检索，清理失败，请联系管理员重试'
               : '删除文档'
         "
         :disabled="documentStore.isDeleteActionLocked(doc.filename)"
@@ -51,8 +51,8 @@
               deleteJob.status === 'completed'
                 ? '清理完成'
                 : deleteJob.status === 'cleanup_failed'
-                  ? '检索范围已撤销，物理清理失败，需管理员处理'
-                  : '正在同步各存储层'
+                  ? '文件或索引未能删除，请联系管理员'
+                  : '正在清理文件和索引'
             }}
           </small>
         </span>
@@ -110,12 +110,12 @@ const fileTone = computed(() => {
   return 'generic';
 });
 
-const versionLabel = computed(() => {
-  if (props.doc.status === 'updating') return '候选版本构建中，旧版本仍可用';
+const indexLabel = computed(() => {
+  if (props.doc.status === 'updating') return '更新中，当前内容仍可查询';
   if (props.doc.status === 'indexing' || props.doc.status === 'pending') {
-    return '候选版本构建中';
+    return '正在建立索引';
   }
-  if (props.doc.status === 'failed') return '候选版本构建失败';
+  if (props.doc.status === 'failed') return '未能建立索引';
   return '已建立混合索引';
 });
 

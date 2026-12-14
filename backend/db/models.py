@@ -758,7 +758,7 @@ class IndexJob(Base):
         String(32), default="pending", nullable=False, index=True
     )
     current_step: Mapped[str] = mapped_column(
-        String(64), default="uploaded", nullable=False
+        String(64), default="upload", nullable=False
     )
     progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

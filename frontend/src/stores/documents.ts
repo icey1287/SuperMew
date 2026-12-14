@@ -50,8 +50,8 @@ function retryMessage(message: string, nextRetryAt?: string | null): string {
 function vectorProgressFor(job: UploadJob) {
   const total = job.total_chunks;
   if (job.current_step !== 'vector_store' || !total || job.status === 'completed') return null;
-  const written = job.processed_chunks ?? 0;
-  const encoded = job.encoded_chunks ?? written;
+  const written = job.processed_chunks;
+  const encoded = job.encoded_chunks;
   const measuring = job.status === 'running' && encoded < total;
   return {
     encoded,
@@ -106,11 +106,11 @@ export const useDocumentStore = defineStore('documents', {
     createUploadSteps(): UploadStep[] {
       return [
         { key: 'upload', label: '文档上传', percent: 0, status: 'pending', message: '' },
-        { key: 'reserve', label: '候选版本准备', percent: 0, status: 'pending', message: '' },
-        { key: 'parse', label: '解析与版本化分块', percent: 0, status: 'pending', message: '' },
+        { key: 'reserve', label: '准备文件', percent: 0, status: 'pending', message: '' },
+        { key: 'parse', label: '解析与分块', percent: 0, status: 'pending', message: '' },
         {
           key: 'parent_store',
-          label: '候选父级分块写入',
+          label: '写入父级分块',
           percent: 0,
           status: 'pending',
           message: '',
@@ -123,13 +123,13 @@ export const useDocumentStore = defineStore('documents', {
           message: '',
         },
         { key: 'verify', label: '索引一致性核验', percent: 0, status: 'pending', message: '' },
-        { key: 'publish', label: '原子发布新版本', percent: 0, status: 'pending', message: '' },
+        { key: 'publish', label: '发布文档', percent: 0, status: 'pending', message: '' },
       ];
     },
 
     createDeleteSteps(): DeleteStep[] {
       return [
-        { key: 'prepare', label: '原子撤销检索范围', percent: 0, status: 'pending', message: '' },
+        { key: 'prepare', label: '停止检索文档', percent: 0, status: 'pending', message: '' },
         { key: 'milvus', label: '清理向量索引', percent: 0, status: 'pending', message: '' },
         {
           key: 'parent_store',
@@ -138,7 +138,7 @@ export const useDocumentStore = defineStore('documents', {
           status: 'pending',
           message: '',
         },
-        { key: 'object_store', label: '清理版本对象', percent: 0, status: 'pending', message: '' },
+        { key: 'object_store', label: '删除文件', percent: 0, status: 'pending', message: '' },
         { key: 'finalize', label: '确认清理状态', percent: 0, status: 'pending', message: '' },
       ];
     },
@@ -383,7 +383,7 @@ export const useDocumentStore = defineStore('documents', {
             } catch (error: any) {
               if (this.activeUploadJobId === jobId) {
                 const detail = error.message || '目录刷新失败';
-                this.uploadProgress = `${job.message || '文档版本已发布'}；目录刷新失败：${detail}`;
+                this.uploadProgress = `${job.message || '文档已发布'}；目录刷新失败：${detail}`;
               }
             }
           } else if (TERMINAL_UPLOAD_JOB_STATUSES.has(job.status)) {
@@ -394,6 +394,23 @@ export const useDocumentStore = defineStore('documents', {
           if (this.activeUploadJobId !== jobId) return;
           const detail = error.response?.data?.detail || error.message || '网络不可用';
           this.vectorProgress = null;
+          if (error.response?.status === 404) {
+            this.stopUploadJobPolling();
+            this.isUploading = false;
+            this.uploadSteps = [];
+            this.uploadProgress = '';
+            try {
+              await this.loadDocuments();
+              if (this.activeUploadJobId === jobId) {
+                this.workspaceNotice = '该上传任务已结束，记录已清理';
+              }
+            } catch (refreshError: any) {
+              if (this.activeUploadJobId === jobId) {
+                this.workspaceNotice = `该上传任务已结束，无法刷新目录。${refreshError.message}`;
+              }
+            }
+            return;
+          }
           this.uploadProgress = `进度连接中断：${detail}；后台任务仍在继续，1 秒后自动重试`;
         } finally {
           pollInFlight = false;

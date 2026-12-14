@@ -34,12 +34,12 @@ from backend.security.uploads import StoredUpload
 
 UPLOAD_STEPS: tuple[tuple[str, str], ...] = (
     ("upload", "文档上传"),
-    ("reserve", "候选版本准备"),
-    ("parse", "解析与版本化分块"),
-    ("parent_store", "候选父级分块写入"),
+    ("reserve", "准备文件"),
+    ("parse", "解析与分块"),
+    ("parent_store", "写入父级分块"),
     ("vector_store", "向量计算与写入"),
     ("verify", "索引一致性核验"),
-    ("publish", "原子发布新版本"),
+    ("publish", "发布文档"),
 )
 _STEP_ORDER = tuple(key for key, _label in UPLOAD_STEPS)
 _STEP_LABELS = dict(UPLOAD_STEPS)
@@ -80,7 +80,7 @@ class _VectorProgress:
         self.encoded = encoded
         self.written = written
         if written == self.total:
-            return "候选向量已写入"
+            return "向量已写入"
         if encoded == self.total:
             return "向量已算完，正在写入最后一批"
         return "正在计算向量"
@@ -248,7 +248,6 @@ class DocumentPublication:
         ) -> None:
             patch = {
                 "message": message,
-                "active_step": step,
                 "active_step_percent": percent,
             }
             if vectors is not None:
@@ -439,7 +438,7 @@ class DocumentPublication:
             except Exception as refresh_exc:
                 raise AppError(
                     ErrorCode.STORAGE_UNAVAILABLE,
-                    "发布结果暂时无法确认，候选版本已保留以便安全重试",
+                    "暂时无法确认发布结果，稍后将重试",
                     status_code=503,
                     retryable=True,
                     stage="publish",
@@ -469,7 +468,7 @@ class DocumentPublication:
             ):
                 raise AppError(
                     ErrorCode.STORAGE_UNAVAILABLE,
-                    "候选版本已完成核验，原子发布将在后续重试",
+                    "索引已核验，稍后将重试发布",
                     status_code=503,
                     retryable=True,
                     stage="publish",
@@ -647,21 +646,9 @@ class DocumentPublication:
         ]
 
 
-def _view_step_key(current_step: str) -> str:
-    aliases = {
-        "uploaded": "upload",
-        "verified": "verify",
-        "published": "publish",
-        "failed": "publish",
-        "superseded": "publish",
-    }
-    normalized = aliases.get(current_step, current_step)
-    return normalized if normalized in _STEP_ORDER else "reserve"
-
-
 def _job_message(job: IndexJobRecord, active: str) -> str:
     if job.status == IndexJobStatus.COMPLETED:
-        return "文档版本已发布"
+        return "文档已发布"
     if job.status == IndexJobStatus.CANCELLED:
         return "文档入库已取消"
     if job.status == IndexJobStatus.DEAD_LETTER:
@@ -671,7 +658,7 @@ def _job_message(job: IndexJobRecord, active: str) -> str:
     elif job.next_retry_at or job.status == IndexJobStatus.RETRY_WAIT:
         action = f"等待重试（已尝试 {job.attempts}/{job.max_attempts} 次）"
     elif job.status == IndexJobStatus.STAGED:
-        return "候选索引已核验，正在发布"
+        return "索引已核验，正在发布"
     else:
         return str(job.step_state.get("message") or "等待处理")
 
@@ -696,20 +683,14 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
         IndexJobStatus.CANCELLED,
         IndexJobStatus.DEAD_LETTER,
     }
-    state = dict(job.step_state or {})
-    active = _view_step_key(
-        str(state.get("active_step") or job.current_step)
-        if failed
-        else job.current_step
-    )
-    active_percent = int(state.get("active_step_percent", 0) or 0)
-    if job.status == IndexJobStatus.STAGED:
-        active, active_percent = "publish", 0
+    state = job.step_state
+    active = job.current_step
+    active_percent = int(state.get("active_step_percent", 0))
     active_index = _STEP_ORDER.index(active)
     message = _job_message(job, active)
     total = int(state.get("total_chunks") or 0)
     written = int(state.get("processed_chunks") or 0)
-    encoded = int(state.get("encoded_chunks", written))
+    encoded = int(state.get("encoded_chunks", 0))
     rate = None
     if (
         job.status == IndexJobStatus.RUNNING

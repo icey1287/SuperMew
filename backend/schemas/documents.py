@@ -47,8 +47,6 @@ class _DocumentJobResponse(BaseModel):
     message: str
     document_id: str | None = None
     document_version_id: str | None = None
-    cleanup_job_id: str | None = None
-    dead_letter_job_ids: list[str] = Field(default_factory=list)
     total_chunks: int = 0
     processed_chunks: int = 0
     error: str | None = None
@@ -74,4 +72,5 @@ class DocumentUploadJobResponse(_DocumentJobResponse):
 
 
 class DocumentDeleteJobResponse(_DocumentJobResponse):
-    pass
+    cleanup_job_id: str | None = None
+    dead_letter_job_ids: list[str] = Field(default_factory=list)

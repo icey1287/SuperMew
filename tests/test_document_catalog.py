@@ -236,6 +236,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.catalog.complete_cleanup_job(**self.claim_cleanup(candidate.version.id))
         job = self.catalog.get_job(job_id=candidate.job.id, tenant_id="tenant-a")
         self.assertEqual("EMBEDDING_UNAVAILABLE", job.error_code)
+        self.assertEqual(candidate.job.current_step, job.current_step)
         self.assertIsNone(job.document_version_id)
         self.assertEqual(IndexJobStatus.FAILED, job.status)
         self.assertEqual(job, self.catalog.list_jobs(tenant_id="tenant-a")[0])
@@ -272,6 +273,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.catalog.complete_cleanup_job(**self.claim_cleanup(first.version.id))
         job = self.catalog.get_job(job_id=second.job.id, tenant_id="tenant-a")
         self.assertIsNone(job.expected_current_version_id)
+        self.assertEqual("publish", job.current_step)
         self.assertEqual([job], self.catalog.list_jobs(tenant_id="tenant-a"))
         self.assertGreater(result.document.catalog_revision, 0)
 
