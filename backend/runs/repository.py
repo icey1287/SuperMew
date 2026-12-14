@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Callable
 from uuid import uuid4
 
+from sqlalchemy import and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 from pydantic import ValidationError
@@ -621,9 +622,26 @@ class RunRepository:
         db = self._session_factory()
         try:
             row = (
-                db.query(Run, Thread, User)
+                db.query(
+                    Run,
+                    Thread.thread_id,
+                    Thread.metadata_json,
+                    User.role,
+                    Message.sequence,
+                    Message.content,
+                )
+                .select_from(Run)
                 .join(Thread, Thread.id == Run.thread_ref_id)
                 .join(User, User.id == Run.user_id)
+                .outerjoin(
+                    Message,
+                    and_(
+                        Message.id == Run.user_message_id,
+                        Message.thread_ref_id == Run.thread_ref_id,
+                        Message.run_id == Run.id,
+                        Message.message_type == "human",
+                    ),
+                )
                 .filter(Run.id == run_id, User.username == username)
                 .first()
             )
@@ -633,7 +651,7 @@ class RunRepository:
                     "Run 不存在",
                     status_code=404,
                 )
-            run, thread, user = row
+            run, thread_id, metadata, role, sequence, user_text = row
             self._assert_fencing(run, fencing_token)
             if (
                 run.status != RunStatus.RUNNING.value
@@ -644,26 +662,18 @@ class RunRepository:
                     "当前 worker 不再拥有该 Run",
                     status_code=409,
                 )
-            user_message = (
-                db.query(Message)
-                .filter(
-                    Message.id == run.user_message_id,
-                    Message.thread_ref_id == thread.id,
-                    Message.run_id == run.id,
-                )
-                .first()
-            )
-            if not user_message or user_message.message_type != "human":
+            if sequence is None:
                 raise AppError(
                     ErrorCode.RUN_STATE_CONFLICT,
                     "Run 缺少已预留的用户消息",
                     status_code=409,
                 )
             history_rows = (
-                db.query(Message)
+                db.query(Message.message_type, Message.content)
                 .filter(
-                    Message.thread_ref_id == thread.id,
-                    Message.sequence < user_message.sequence,
+                    Message.thread_ref_id == run.thread_ref_id,
+                    Message.sequence < sequence,
+                    Message.message_type.in_(("human", "ai", "system")),
                     Message.status == "completed",
                 )
                 .order_by(Message.sequence.asc())
@@ -690,22 +700,19 @@ class RunRepository:
                     stage="snapshot",
                 )
             return RunExecutionSnapshot(
-                run=self._record(run, thread.thread_id),
-                user_db_id=user.id,
-                username=user.username,
-                role=user.role,
+                run=self._record(run, thread_id),
+                user_db_id=run.user_id,
+                username=username,
+                role=role,
                 tenant_id=run.tenant_id,
                 channel=run.channel,
                 approved_tools=frozenset(run.approved_tools_json or ()),
-                user_text=user_message.content,
+                user_text=user_text,
                 history=tuple(
                     ExecutionMessage(role=item.message_type, content=item.content)
                     for item in history_rows
-                    if item.message_type in {"human", "ai", "system"}
                 ),
-                persistent_note=str(
-                    (thread.metadata_json or {}).get("persistent_note") or ""
-                ),
+                persistent_note=str((metadata or {}).get("persistent_note") or ""),
                 model_snapshot=model_snapshot,
             )
         finally:

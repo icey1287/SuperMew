@@ -1,7 +1,7 @@
 import unittest
 from datetime import timedelta
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -110,6 +110,60 @@ class RunServiceTests(unittest.TestCase):
 
         self.assertTrue(second.created)
         self.assertEqual(first.thread_version + 2, second.thread_version)
+
+    def test_execution_loads_text_history_without_decoding_prior_citations(self):
+        first = self.create(message="first question")
+        run = self.service.claim_run(run_id=first.run.id, worker_id="worker")
+        trace = {"retrieved_chunks": [{"text": "historical evidence"}]}
+        self.service.complete_run(
+            run_id=run.id,
+            content="first answer",
+            rag_trace=trace,
+            fencing_token=run.fencing_token,
+        )
+        second = self.create(key="next", message="follow up")
+        current = self.service.claim_run(run_id=second.run.id, worker_id="worker")
+        statements = []
+
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def observe(_conn, _cursor, sql, *_):
+            statements.append(sql.lower())
+
+        snapshot = self.repository.load_execution_snapshot(
+            username="alice",
+            run_id=current.id,
+            worker_id="worker",
+            fencing_token=current.fencing_token,
+        )
+        self.assertEqual("follow up", snapshot.user_text)
+        self.assertEqual(
+            [("human", "first question"), ("ai", "first answer")],
+            [(m.role, m.content) for m in snapshot.history],
+        )
+        self.assertNotIn("rag_trace", " ".join(statements))
+        self.assertNotIn("password_hash", " ".join(statements))
+        self.assertEqual(2, len(statements))
+        with self.Session() as db:
+            self.assertEqual(trace, db.get(Message, run.assistant_message_id).rag_trace)
+
+    def test_snapshot_rejects_a_user_message_bound_to_a_different_run(self):
+        first = self.create()
+        run = self.service.claim_run(run_id=first.run.id, worker_id="worker")
+        self.service.complete_run(
+            run_id=run.id, content="done", fencing_token=run.fencing_token
+        )
+        second = self.create(key="next")
+        current = self.service.claim_run(run_id=second.run.id, worker_id="worker")
+        with self.Session.begin() as db:
+            db.get(Run, current.id).user_message_id = run.user_message_id
+        with self.assertRaises(AppError) as conflict:
+            self.repository.load_execution_snapshot(
+                username="alice",
+                run_id=current.id,
+                worker_id="worker",
+                fencing_token=current.fencing_token,
+            )
+        self.assertEqual(ErrorCode.RUN_STATE_CONFLICT, conflict.exception.code)
 
     def test_stale_fencing_token_cannot_finalize(self):
         reservation = self.create()
