@@ -466,7 +466,7 @@ async def test_stale_success_cannot_clear_a_newer_half_open_probe():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
+async def test_cancelled_half_open_request_cannot_stick_circuit_open():
     class Clock:
         now = 100.0
 
@@ -474,8 +474,8 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
             return self.now
 
     clock = Clock()
-    transition_started = asyncio.Event()
-    release_transition = asyncio.Event()
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
     requests: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -483,6 +483,9 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         requests.append(query)
         if query == "fail":
             return httpx.Response(503)
+        if query == "probe":
+            probe_started.set()
+            await release_probe.wait()
         return httpx.Response(
             200,
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
@@ -501,14 +504,6 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         client_factory=factory,
         clock=clock,
     )
-    original_record_success = adapter._record_circuit_success  # noqa: SLF001
-
-    async def delayed_record_success(permit) -> None:
-        transition_started.set()
-        await release_transition.wait()
-        await original_record_success(permit)
-
-    adapter._record_circuit_success = delayed_record_success  # noqa: SLF001
     probe: asyncio.Task | None = None
     try:
         with pytest.raises(ProviderError):
@@ -518,10 +513,9 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         probe = asyncio.create_task(
             adapter.rerank(query="probe", documents=["doc"], top_n=1)
         )
-        await asyncio.wait_for(transition_started.wait(), timeout=1)
+        await asyncio.wait_for(probe_started.wait(), timeout=1)
 
         probe.cancel()
-        release_transition.set()
         with pytest.raises(asyncio.CancelledError):
             await probe
 
@@ -533,7 +527,7 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         assert recovered.items[0].score == 0.8
         assert requests == ["fail", "probe", "next"]
     finally:
-        release_transition.set()
+        release_probe.set()
         if probe is not None:
             await asyncio.gather(probe, return_exceptions=True)
         await adapter.aclose()

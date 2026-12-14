@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -67,12 +67,6 @@ class RerankResult:
 
     items: tuple[RerankItem, ...]
     attempts: int
-
-
-@dataclass(frozen=True, slots=True)
-class _CircuitPermit:
-    generation: int
-    half_open: bool
 
 
 @runtime_checkable
@@ -191,14 +185,11 @@ class HttpxRerankerAdapter:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._circuit_failure_threshold = circuit_failure_threshold
         self._circuit_reset_seconds = float(circuit_reset_seconds)
-        self._circuit_lock = asyncio.Lock()
         self._circuit_failures = 0
         self._circuit_open_until: float | None = None
         self._half_open_in_flight = False
         self._circuit_generation = 0
         self._close_task: asyncio.Task[None] | None = None
-        self._closing = False
-        self._closed = False
 
         limits = httpx.Limits(
             max_connections=max_connections,
@@ -244,14 +235,15 @@ class HttpxRerankerAdapter:
             deadline=stage_deadline,
             cancellation=cancellation,
         )
-        self._checkpoint_context(context)
-        if self._closed or self._closing:
+        if self._clock() >= stage_deadline:
+            raise ProviderError.deadline_exceeded(context)
+        if self._close_task is not None:
             raise ProviderError(
                 ProviderCode.RERANK_UNAVAILABLE,
                 context=context,
             )
 
-        circuit_permit = await self._before_circuit_call(context)
+        generation = self._before_circuit_call(context)
         attempts = 0
         bounded_top_n = min(top_n, len(documents))
 
@@ -291,63 +283,29 @@ class HttpxRerankerAdapter:
                 context=context,
                 policy=self._policy,
             )
-        except asyncio.CancelledError:
-            transition = self._schedule_circuit_transition(
-                self._abort_circuit_trial(circuit_permit)
-            )
-            await self._await_circuit_transition(transition)
-            raise
         except ProviderError as exc:
-            transition = self._schedule_circuit_transition(
-                self._record_circuit_failure(exc, circuit_permit)
-            )
-            await self._await_circuit_transition(transition)
+            self._finish_circuit_call(generation, exc)
             raise
         except BaseException:
-            transition = self._schedule_circuit_transition(
-                self._abort_circuit_trial(circuit_permit)
-            )
-            await self._await_circuit_transition(transition)
+            # 半开探测被取消时保留已到期的冷却时间，允许下一次请求接替。
+            if generation == self._circuit_generation:
+                self._half_open_in_flight = False
             raise
 
-        transition = self._schedule_circuit_transition(
-            self._record_circuit_success(circuit_permit)
-        )
-        await self._await_circuit_transition(transition)
+        self._finish_circuit_call(generation)
         return RerankResult(items=items, attempts=attempts)
 
     async def aclose(self) -> None:
         self._assert_owner_loop()
-        if self._closed:
-            return
         if self._close_task is None:
             self._close_task = asyncio.create_task(
-                self._close_impl(),
-                name="rerank-adapter-close",
+                self._client.aclose(), name="rerank-adapter-close"
             )
-        close_task = self._close_task
         try:
-            await asyncio.shield(close_task)
+            await asyncio.shield(self._close_task)
         except asyncio.CancelledError:
-            await asyncio.shield(close_task)
+            await asyncio.shield(self._close_task)
             raise
-        finally:
-            if (
-                close_task.done()
-                and not self._closed
-                and self._close_task is close_task
-            ):
-                self._close_task = None
-
-    async def _close_impl(self) -> None:
-        self._closing = True
-        try:
-            await self._client.aclose()
-        except BaseException:
-            self._closing = False
-            raise
-        self._closed = True
-        self._closing = False
 
     def _stage_deadline(self, deadline: float | None) -> float:
         configured = self._clock() + self.timeout_seconds
@@ -362,94 +320,29 @@ class HttpxRerankerAdapter:
         if asyncio.get_running_loop() is not self._owner_loop:
             raise RuntimeError("rerank adapter used from a non-owner event loop")
 
-    async def _before_circuit_call(
-        self,
-        context: ProviderCallContext,
-    ) -> _CircuitPermit:
-        async with self._circuit_lock:
-            self._checkpoint_context(context)
-            if self._half_open_in_flight:
-                raise ProviderError(
-                    ProviderCode.RERANK_CIRCUIT_OPEN,
-                    context=context,
-                )
-            if self._circuit_open_until is None:
-                return _CircuitPermit(self._circuit_generation, False)
-            now = self._clock()
-            if now < self._circuit_open_until:
-                raise ProviderError(
-                    ProviderCode.RERANK_CIRCUIT_OPEN,
-                    context=context,
-                )
+    # 同一事件循环内，每次熔断状态更新都不含 await，分支之间不会交错写入。
+    def _before_circuit_call(self, context: ProviderCallContext) -> int:
+        if self._circuit_open_until is not None:
+            if self._half_open_in_flight or self._clock() < self._circuit_open_until:
+                raise ProviderError(ProviderCode.RERANK_CIRCUIT_OPEN, context=context)
             self._half_open_in_flight = True
-            self._circuit_open_until = None
-            self._circuit_generation += 1
-            return _CircuitPermit(self._circuit_generation, True)
+        return self._circuit_generation
 
-    def _checkpoint_context(self, context: ProviderCallContext) -> None:
-        if context.cancellation is not None and context.cancellation():
-            raise asyncio.CancelledError("rerank call cancelled")
-        if context.deadline is not None and self._clock() >= context.deadline:
-            raise ProviderError.deadline_exceeded(context)
-
-    @staticmethod
-    def _schedule_circuit_transition(
-        transition: Awaitable[None],
-    ) -> asyncio.Task[None]:
-        return asyncio.create_task(
-            transition,
-            name="rerank-circuit-transition",
-        )
-
-    @staticmethod
-    async def _await_circuit_transition(transition: asyncio.Task[None]) -> None:
-        try:
-            await asyncio.shield(transition)
-        except asyncio.CancelledError:
-            await asyncio.shield(transition)
-            raise
-
-    async def _record_circuit_success(self, permit: _CircuitPermit) -> None:
-        async with self._circuit_lock:
-            if permit.generation != self._circuit_generation:
-                return
-            self._circuit_failures = 0
-            self._circuit_open_until = None
-            self._half_open_in_flight = False
-            if permit.half_open:
-                self._circuit_generation += 1
-
-    async def _record_circuit_failure(
-        self,
-        error: ProviderError,
-        permit: _CircuitPermit,
+    def _finish_circuit_call(
+        self, generation: int, error: ProviderError | None = None
     ) -> None:
-        code = getattr(error.code, "value", str(error.code))
-        async with self._circuit_lock:
-            if permit.generation != self._circuit_generation:
-                return
-            self._half_open_in_flight = False
-            if error.retryable and code != ProviderCode.RERANK_CIRCUIT_OPEN.value:
-                self._circuit_failures += 1
-                if self._circuit_failures >= self._circuit_failure_threshold:
-                    self._circuit_open_until = (
-                        self._clock() + self._circuit_reset_seconds
-                    )
-                    self._circuit_generation += 1
-                return
+        # 熔断前已在途的请求即使晚到，也不能关闭新一轮熔断。
+        if generation != self._circuit_generation:
+            return
+        self._half_open_in_flight = False
+        if error is None or not error.retryable:
             self._circuit_failures = 0
             self._circuit_open_until = None
-            if permit.half_open:
-                self._circuit_generation += 1
-
-    async def _abort_circuit_trial(self, permit: _CircuitPermit) -> None:
-        if not permit.half_open:
             return
-        async with self._circuit_lock:
-            if permit.generation != self._circuit_generation:
-                return
-            self._half_open_in_flight = False
-            self._circuit_open_until = self._clock()
+
+        self._circuit_failures += 1
+        if self._circuit_failures >= self._circuit_failure_threshold:
+            self._circuit_open_until = self._clock() + self._circuit_reset_seconds
             self._circuit_generation += 1
 
     @staticmethod
