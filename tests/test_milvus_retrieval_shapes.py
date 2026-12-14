@@ -208,7 +208,7 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
             prepare_index_params=milvus.MilvusClient.prepare_index_params,
         )
         client.has_collection.return_value = False
-        self.store.ensure_collection(client, "candidate_v2", 1024)
+        self.store.ensure_collection(client, "candidate_v2", 384)
 
         created = client.create_collection.call_args.kwargs
         self.assertEqual("candidate_v2", created["collection_name"])
@@ -224,6 +224,7 @@ class MilvusVersionPrimitiveTests(unittest.TestCase):
             },
             fields.keys(),
         )
+        self.assertEqual(384, fields["dense_embedding"].params["dim"])
         params = fields["text"].params
         self.assertTrue(params["enable_analyzer"])
         self.assertEqual({"type": "chinese"}, json.loads(params["analyzer_params"]))

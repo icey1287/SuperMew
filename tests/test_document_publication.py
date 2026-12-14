@@ -500,6 +500,13 @@ def test_completed_job_short_circuits_without_touching_candidate_storage(tmp_pat
     assert writer.write_calls == 0
 
 
+def test_publication_uses_the_exact_configured_collection(monkeypatch):
+    monkeypatch.setenv("MILVUS_COLLECTION", "named_collection")
+    assert (
+        DocumentPublicationConfig.from_runtime().vector_collection == "named_collection"
+    )
+
+
 def test_default_loader_identity_does_not_reuse_previous_parser_build(monkeypatch):
     monkeypatch.delenv("DOCUMENT_PARSER_VERSION", raising=False)
     current = DocumentPublicationConfig.from_runtime()

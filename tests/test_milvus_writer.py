@@ -229,7 +229,7 @@ class MilvusWriterTests(unittest.TestCase):
             )
         self.assertFalse(any(event[0] == "versioned_insert" for event in events))
 
-    def test_versioned_write_defaults_to_isolated_catalog_collection_and_receipt(self):
+    def test_versioned_write_uses_configured_collection_and_returns_receipt(self):
         events = []
         base_store = VersionedStore(events)
         writer = module.MilvusWriter(
@@ -242,7 +242,8 @@ class MilvusWriterTests(unittest.TestCase):
             batch_size=2,
         )
 
-        self.assertEqual("documents_catalog_v1", receipt.collection_name)
+        self.assertEqual(base_store.collection_name, receipt.collection_name)
+        self.assertIn(("versioned_init", "documents", 384), events)
         self.assertEqual("tenant-1", receipt.tenant_id)
         self.assertEqual("kb-1", receipt.knowledge_base_id)
         self.assertEqual("doc-1", receipt.document_id)
@@ -264,17 +265,14 @@ class MilvusWriterTests(unittest.TestCase):
         ]
         self.assertEqual(2, len(versioned_inserts))
         self.assertTrue(
-            all(event[1] == "documents_catalog_v1" for event in versioned_inserts)
+            all(event[1] == base_store.collection_name for event in versioned_inserts)
         )
         first_payload = versioned_inserts[0][2][0]
         self.assertNotIn("file_path", first_payload)
         self.assertEqual(["team:legal"], first_payload["acl_tags"])
         self.assertEqual("version-1", first_payload["document_version_id"])
         self.assertEqual("index-v2", first_payload["index_version"])
-        self.assertNotIn(
-            "documents",
-            [event[1] for event in versioned_inserts],
-        )
+        self.assertFalse(any(event[0] == "with_collection" for event in events))
         cleanup_index = next(
             index for index, event in enumerate(events) if event[0] == "delete_version"
         )
@@ -314,8 +312,7 @@ class MilvusWriterTests(unittest.TestCase):
 
         events = []
         store = VersionedStore(events)
-        candidate = store.with_collection("documents_catalog_v1")
-        candidate.insert_responses = [{"insert_count": 1}]
+        store.insert_responses = [{"insert_count": 1}]
         writer = module.MilvusWriter(
             embedding_service=FakeEmbeddingService(events),
             milvus_manager=store,
@@ -337,8 +334,7 @@ class MilvusWriterTests(unittest.TestCase):
             with self.subTest(response=response):
                 events = []
                 store = VersionedStore(events)
-                candidate = store.with_collection("documents_catalog_v1")
-                candidate.insert_responses = [response]
+                store.insert_responses = [response]
                 writer = module.MilvusWriter(
                     embedding_service=FakeEmbeddingService(events),
                     milvus_manager=store,
@@ -355,7 +351,10 @@ class MilvusWriterTests(unittest.TestCase):
             embedding_service=FakeEmbeddingService(events),
             milvus_manager=store,
         )
-        receipt = writer.write_versioned_documents([versioned_document(0)])
+        receipt = writer.write_versioned_documents(
+            [versioned_document(0)], collection_name="archive"
+        )
+        self.assertEqual("archive", receipt.collection_name)
         candidate = store.registry[receipt.collection_name]
 
         self.assertIs(candidate.verify_result, writer.verify_receipt(receipt))

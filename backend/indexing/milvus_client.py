@@ -73,7 +73,7 @@ class MilvusSettings:
     def from_env(cls) -> MilvusSettings:
         host = os.getenv("MILVUS_HOST", "localhost")
         port = os.getenv("MILVUS_PORT", "19530")
-        collection = os.getenv("MILVUS_COLLECTION", "embeddings_collection")
+        collection = os.getenv("MILVUS_COLLECTION", "embeddings_collection_catalog_v1")
         timeout = float(os.getenv("MILVUS_TIMEOUT", "30"))
         return cls(
             host=host,

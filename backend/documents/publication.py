@@ -29,11 +29,7 @@ from backend.documents.catalog import (
 )
 from backend.indexing.document_loader import DocumentArtifactMetadata, DocumentLoader
 from backend.indexing.milvus_client import MilvusSettings
-from backend.indexing.milvus_writer import (
-    CATALOG_COLLECTION_SUFFIX,
-    IndexVersionScope,
-    MilvusWriter,
-)
+from backend.indexing.milvus_writer import IndexVersionScope, MilvusWriter
 from backend.indexing.parent_chunk_store import ParentChunkStore
 from backend.security.uploads import StoredUpload
 
@@ -132,7 +128,6 @@ class DocumentPublicationConfig:
     @classmethod
     def from_runtime(cls) -> DocumentPublicationConfig:
         settings = get_settings()
-        base_collection = MilvusSettings.from_env().collection_name
         embedding_identity = (
             f"{settings.embedding.model}@{settings.embedding.revision}"
         )[:160]
@@ -154,7 +149,7 @@ class DocumentPublicationConfig:
                 os.getenv("DOCUMENT_INDEX_VERSION", "catalog-v1").strip()
                 or "catalog-v1"
             ),
-            vector_collection=f"{base_collection}{CATALOG_COLLECTION_SUFFIX}",
+            vector_collection=MilvusSettings.from_env().collection_name,
             upload_dir=settings.storage.upload_dir,
             max_attempts=settings.worker.max_attempts,
         )

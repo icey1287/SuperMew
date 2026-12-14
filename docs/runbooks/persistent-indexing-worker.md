@@ -24,7 +24,7 @@
 
 ## 向量计算与写入
 
-API 和索引进程都使用 [Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的同一份固定版本配置，各自加载 FP32 权重。每条向量 384 维。首次启动需要下载模型。缓存就绪后可做[离线检查](repository-quality-gates.md)。
+API 和索引进程都使用 [Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的同一份固定版本配置，各自加载 FP32 权重。每条向量 384 维。`MILVUS_COLLECTION` 直接指定写入的集合，默认是 `embeddings_collection_catalog_v1`。首次启动需要下载模型。缓存就绪后可做[离线检查](repository-quality-gates.md)。
 
 - `EMBEDDING_DOCUMENT_BATCH_SIZE=4` 控制一次编码的片段数。写入器默认收集 32 个片段再提交 Milvus。编码批次大于 32 时，一批编码对应一次写入。
 - `EMBEDDING_DOCUMENT_TIMEOUT_SECONDS=120` 单独限制每个编码批次。超时后仅对尚未完成的片段缩批。单个片段仍超时才触发任务重试。

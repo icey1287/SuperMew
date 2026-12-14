@@ -20,7 +20,6 @@ from backend.indexing.milvus_client import (
 
 VectorProgressCallback = Callable[[int, int, int | None], None]
 
-CATALOG_COLLECTION_SUFFIX = "_catalog_v1"
 _VERSION_SCOPE_FIELDS = (
     "tenant_id",
     "knowledge_base_id",
@@ -135,11 +134,10 @@ class MilvusWriter:
         self.milvus_manager = milvus_manager or get_milvus_store()
 
     def _store_for_collection(self, collection_name: str | None) -> MilvusStore:
-        if collection_name is None:
-            collection_name = (
-                f"{self.milvus_manager.collection_name}{CATALOG_COLLECTION_SUFFIX}"
-            )
-        if collection_name == self.milvus_manager.collection_name:
+        if (
+            collection_name is None
+            or collection_name == self.milvus_manager.collection_name
+        ):
             return self.milvus_manager
         return self.milvus_manager.with_collection(collection_name)
 
