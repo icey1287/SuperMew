@@ -73,7 +73,6 @@
           >
             {{ filter.label }}
           </button>
-          <span v-if="store.catalog">目录 {{ store.catalog.catalog_hash.slice(0, 8) }}</span>
         </div>
 
         <div
@@ -547,13 +546,6 @@ const rolesLabel = (roles: string[]) =>
 
 .capability-filter-row button {
   padding: 5px 9px;
-}
-
-.capability-filter-row > span {
-  margin-left: auto;
-  color: var(--muted-strong);
-  font-family: 'SFMono-Regular', Consolas, monospace;
-  font-size: var(--font-micro);
 }
 
 .capability-content {

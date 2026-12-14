@@ -48,7 +48,6 @@ function capabilityCatalog(role: 'user' | 'admin') {
   ];
   return {
     schema_version: 1,
-    catalog_hash: 'b'.repeat(64),
     skills: [
       {
         name: 'knowledge-base',

@@ -65,16 +65,6 @@
       <button
         v-if="authStore.isAdmin"
         type="button"
-        :class="['nav-btn', { active: chatStore.activeNav === 'models' }]"
-        aria-label="模型中心"
-        @click="onModels"
-      >
-        <i class="fa-solid fa-microchip"></i>
-        <span>模型中心</span>
-      </button>
-      <button
-        v-if="authStore.isAdmin"
-        type="button"
         :class="['nav-btn', { active: chatStore.activeNav === 'capabilities-admin' }]"
         aria-label="Skill 与 Tool 管理"
         @click="onCapabilitiesAdmin"
@@ -238,15 +228,6 @@ const onSettings = () => {
     return;
   }
   chatStore.activeNav = 'settings';
-  threadStore.showHistorySidebar = false;
-};
-
-const onModels = () => {
-  if (!authStore.isAdmin) {
-    alert('仅管理员可访问模型中心');
-    return;
-  }
-  chatStore.activeNav = 'models';
   threadStore.showHistorySidebar = false;
 };
 

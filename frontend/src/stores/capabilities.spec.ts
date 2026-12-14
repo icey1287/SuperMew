@@ -88,7 +88,6 @@ const skills: CapabilitySkill[] = [
 function catalog(overrides: Partial<CapabilityCatalogResponse> = {}): CapabilityCatalogResponse {
   return {
     schema_version: 1,
-    catalog_hash: 'a'.repeat(64),
     skills,
     tools,
     ...overrides,

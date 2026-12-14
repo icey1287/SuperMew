@@ -7,7 +7,6 @@ async function mockCapabilityCatalog(page: Page, role: 'user' | 'admin' = 'user'
     await route.fulfill({
       json: {
         schema_version: 1,
-        catalog_hash: 'a'.repeat(64),
         skills: [
           {
             name: 'knowledge-base',
@@ -326,6 +325,26 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
     expect(content).not.toBeNull();
     expect(content!.x).toBeGreaterThanOrEqual(index!.x + index!.width);
   }
+});
+
+test('keeps administrator navigation focused on documents, skills and tools', async ({ page }) => {
+  await mockCapabilityCatalog(page, 'admin');
+  await page.route('**/auth/refresh', async (route) => {
+    await route.fulfill({
+      json: { access_token: 'admin-token', username: 'admin', role: 'admin' },
+    });
+  });
+  await page.route('**/v1/threads', async (route) => {
+    await route.fulfill({ json: { threads: [] } });
+  });
+  await page.goto('/');
+  const nav = page.getByRole('navigation', { name: '主导航' });
+  await expect(nav.getByRole('button', { name: 'Skill 与 Tool 管理' })).toBeVisible();
+  await expect(nav.getByRole('button', { name: '知识库' })).toBeVisible();
+  await expect(nav.getByRole('button')).toHaveCount(5);
+  await nav.getByRole('button', { name: '能力中心' }).click();
+  await expect(page.getByRole('heading', { name: '知识库问答' })).toBeVisible();
+  await expect(page.locator('.capability-filter-row > span')).toHaveCount(0);
 });
 
 test('silently restores an HttpOnly refresh session without rendering the login panel', async ({

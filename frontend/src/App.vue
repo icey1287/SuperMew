@@ -27,7 +27,6 @@
 
         <template v-else>
           <DocumentSettings v-if="chatStore.activeNav === 'settings'" />
-          <ModelCenter v-else-if="chatStore.activeNav === 'models'" />
           <CapabilityAdmin v-else-if="chatStore.activeNav === 'capabilities-admin'" />
           <template v-else>
             <HistorySidebar />
@@ -53,7 +52,6 @@ import { useThreadStore } from '@/stores/threads';
 import { useRunsStore } from '@/stores/runs';
 import { useCapabilityStore } from '@/stores/capabilities';
 import { useCapabilityAdminStore } from '@/stores/capabilityAdmin';
-import { useModelStore } from '@/stores/models';
 import superMewMark from '@/assets/images/supermew-mark.png';
 
 const HistorySidebar = defineAsyncComponent(() => import('@/components/HistorySidebar.vue'));
@@ -61,7 +59,6 @@ const ChatArea = defineAsyncComponent(() => import('@/components/Chat/ChatArea.v
 const DocumentSettings = defineAsyncComponent(
   () => import('@/components/Documents/DocumentSettings.vue')
 );
-const ModelCenter = defineAsyncComponent(() => import('@/components/Models/ModelCenter.vue'));
 const CapabilityAdmin = defineAsyncComponent(
   () => import('@/components/Capabilities/CapabilityAdmin.vue')
 );
@@ -81,7 +78,6 @@ const threadStore = useThreadStore();
 const runsStore = useRunsStore();
 const capabilityStore = useCapabilityStore();
 const capabilityAdminStore = useCapabilityAdminStore();
-const modelStore = useModelStore();
 
 type Theme = 'dark' | 'light';
 
@@ -106,7 +102,6 @@ watch(
     if (username === previousUsername) return;
     chatStore.resetWorkspace();
     threadStore.$reset();
-    modelStore.reset();
     capabilityAdminStore.reset();
     if (username) void capabilityStore.fetchCatalog().catch(() => undefined);
   }

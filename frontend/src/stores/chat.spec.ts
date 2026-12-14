@@ -162,7 +162,6 @@ function installCapabilityCatalog() {
   const store = useCapabilityStore();
   store.catalog = {
     schema_version: 1,
-    catalog_hash: 'a'.repeat(64),
     skills: [
       {
         name: 'web-research',

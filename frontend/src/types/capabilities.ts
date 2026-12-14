@@ -33,7 +33,6 @@ export interface CapabilityTool {
 
 export interface CapabilityCatalogResponse {
   schema_version: 1;
-  catalog_hash: string;
   skills: CapabilitySkill[];
   tools: CapabilityTool[];
 }
