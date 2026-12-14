@@ -8,6 +8,7 @@ import unicodedata
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -226,7 +227,7 @@ def _validate_saved_document(path: Path, extension: str, policy: UploadPolicy) -
 
 
 def _store_upload_stream(
-    stream,
+    stream: BinaryIO,
     *,
     policy: UploadPolicy,
     original_name: str,
