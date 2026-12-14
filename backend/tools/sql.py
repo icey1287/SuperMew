@@ -15,7 +15,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel
 
 from backend.runs.request_context import RunRequestContext
-from backend.sql_assistant.postgres import SqlAssistantError
+from backend.sql_assistant.postgres import CancellationProbe, SqlAssistantError
 from backend.tools.contracts import ToolResultV1, new_tool_failure, new_tool_success
 
 
@@ -29,7 +29,7 @@ class SqlAssistantRuntime(Protocol):
         sql: str,
         *,
         deadline_at: float | None,
-        cancellation_probe,
+        cancellation_probe: CancellationProbe | None,
     ) -> object: ...
 
 

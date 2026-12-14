@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from decimal import Decimal
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Never
 
 import psycopg
 from psycopg import IsolationLevel, sql as pg_sql
@@ -34,6 +34,7 @@ from backend.sql_assistant.contracts import (
     SqlCatalog,
     SqlCatalogColumn,
     SqlCatalogRelation,
+    SqlRelationKind,
 )
 
 
@@ -41,9 +42,9 @@ CancellationProbe = Callable[[], bool]
 PoolFactory = Callable[..., Any]
 
 _ALLOWED_RELKINDS = {
-    "r": "table",
-    "p": "partitioned_table",
-    "v": "view",
+    "r": SqlRelationKind.TABLE,
+    "p": SqlRelationKind.PARTITIONED_TABLE,
+    "v": SqlRelationKind.VIEW,
 }
 _DISCOVERED_RELKINDS = tuple(sorted({*_ALLOWED_RELKINDS, "m", "f", "S"}))
 _MASKED_VALUE = "***"
@@ -177,7 +178,7 @@ def _raise(
     code: SqlAssistantErrorCode,
     *,
     retryable: bool = False,
-) -> None:
+) -> Never:
     raise SqlAssistantError(code, retryable=retryable)
 
 
