@@ -3,27 +3,19 @@
 - 状态：已接受
 - 日期：2026-07-14
 
-## 背景
+## 从哪个入口读
 
-Agent 构造、动态上下文、工具策略、预算、记忆、HITL、流式输出和消息持久化具有严格顺序。若这些知识散落在 HTTP handler 与调用者中，Runtime Interface 会与 Implementation 同样复杂，缺少 Locality。
+- [`AgentRuntimeFactory.create()`](../../backend/agent/factory.py) 选择模型、装配工具、生成基础提示并注册中间件。
+- [`RunAgentExecutor.spawn_once()`](../../backend/runs/agent_executor.py) 领取 Run、加载快照、续租和消费图事件。执行器负责响应取消，并在同一个事务中完成助手消息与 Run。
 
-Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、断点、工具授权和审计。
+[桌面端](../../frontend/src/runs/runClient.ts)用下面的接口发起请求、接收回复和控制一轮对话。
 
-## 决策
-
-建立两个相邻 seam：
-
-1. `AgentRuntimeFactory.create()` 是 Agent 构造 Interface。它负责模型选择、工具装配、稳定基础提示词、预算和固定中间件链。
-2. `RunAgentExecutor.spawn_once()` 是持久化 Run 执行 Interface。它负责领取 Run、加载执行快照、续租、驱动 Runtime、追加 Event、响应取消并原子终结消息与 Run。
-
-公开执行 Interface 固定为持久化 Run/Event 路径：
-
-- `POST /v1/threads/{thread_id}/runs` 创建或幂等复用 Run；
-- `GET /v1/runs/{run_id}/stream` 通过 Event v1 与 `Last-Event-ID` 重放；
-- `POST /v1/runs/{run_id}/resume` 恢复同一 checkpoint；
+- `POST /v1/threads/{thread_id}/runs` 创建或幂等复用 Run。
+- `GET /v1/runs/{run_id}/stream` 通过 Event v1 与 `Last-Event-ID` 重放。还可用 `GET /v1/runs/{run_id}` 和 `GET /v1/runs/{run_id}/events` 读取当前状态和事件。
+- `POST /v1/runs/{run_id}/resume` 从同一断点恢复。
 - `POST /v1/runs/{run_id}/cancel` 请求取消同一 Run。
 
-固定中间件顺序如下：
+## 中间件顺序
 
 1. `RequestContextMiddleware`
 2. `RuntimeTracingMiddleware`
@@ -46,7 +38,7 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 
 ## 从图到桌面
 
-`AgentRuntime.astream` 消费 [LangGraph v2 流](https://docs.langchain.com/oss/python/langgraph/streaming)，启用 `subgraphs=True`。LangGraph 的[迁移指南](https://docs.langchain.com/oss/python/migrate/event-streaming)已将 `astream_events(version="v3")` 标为弃用。
+[`AgentRuntime.astream`](../../backend/agent/runtime.py) 消费 [LangGraph v2 流](https://docs.langchain.com/oss/python/langgraph/streaming)，启用 `subgraphs=True`。LangGraph 的[迁移指南](https://docs.langchain.com/oss/python/migrate/event-streaming)已将 `astream_events(version="v3")` 标为弃用。
 
 | 图事件 | 执行器处理方式 |
 | --- | --- |
@@ -55,6 +47,19 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 | `values` | 从外层最终状态取得回答。内层检索状态不覆盖它。 |
 
 HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证据交给禁用工具的回答模型。正常结束、取消或写入失败时都关闭图流。待写入的正文批次在终态事务前排空。客户端仍从 [PostgreSQL 事件日志](0027-storage-and-replay.md)按序恢复，Redis 负责唤醒读者。
+
+### 流式开销的对照
+
+用 SQLite 内存库和脚本化的两个汉字回答，预热 3 次后每组测 20 次。计时从执行器领取 Run 开始，首批正文以第一条 `message.delta` 写入事件日志为准，结束以执行器任务完成为准。移除额外的两个队列和定时等待后得到以下中位数。实验没有调用模型、真实工具或浏览器，不能直接换算成线上首字耗时。
+
+| 输出 | 首批正文 | 完成 |
+| --- | ---: | ---: |
+| 仅正文 | 60.18 → 1.57 ms | 115.17 → 3.03 ms |
+| 先发模拟工具轨迹 | 60.17 → 3.34 ms | 122.92 → 4.79 ms |
+
+### 为什么保留 Run 断点
+
+[LangGraph 的 `interrupt`](https://docs.langchain.com/oss/python/langgraph/interrupts) 依赖检查点，`Command(resume=...)` 恢复时会从节点开头重新执行。SuperMew 已有带租户、执行权、幂等令牌和等待预算的 Run 事务，需让问题、选项、断点和 `hitl.required` 事件同时生效。再接一份图状态会产生两个可能不同步的恢复位置。这里将澄清结果交给 Run 保存，收到回复后用原快照从定向检索节点继续，避免重新规划、执行工具或重复记账。工具审批仍由工具策略在执行前判断。
 
 ## 明确指定知识库的首轮请求
 
@@ -68,37 +73,15 @@ HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证�
 
 直接使用 [`trim_messages`](https://reference.langchain.com/python/langchain-core/messages/utils/trim_messages) 的 `last` 策略只保留连续后缀。在“短轮、超长轮、当前问题”的样例中，原生策略只剩当前问题。当前轮含超长工具结果时要求从用户消息开始还可能返回空列表。[ContextEditingMiddleware](https://docs.langchain.com/oss/python/langchain/middleware/built-in) 可以清除旧工具结果。这里需要将调用和结果配对处理，优先保留仍含证据的整组网页来源。动态记忆与已激活技能也有不同的裁剪规则。因此保留这些选择规则，通过 `ModelRequest.override` 只改变本次输入。整个过程不请求摘要模型。
 
-## 不变量
+同一随机种子的 800 组中英文历史、工具调用和输入预算与改动前对照，保留消息、删除及截断数量、估算用量或预算错误都相同。在 200 轮问答、8 个工具、30,000 token 预算的合成样例里，仅裁剪计算的中位耗时从 11.86 ms 降至 0.28 ms。该结果不含历史查询和模型调用。
 
-- 基础 System Prompt 保持稳定；日期、用户、Thread、Run 和长期记忆通过独立动态消息注入。
-- 动态记忆是“不可信数据”，不能成为系统指令；预算紧张时先裁记忆和 Skill
-  summary catalog，并保持 XML 包装完整。
-- active Skill instructions 是不可分割的可信块，必须完整计入输入硬预算；若连同
-  必需请求上下文都无法容纳，模型调用前 fail-closed，禁止通用字符截断。
-- 上下文按 token 预算裁剪，并保持 AI tool call 与对应 `ToolMessage` 成组。
-- 工具权限先过滤暴露给模型的 schema，执行前再次 fail-closed 检查。
-- deadline、模型调用、工具调用和循环预算都必须能稳定终止执行。
-- 模型预算的最后一轮只用于回答；工具调用额度耗尽时，下一轮也只用于回答。
-  ToolPolicy 在计算预算前移除工具描述，通过 `model_settings` 显式传递 `tool_choice="none"`。
-  DynamicContext 补充基于现有结果总结和披露证据缺口的指令。两者共用 LangChain 的调用计数。
-- 无工具 schema 时，LangChain 的普通模型绑定不转发 `ModelRequest.tool_choice`；因此必须
-  在最终 HTTP 请求验证 `tool_choice="none"`，不能只用假模型或工具可见性断言证明收尾生效。
-- 最后一轮模型若仍返回工具调用，ToolPolicy 在执行前以模型预算错误拒绝；不执行该工具，
-  不追加额外模型调用。既有模型硬上限、deadline、取消和权威终态事务保持不变。
-- 外层 Agent 只有 `astream` 一个执行入口，从图的最终状态读取助手正文。增量只用于显示和回放。缺少最终回答或仅有空白时，Run 以 `MODEL_UNAVAILABLE` 失败。已持久化的 HITL 暂停可以没有正文，继续等待用户补充。
-- `message.completed` 与 Run terminal Event 只能由持久化事务产生，不能由 SSE producer 单独发布。
-- `RunAgentExecutor` 必须使用数据库 owner、lease 和 fencing token；delta、progress 和 trace 也必须携带 owner/fence，terminal 后拒绝旧 writer。
-- `waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。
-- HITL 通过 `HitlCheckpointRepository` 恢复同一个 Run，直接针对用户补充检索。检索图在澄清时返回问题和选项，断点只由 Run 持久化。首次提问和续跑共用一张图。续跑从检索开始，跳过问题规划。图的 `Runtime.context` 提供本轮模型、租户、检索快照、截止时间和取消信号，`Send` 的并行分支共用这些信息。持久化状态不包含运行时对象。
-- shutdown、用户取消和 ownership 丢失是三种不同终止原因；部署关闭不得记录成用户取消。
-- 进程启动和周期 dispatcher 必须回收过期 owner，并唤醒持久化的 pending Run 与已接受的 checkpoint resume。
-- Runtime 执行受进程级并发上限约束；配置的 worker 前缀必须附加 host、pid 和 boot UUID，不能作为跨实例身份本身。
-- Skill 激活在进入 graph 前或 control tool round 中完成；动态上下文、上下文预算与 ToolPolicy 必须读取当前执行中的同一个 Skill session 与授权 Tool 集合。
-- Runtime Context 的工具权限必须是显式集合；缺失策略时 fail-closed，不得以 `None` 表示全部放行。
-- 所有公开工具执行必须从 durable Run 进入同一套工具授权和审计流程。
+## 修改中间件时需要保留的行为
 
-## 结果
+- 基础提示保持稳定。日期、用户、会话、Run 和长期记忆放在动态消息中。记忆只提供数据，不能改变系统指令。优先裁剪记忆和技能目录，保留完整的 XML 包装。已激活的技能指令必须完整放入请求，超出硬预算就在调用模型前报告错误。
+- 激活技能后，动态上下文、裁剪和权限检查都读取同一份技能会话与已授权工具。缺少策略时禁止调用。授权通过后还要检查重复参数和两组调用交替出现的循环。这些检查针对调用内容，次数限制只约束总量。
+- 末轮或工具额度用尽时，`ToolPolicyMiddleware` 在计算预算前移除工具描述，通过 `model_settings` 设置 `tool_choice="none"`。`DynamicContextMiddleware` 提醒模型总结已有结果和证据缺口。没有工具定义时，当前 LangChain 绑定不会转发单独的 `ModelRequest.tool_choice`，测试需检查实际 HTTP 请求。模型仍返回工具调用时拒绝执行，报告预算错误。
+- [检索图](../../backend/rag/pipeline.py)通过 `Runtime.context` 读取租户、模型和检索快照、截止时间及取消信号。`Send` 的每个分支分别处理子问题。持久化断点只保存可恢复的业务状态。
+- 外层 Agent 只用 `astream` 驱动。最终状态里的正文才是助手回答，增量用于展示和回放。除了已持久化的澄清等待，空白回答以 `MODEL_UNAVAILABLE` 失败。`message.completed` 和 Run 终态事件由同一笔事务写入。
+- [执行器](../../backend/runs/agent_executor.py)写入增量、进度或工具记录都要核对数据库中的执行者、租约与 fencing token。执行权丢失、用户取消和应用关闭分别处理。终态拒绝旧执行者写入。启动及定时调度会回收过期租约，接手待处理的 Run 和已接受的回复。每个进程限制并发，执行者标识除配置前缀外还包含主机、进程 ID 和启动 UUID。
 
-调用者只需跨越一个小的执行 Interface，即可获得模型选择、上下文、工具策略、预算、追踪、取消、事件和原子终结的 Leverage。相关变更集中在 Runtime 与 Executor 两个 Module，提高 Locality，并为 Provider、Tool Registry、Skill、Guardrail 和 Worker Adapter 保留稳定 seam。
-
-代价是中间件顺序成为兼容性约束；新增中间件不能仅在列表中随意插入，必须验证它对上下文、工具执行和终态语义的影响。Skill/Tool Registry 的详细不变量见 ADR-0017。
+工具注册和技能的装配过程见 [ADR-0017](0017-skill-tool-registry.md)。
