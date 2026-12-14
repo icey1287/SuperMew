@@ -98,6 +98,55 @@ def versioned_document(index, *, version="version-1", document="doc-1"):
 
 
 class MilvusWriterTests(unittest.TestCase):
+    def test_local_length_sorting_keeps_vectors_paired_with_their_original_rows(self):
+        store = VersionedStore([])
+        batches = []
+
+        class IdentifyText:
+            def embed_documents(self, texts, **kwargs):
+                batches.append(list(texts))
+                return [[float(len(text))] for text in texts]
+
+        texts = ["中文标题很长", "一", "一二三", "一二", "一", "一二三四五", "七"]
+        documents = [
+            dict(versioned_document(i), text=text) for i, text in enumerate(texts)
+        ]
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 2}
+        )
+        writer = module.MilvusWriter(IdentifyText(), store, embedding_settings=settings)
+        receipt = writer.write_versioned_documents(documents, batch_size=5)
+
+        self.assertEqual(
+            batches,
+            [["一", "一"], ["一二", "一二三"], ["中文标题很长"], ["七", "一二三四五"]],
+        )
+        rows = store.registry[receipt.collection_name].records
+        self.assertEqual([row["text"] for row in rows], texts)
+        self.assertEqual([row["chunk_id"] for row in rows], list(receipt.chunk_ids))
+        self.assertEqual(
+            [row["dense_embedding"][0] for row in rows], list(map(len, texts))
+        )
+
+    def test_default_write_batch_confirms_progress_before_50_leaves(self):
+        store = VersionedStore([])
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 4}
+        )
+        writer = module.MilvusWriter(
+            FakeEmbeddingService([]), store, embedding_settings=settings
+        )
+        progress = []
+        writer.write_versioned_documents(
+            [versioned_document(i) for i in range(38)],
+            progress_callback=lambda encoded, written, *_: progress.append(
+                (encoded, written)
+            ),
+        )
+        self.assertIn((4, 0), progress)
+        self.assertIn((32, 32), progress)
+        self.assertEqual((38, 38), progress[-1])
+
     def test_slow_encoding_shrinks_only_the_unwritten_slice_and_keeps_order(self):
         store = VersionedStore([])
         calls = []

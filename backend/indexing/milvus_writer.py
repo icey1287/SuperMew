@@ -2,7 +2,7 @@
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import batched
 
@@ -17,6 +17,8 @@ from backend.indexing.milvus_client import (
     MilvusStore,
     get_milvus_store,
 )
+
+VectorProgressCallback = Callable[[int, int, int | None], None]
 
 CATALOG_COLLECTION_SUFFIX = "_catalog_v1"
 _VERSION_SCOPE_FIELDS = (
@@ -163,26 +165,78 @@ class MilvusWriter:
             index_version=index_version,
         )
 
+    def _encode_batch(
+        self,
+        batch: tuple[dict, ...],
+        *,
+        scope: EmbeddingScope,
+        size: int,
+        written: int,
+        progress: VectorProgressCallback | None,
+        ownership_guard: Callable[[], None] | None,
+    ) -> tuple[dict[str, list[float]], int]:
+        """在一次写入内按长度分组，减少补齐。按片段 ID 取回向量，保持写入顺序。"""
+        ordered = sorted(batch, key=lambda doc: len(doc["text"]))
+        by_id: dict[str, list[float]] = {}
+        while len(by_id) < len(ordered):
+            if ownership_guard:
+                ownership_guard()
+            offset = len(by_id)
+            group = ordered[offset : offset + size]
+            try:
+                vectors = self.embedding_service.embed_documents(
+                    [doc["text"] for doc in group],
+                    scope=scope,
+                    deadline=time.monotonic()
+                    + self.embedding_settings.document_timeout_seconds,
+                )
+            except ProviderError as exc:
+                if exc.code != ProviderCode.PROVIDER_TIMEOUT:
+                    raise
+                if len(group) == 1:
+                    raise AppError(
+                        ErrorCode.EMBEDDING_TIMEOUT,
+                        "单个片段的向量计算超时",
+                        status_code=504,
+                        retryable=True,
+                        stage="embedding",
+                    ) from exc
+                size = len(group) // 2
+                if progress:
+                    progress(written + offset, written, size)
+                continue
+            if len(vectors) != len(group):
+                raise RuntimeError(
+                    "embedding provider returned an unexpected vector count"
+                )
+            for doc, vector in zip(group, vectors, strict=True):
+                by_id[doc["chunk_id"]] = vector
+            if progress:
+                progress(written + len(by_id), written, None)
+        return by_id, size
+
     def write_versioned_documents(
         self,
         documents: list[dict],
         *,
         collection_name: str | None = None,
-        batch_size: int = 50,
-        progress_callback=None,
-        ownership_guard=None,
+        batch_size: int | None = None,
+        progress_callback: VectorProgressCallback | None = None,
+        ownership_guard: Callable[[], None] | None = None,
     ) -> IndexWriteReceipt:
         """写入候选版本。回调依次报告已编码数、已确认写入数和可选的缩批大小。"""
 
         if not documents:
             raise ValueError("versioned documents must not be empty")
+        encode_size = self.embedding_settings.document_batch_size
+        if batch_size is None:
+            batch_size = max(32, encode_size)
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
 
-        normalized_documents: list[dict] = []
+        # 按插入顺序保留唯一 ID，供写库和清单核对共用。
+        rows: dict[str, dict] = {}
         expected_scope: tuple[str, ...] | None = None
-        chunk_ids: list[str] = []
-        seen_chunk_ids: set[str] = set()
         for document in documents:
             if not isinstance(document, Mapping):
                 raise ValueError("versioned documents must be mappings")
@@ -199,18 +253,16 @@ class MilvusWriter:
                 raise ValueError("content_hash must be a SHA-256 hex digest")
 
             chunk_id = _required_string(document, "chunk_id")
-            if chunk_id in seen_chunk_ids:
+            if chunk_id in rows:
                 raise ValueError(f"duplicate versioned chunk_id: {chunk_id}")
-            seen_chunk_ids.add(chunk_id)
             normalized["chunk_id"] = chunk_id
-            chunk_ids.append(chunk_id)
 
             scope = tuple(normalized[field] for field in _VERSION_SCOPE_FIELDS)
             if expected_scope is None:
                 expected_scope = scope
             elif scope != expected_scope:
                 raise ValueError("all versioned documents must share one version scope")
-            normalized_documents.append(normalized)
+            rows[chunk_id] = normalized
 
         assert expected_scope is not None
         store = self._store_for_collection(collection_name)
@@ -244,56 +296,22 @@ class MilvusWriter:
             tenant_id=tenant_id,
             index_id=version_id,
         )
-        encode_size = self.embedding_settings.document_batch_size
         inserted_count = 0
         batch_count = 0
-        for batch in batched(normalized_documents, batch_size):
-            dense_embeddings = []
-            while len(dense_embeddings) < len(batch):
-                if ownership_guard:
-                    ownership_guard()
-                offset = len(dense_embeddings)
-                texts = [doc["text"] for doc in batch[offset : offset + encode_size]]
-                try:
-                    vectors = self.embedding_service.embed_documents(
-                        texts,
-                        scope=embedding_scope,
-                        deadline=time.monotonic()
-                        + self.embedding_settings.document_timeout_seconds,
-                    )
-                except ProviderError as exc:
-                    if exc.code != ProviderCode.PROVIDER_TIMEOUT:
-                        raise
-                    # 只缩小尚未计算完的窗口。Milvus 尚未接收这些向量。
-                    if len(texts) == 1:
-                        raise AppError(
-                            ErrorCode.EMBEDDING_TIMEOUT,
-                            "单个片段的向量计算超时",
-                            status_code=504,
-                            retryable=True,
-                            stage="embedding",
-                        ) from exc
-                    encode_size = len(texts) // 2
-                    if progress_callback:
-                        progress_callback(
-                            inserted_count + offset, inserted_count, encode_size
-                        )
-                    continue
-                if len(vectors) != len(texts):
-                    raise RuntimeError(
-                        "embedding provider returned an unexpected vector count"
-                    )
-                dense_embeddings.extend(vectors)
-                if progress_callback:
-                    progress_callback(
-                        inserted_count + len(dense_embeddings), inserted_count
-                    )
-
+        for batch in batched(rows.values(), batch_size):
+            vectors, encode_size = self._encode_batch(
+                batch,
+                scope=embedding_scope,
+                size=encode_size,
+                written=inserted_count,
+                progress=progress_callback,
+                ownership_guard=ownership_guard,
+            )
             if ownership_guard:
                 ownership_guard()
             insert_data = [
                 {
-                    "dense_embedding": dense_embedding,
+                    "dense_embedding": vectors[document["chunk_id"]],
                     "text": document["text"],
                     "filename": document["filename"],
                     "file_type": document["file_type"],
@@ -305,7 +323,7 @@ class MilvusWriter:
                     "chunk_level": int(document.get("chunk_level", 0) or 0),
                     **{field: document[field] for field in CATALOG_METADATA_FIELDS},
                 }
-                for document, dense_embedding in zip(batch, dense_embeddings)
+                for document in batch
             ]
             response = store.insert(insert_data)
             if ownership_guard:
@@ -313,7 +331,7 @@ class MilvusWriter:
             inserted_count += _insert_count(response, len(batch))
             batch_count += 1
             if progress_callback:
-                progress_callback(inserted_count, inserted_count)
+                progress_callback(inserted_count, inserted_count, None)
 
         return IndexWriteReceipt(
             collection_name=store.collection_name,
@@ -322,8 +340,8 @@ class MilvusWriter:
             document_id=document_id,
             document_version_id=version_id,
             index_version=index_version,
-            chunk_ids=tuple(chunk_ids),
-            attempted_count=len(chunk_ids),
+            chunk_ids=tuple(rows),
+            attempted_count=len(rows),
             inserted_count=inserted_count,
             batch_count=batch_count,
         )
