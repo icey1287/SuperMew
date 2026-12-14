@@ -1,11 +1,7 @@
 from pathlib import Path
 
 from backend.core.settings import get_settings
-from backend.documents import DocumentCatalog
-from backend.documents.publication import (
-    DocumentPublication,
-    DocumentRetirementOutcome,
-)
+from backend.documents import DocumentCatalog, DocumentPublication, RetirementResult
 from backend.documents.retrieval import DocumentRetrievalScope
 from backend.indexing.document_loader import DocumentLoader
 from backend.providers.runtime import provider_runtime
@@ -35,7 +31,7 @@ document_retrieval_scope = DocumentRetrievalScope(document_catalog)
 
 def delete_document_transactionally(
     filename: str,
-) -> DocumentRetirementOutcome:
+) -> RetirementResult:
     """原子撤销 Catalog scope，并把物理清理留给持久 worker。"""
 
     return document_publication.retire(filename)

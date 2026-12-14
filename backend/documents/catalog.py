@@ -233,20 +233,13 @@ class WorkerReadiness:
 class PublicationResult:
     document: DocumentRecord
     version: DocumentVersionRecord
-    previous_version: DocumentVersionRecord | None
     published: bool
 
 
 @dataclass(frozen=True)
 class RetirementResult:
-    document_id: str | None
-    tenant_id: str
-    knowledge_base_id: str | None
-    canonical_name: str
-    found: bool
-    already_deleted: bool
-    cleanup_versions: tuple[DocumentVersionRecord, ...]
-    retirement_job_id: str | None = None
+    retirement_job_id: str
+    cleanup_version_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -259,7 +252,6 @@ class RetirementJobRecord:
     cleanup_completed: int
     cleanup_version_ids: tuple[str, ...]
     cleanup_jobs: tuple[CleanupJobRecord, ...]
-    error_code: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -432,7 +424,6 @@ class DocumentCatalog:
                 for version_id in row.cleanup_version_ids_json
                 if (row.document_id, version_id) in jobs
             ),
-            error_code=row.error_code,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -521,59 +512,6 @@ class DocumentCatalog:
         )
         db.add(job)
         return job
-
-    @staticmethod
-    def _upsert_retirement_job(
-        db: Session,
-        *,
-        retirement_job_id: str | None,
-        document: Document,
-        cleanup_versions: Iterable[DocumentVersion],
-        publication_fence: int,
-        now: datetime,
-        error_code: str | None = None,
-    ) -> str | None:
-        if retirement_job_id is None:
-            return None
-        job_id = _required_text(retirement_job_id, "retirement_job_id", 64)
-        cleanup_ids = {version.id for version in cleanup_versions}
-        row = (
-            db.query(DocumentRetirementJob)
-            .filter(DocumentRetirementJob.id == job_id)
-            .with_for_update()
-            .first()
-        )
-        if row is None:
-            row = DocumentRetirementJob(
-                id=job_id,
-                document_id=document.id,
-                tenant_id=document.tenant_id,
-                canonical_name=document.canonical_name,
-                publication_fence=publication_fence,
-                cleanup_version_ids_json=sorted(cleanup_ids),
-                error_code=error_code,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(row)
-            return job_id
-        if (
-            row.document_id != document.id
-            or row.tenant_id != document.tenant_id
-            or row.canonical_name != document.canonical_name
-        ):
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "retirement job identity 与文档不一致",
-                status_code=409,
-            )
-        row.publication_fence = max(row.publication_fence, publication_fence)
-        row.cleanup_version_ids_json = sorted(
-            set(row.cleanup_version_ids_json or ()) | cleanup_ids
-        )
-        row.error_code = error_code
-        row.updated_at = now
-        return job_id
 
     @staticmethod
     def _knowledge_base(
@@ -1247,7 +1185,6 @@ class DocumentCatalog:
                     return PublicationResult(
                         document=self._document_records(db, [document])[0],
                         version=self._version_record(version),
-                        previous_version=None,
                         published=False,
                     )
                 now = _database_now(db)
@@ -1353,9 +1290,6 @@ class DocumentCatalog:
                 return PublicationResult(
                     document=self._document_records(db, [document])[0],
                     version=self._version_record(version),
-                    previous_version=(
-                        self._version_record(previous) if previous else None
-                    ),
                     published=True,
                 )
         finally:
@@ -1933,158 +1867,78 @@ class DocumentCatalog:
         tenant_id: str,
         canonical_name: str,
         knowledge_base_id: str | None = None,
-        retirement_job_id: str | None = None,
     ) -> RetirementResult:
         name = _required_text(canonical_name, "canonical_name", 255)
-        db = self._session_factory()
-        try:
-            with db.begin():
-                document = self._document(
-                    db,
-                    tenant_id=tenant_id,
-                    canonical_name=name,
-                    knowledge_base_id=knowledge_base_id,
-                    lock=True,
-                )
-                if not document:
-                    return RetirementResult(
-                        document_id=None,
-                        tenant_id=tenant_id,
-                        knowledge_base_id=knowledge_base_id,
-                        canonical_name=name,
-                        found=False,
-                        already_deleted=False,
-                        cleanup_versions=(),
-                    )
-                self._discard_failure_report(db, document.id)
-                current = self._version_by_pointer(
-                    db, document, document.current_version_id
-                )
-                pending = self._version_by_pointer(
-                    db, document, document.pending_version_id
-                )
-                if document.deleted_at is not None:
-                    now = _database_now(db)
-                    cleanup_rows = (
-                        db.query(DocumentVersion)
-                        .filter(
-                            DocumentVersion.document_id == document.id,
-                            DocumentVersion.status.in_(
-                                {
-                                    DocumentVersionStatus.FAILED,
-                                    DocumentVersionStatus.SUPERSEDED,
-                                }
-                            ),
-                        )
-                        .order_by(DocumentVersion.id)
-                        .all()
-                    )
-                    operation_id = self._upsert_retirement_job(
-                        db,
-                        retirement_job_id=retirement_job_id,
-                        document=document,
-                        cleanup_versions=cleanup_rows,
-                        publication_fence=document.publication_fence,
-                        now=now,
-                    )
-                    return RetirementResult(
+        with self._session_factory() as db, db.begin():
+            document = self._document(
+                db,
+                tenant_id=tenant_id,
+                canonical_name=name,
+                knowledge_base_id=knowledge_base_id,
+                lock=True,
+            )
+            if not document:
+                raise AppError(ErrorCode.NOT_FOUND, "文档不存在", status_code=404)
+            now = _database_now(db)
+            if document.deleted_at is None:
+                cleanup_ids = self._withdraw_document(db, document, now)
+            else:
+                # 重复删除只跟踪同一次撤销尚未完成的任务，不重新排队。
+                cleanup_ids = (
+                    db.query(DocumentRetirementJob.cleanup_version_ids_json)
+                    .filter_by(
                         document_id=document.id,
-                        tenant_id=document.tenant_id,
-                        knowledge_base_id=document.knowledge_base_id,
-                        canonical_name=name,
-                        found=True,
-                        already_deleted=True,
-                        cleanup_versions=tuple(
-                            self._version_record(row) for row in cleanup_rows
-                        ),
-                        retirement_job_id=operation_id,
+                        publication_fence=document.publication_fence,
                     )
-                knowledge_base = self._knowledge_base(
-                    db,
-                    tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
-                    lock=True,
+                    .limit(1)
+                    .one()[0]
                 )
-                now = _database_now(db)
-                if current:
-                    self._supersede_version(
-                        db,
-                        current,
-                        now=now,
-                        cancel_job=False,
-                    )
-                if pending and (not current or pending.id != current.id):
-                    self._supersede_version(
-                        db,
-                        pending,
-                        now=now,
-                        cancel_job=True,
-                    )
-                old_current_id = document.current_version_id
-                old_pending_id = document.pending_version_id
-                old_fence = document.publication_fence
-                current_predicate = (
-                    Document.current_version_id.is_(None)
-                    if old_current_id is None
-                    else Document.current_version_id == old_current_id
-                )
-                pending_predicate = (
-                    Document.pending_version_id.is_(None)
-                    if old_pending_id is None
-                    else Document.pending_version_id == old_pending_id
-                )
-                result = db.execute(
-                    update(Document)
-                    .where(
-                        Document.id == document.id,
-                        Document.publication_fence == old_fence,
-                        current_predicate,
-                        pending_predicate,
-                    )
-                    .values(
-                        current_version_id=None,
-                        pending_version_id=None,
-                        publication_fence=old_fence + 1,
-                        status="deleted",
-                        deleted_at=now,
-                        updated_at=now,
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                if result.rowcount != 1:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "文档删除 CAS 冲突",
-                        status_code=409,
-                        retryable=True,
-                    )
-                self._bump_revision(knowledge_base, now)
-                cleanup_rows = tuple(
-                    {row.id: row for row in (current, pending) if row}.values()
-                )
-                operation_id = self._upsert_retirement_job(
-                    db,
-                    retirement_job_id=retirement_job_id,
-                    document=document,
-                    cleanup_versions=cleanup_rows,
-                    publication_fence=old_fence + 1,
-                    now=now,
-                )
-                db.flush()
-                return RetirementResult(
+            job_id = _new_id("retire")
+            db.add(
+                DocumentRetirementJob(
+                    id=job_id,
                     document_id=document.id,
                     tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
                     canonical_name=name,
-                    found=True,
-                    already_deleted=False,
-                    cleanup_versions=tuple(
-                        self._version_record(row) for row in cleanup_rows
-                    ),
-                    retirement_job_id=operation_id,
+                    publication_fence=document.publication_fence,
+                    cleanup_version_ids_json=cleanup_ids,
+                    created_at=now,
+                    updated_at=now,
                 )
-        finally:
-            db.close()
+            )
+            return RetirementResult(job_id, tuple(cleanup_ids))
+
+    def _withdraw_document(
+        self, db: Session, document: Document, now: datetime
+    ) -> list[str]:
+        knowledge_base = self._knowledge_base(
+            db,
+            tenant_id=document.tenant_id,
+            knowledge_base_id=document.knowledge_base_id,
+            lock=True,
+        )
+        self._discard_failure_report(db, document.id)
+        ids = []
+        for version_id in (document.current_version_id, document.pending_version_id):
+            version = self._version_by_pointer(db, document, version_id)
+            if version:
+                self._supersede_version(
+                    db,
+                    version,
+                    now=now,
+                    cancel_job=version.id == document.pending_version_id,
+                )
+                ids.append(version.id)
+
+        # 目录行在事务开始时已加锁。撤销可见范围和提交清理必须一起生效。
+        document.current_version_id = None
+        document.pending_version_id = None
+        document.publication_fence += 1
+        document.status = "deleted"
+        document.deleted_at = now
+        document.updated_at = now
+        self._bump_revision(knowledge_base, now)
+        return ids
 
     @staticmethod
     def _cleanup_graph(

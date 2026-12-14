@@ -99,9 +99,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(
                 document_id="doc-1",
                 retirement_job_id="retire-1",
-                chunks_deleted=3,
-                cleanup_required=False,
-                cleanup_error_code=None,
+                cleanup_version_ids=(),
             )
 
         with patch.object(
@@ -162,10 +160,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         outcome = SimpleNamespace(
             document_id="doc-1",
             retirement_job_id="retire-1",
-            chunks_deleted=0,
-            cleanup_required=True,
-            cleanup_step="pending",
-            cleanup_error_code="VECTOR_STORE_UNAVAILABLE",
+            cleanup_version_ids=("pending",),
         )
 
         with patch.object(

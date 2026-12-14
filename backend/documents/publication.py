@@ -9,7 +9,6 @@ from datetime import UTC
 from pathlib import Path
 from time import monotonic
 from typing import Any
-from uuid import uuid4
 
 from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import get_settings
@@ -22,6 +21,7 @@ from backend.documents.catalog import (
     IndexJobStatus,
     ManifestEntry,
     PublicationResult,
+    RetirementResult,
     UploadReservation,
     VersionBuild,
 )
@@ -128,16 +128,6 @@ class DocumentPublicationConfig:
             upload_dir=settings.storage.upload_dir,
             max_attempts=settings.worker.max_attempts,
         )
-
-
-@dataclass(frozen=True, slots=True)
-class DocumentRetirementOutcome:
-    document_id: str
-    canonical_name: str
-    chunks_deleted: int
-    cleanup_required: bool = False
-    cleanup_step: str | None = None
-    retirement_job_id: str | None = None
 
 
 def _source_path(upload_dir: Path, object_key: str) -> Path:
@@ -449,15 +439,9 @@ class DocumentPublication:
                 and current is not None
                 and current.id == refreshed.version.id
             ):
-                previous = build.document.current_version
                 return PublicationResult(
                     document=refreshed.document,
                     version=refreshed.version,
-                    previous_version=(
-                        previous
-                        if previous is not None and previous.id != refreshed.version.id
-                        else None
-                    ),
                     published=True,
                 )
             pending = refreshed.document.pending_version
@@ -558,77 +542,22 @@ class DocumentPublication:
             )
         path.unlink(missing_ok=True)
 
-    def retire(
-        self,
-        canonical_name: str,
-    ) -> DocumentRetirementOutcome:
-        retirement_job_id = f"retire_{uuid4().hex}"
-        document = self._find_document(canonical_name)
-        if document is None:
-            raise AppError(
-                ErrorCode.NOT_FOUND,
-                "文档不存在",
-                status_code=404,
-            )
+    def retire(self, canonical_name: str) -> RetirementResult:
         try:
-            result = self.catalog.retire(
+            return self.catalog.retire(
                 tenant_id=self.config.tenant_id,
-                knowledge_base_id=document.knowledge_base_id,
                 canonical_name=canonical_name,
-                retirement_job_id=retirement_job_id,
             )
         except AppError:
             raise
         except Exception as exc:
             raise AppError(
                 ErrorCode.STORAGE_UNAVAILABLE,
-                "文档删除 scope 暂时无法原子持久化，请重试删除",
+                "未能确认文档删除结果，请刷新后重试",
                 status_code=503,
                 retryable=True,
-                safe_details={
-                    "logical_retired": False,
-                    "catalog_scope_revoked": False,
-                },
                 stage="document_catalog",
             ) from exc
-        if not result.found:
-            raise AppError(
-                ErrorCode.NOT_FOUND,
-                "文档不存在",
-                status_code=404,
-            )
-        document = self._find_document(canonical_name)
-        if document is None:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "目录删除结果缺少文档 scope",
-                status_code=409,
-            )
-        return DocumentRetirementOutcome(
-            document_id=document.id,
-            canonical_name=document.canonical_name,
-            chunks_deleted=0,
-            cleanup_required=bool(result.cleanup_versions),
-            cleanup_step=("pending" if result.cleanup_versions else None),
-            retirement_job_id=retirement_job_id,
-        )
-
-    def _find_document(self, canonical_name: str) -> DocumentRecord | None:
-        offset = 0
-        while True:
-            documents = self.catalog.list_documents(
-                tenant_id=self.config.tenant_id,
-                include_deleted=True,
-                limit=1000,
-                offset=offset,
-            )
-            match = next(
-                (item for item in documents if item.canonical_name == canonical_name),
-                None,
-            )
-            if match is not None or len(documents) < 1000:
-                return match
-            offset += len(documents)
 
     def get_job_view(self, job_id: str) -> dict[str, Any]:
         return index_job_view(
@@ -754,7 +683,6 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
 __all__ = [
     "DocumentPublication",
     "DocumentPublicationConfig",
-    "DocumentRetirementOutcome",
     "UPLOAD_STEPS",
     "index_job_view",
 ]

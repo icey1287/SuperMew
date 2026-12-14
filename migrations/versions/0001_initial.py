@@ -440,7 +440,6 @@ def upgrade() -> None:
         sa.Column("publication_fence", sa.BigInteger(), nullable=False),
         sa.Column("cleanup_completed", sa.Integer(), nullable=False),
         sa.Column("cleanup_version_ids_json", sa.JSON(), nullable=False),
-        sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),

@@ -267,9 +267,11 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertTrue(result.published)
         self.assertEqual(second.version.id, result.document.current_version.id)
         self.assertIsNone(result.document.pending_version)
-        self.assertEqual(
-            DocumentVersionStatus.SUPERSEDED, result.previous_version.status
-        )
+        with self.Session() as db:
+            self.assertEqual(
+                DocumentVersionStatus.SUPERSEDED,
+                db.get(DocumentVersion, first.version.id).status,
+            )
         self.catalog.complete_cleanup_job(**self.claim_cleanup(first.version.id))
         job = self.catalog.get_job(job_id=second.job.id, tenant_id="tenant-a")
         self.assertIsNone(job.expected_current_version_id)
@@ -430,9 +432,9 @@ class DocumentCatalogTests(unittest.TestCase):
             knowledge_base_id=self.knowledge_base.id,
             canonical_name="guide.pdf",
         )
-        self.assertTrue(retired.found)
-        self.assertFalse(retired.already_deleted)
-        self.assertEqual(2, len(retired.cleanup_versions))
+        self.assertEqual(
+            {current.version.id, pending.version.id}, set(retired.cleanup_version_ids)
+        )
         self.assertEqual(
             [],
             self.catalog.list_documents(
@@ -458,7 +460,23 @@ class DocumentCatalogTests(unittest.TestCase):
             knowledge_base_id=self.knowledge_base.id,
             canonical_name="guide.pdf",
         )
-        self.assertTrue(repeated.already_deleted)
+        self.assertNotEqual(retired.retirement_job_id, repeated.retirement_job_id)
+        self.assertEqual(retired.cleanup_version_ids, repeated.cleanup_version_ids)
+
+    def test_retire_unknown_or_ambiguous_name_leaves_files_untouched(self):
+        with self.assertRaises(AppError) as missing:
+            self.catalog.retire(tenant_id="tenant-a", canonical_name="missing.pdf")
+        self.assertEqual(ErrorCode.NOT_FOUND, missing.exception.code)
+        self.reserve("guide A")
+        self.knowledge_base = self.catalog.ensure_knowledge_base(
+            tenant_id="tenant-a", owner_id=1, name="second", knowledge_base_id="kb-two"
+        )
+        self.reserve("guide B")
+        with self.assertRaises(AppError) as ambiguous:
+            self.catalog.retire(tenant_id="tenant-a", canonical_name="guide.pdf")
+        self.assertEqual(ErrorCode.CONFLICT, ambiguous.exception.code)
+        self.assertEqual(2, len(self.catalog.list_documents(tenant_id="tenant-a")))
+        self.assertEqual([], self.catalog.list_retirement_jobs(tenant_id="tenant-a"))
 
     def test_repeated_retire_preserves_cleanup_retry_backoff(self):
         current = self.reserve("version-one")
@@ -501,24 +519,22 @@ class DocumentCatalogTests(unittest.TestCase):
             knowledge_base_id=self.knowledge_base.id,
             canonical_name="guide.pdf",
         )
-        stale_cleanup_version = retired.cleanup_versions[0]
+        stale_cleanup_id = retired.cleanup_version_ids[0]
 
         replacement = self.reserve("version-one")
-        self.assertNotEqual(stale_cleanup_version.id, replacement.version.id)
+        self.assertNotEqual(stale_cleanup_id, replacement.version.id)
         self.publish(replacement)
         new_fingerprint = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
 
         self.catalog.schedule_cleanup_retry(
-            **self.claim_cleanup(stale_cleanup_version.id),
+            **self.claim_cleanup(stale_cleanup_id),
             error_code="VECTOR_DELETE_FAILED",
             retry_delay_seconds=0,
         )
         with self.Session() as db:
             self.assertEqual(4, db.query(IndexManifest).count())
 
-        self.catalog.complete_cleanup_job(
-            **self.claim_cleanup(stale_cleanup_version.id)
-        )
+        self.catalog.complete_cleanup_job(**self.claim_cleanup(stale_cleanup_id))
         self.assertEqual(
             new_fingerprint,
             self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
@@ -529,7 +545,7 @@ class DocumentCatalogTests(unittest.TestCase):
         )[0]
         self.assertEqual(replacement.version.id, current.current_version.id)
         with self.Session() as db:
-            old = db.get(DocumentVersion, stale_cleanup_version.id)
+            old = db.get(DocumentVersion, stale_cleanup_id)
             new = db.get(DocumentVersion, replacement.version.id)
             self.assertIsNone(old)
             self.assertIsNone(db.get(IndexJob, first.job.id))
@@ -545,12 +561,11 @@ class DocumentCatalogTests(unittest.TestCase):
         current = self.reserve("published")
         self.publish(current)
         pending = self.reserve("pending")
-        for request_id in ("delete-1", "delete-2"):
+        for _ in range(2):
             self.catalog.retire(
                 tenant_id="tenant-a",
                 knowledge_base_id=self.knowledge_base.id,
                 canonical_name="guide.pdf",
-                retirement_job_id=request_id,
             )
         ids = {current.version.id, pending.version.id}
         for done in (1, 2):
@@ -582,7 +597,6 @@ class DocumentCatalogTests(unittest.TestCase):
                 tenant_id="tenant-a",
                 knowledge_base_id=self.knowledge_base.id,
                 canonical_name=name,
-                retirement_job_id=f"retire-{i}",
             )
 
         queries = []

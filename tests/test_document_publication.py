@@ -117,7 +117,6 @@ class FakeCatalog:
                 self.build.job.status = IndexJobStatus.CANCELLED
                 self.build.document.pending_version = None
             raise self.publish_error
-        previous = SimpleNamespace(id=self.current_id)
         self.current_id = self.build.version.id
         self.build.job.status = IndexJobStatus.COMPLETED
         self.build.document.current_version = self.build.version
@@ -125,7 +124,6 @@ class FakeCatalog:
         return SimpleNamespace(
             document=self.build.document,
             version=self.build.version,
-            previous_version=previous,
             published=True,
         )
 
@@ -228,7 +226,6 @@ def test_publication_stages_exact_artifacts_then_atomically_publishes(tmp_path):
     outcome = publication.run("job-1", execution=EXECUTION)
 
     assert outcome.published is True
-    assert outcome.previous_version.id == "version-v1"
     assert catalog.current_id == "version-v2"
     assert parent.calls[:3] == ["delete", "upsert", "verify"]
     assert writer.write_calls == 1
@@ -665,51 +662,22 @@ def test_submit_removes_new_object_when_catalog_reuses_current(tmp_path):
     assert not path.exists()
 
 
-def test_explicit_retire_requests_immediate_cleanup(tmp_path):
-    version = SimpleNamespace(id="version-v1")
-    document = SimpleNamespace(
-        id="doc-1",
-        tenant_id="default",
-        knowledge_base_id="kb-1",
-        canonical_name="guide.pdf",
-        owner_id=7,
+def test_retire_uses_the_same_transaction_receipt_without_scanning_the_catalog(
+    tmp_path,
+):
+    calls = []
+    receipt = SimpleNamespace(
+        retirement_job_id="retire-1", cleanup_version_ids=("version-v1",)
     )
 
     class RetirementCatalog:
-        def __init__(self) -> None:
-            self.retire_calls: list[dict] = []
-
-        def list_documents(self, **_kwargs):
-            return [document]
-
         def retire(self, **kwargs):
-            self.retire_calls.append(kwargs)
-            return SimpleNamespace(found=True, cleanup_versions=(version,))
+            calls.append(kwargs)
+            return receipt
 
-    catalog = RetirementCatalog()
-    publication = _publication(tmp_path, catalog=catalog)
-
-    outcome = publication.retire("guide.pdf")
-
-    assert outcome.cleanup_required is True
-    assert "cleanup_grace" not in catalog.retire_calls[0]
-    assert catalog.retire_calls[0]["retirement_job_id"] == outcome.retirement_job_id
-
-
-def test_retire_unknown_document_fails_without_creating_catalog_state(tmp_path):
-    class EmptyCatalog:
-        def list_documents(self, **_kwargs):
-            return []
-
-        def retire(self, **_kwargs):
-            raise AssertionError("unknown document must fail before catalog mutation")
-
-    publication = _publication(tmp_path, catalog=EmptyCatalog())
-
-    with pytest.raises(AppError) as raised:
-        publication.retire("missing.pdf")
-
-    assert raised.value.code == ErrorCode.NOT_FOUND
+    publication = _publication(tmp_path, catalog=RetirementCatalog())
+    assert publication.retire("guide.pdf") is receipt
+    assert calls == [{"tenant_id": "default", "canonical_name": "guide.pdf"}]
 
 
 def test_cleanup_uses_exact_document_version_scope(tmp_path):

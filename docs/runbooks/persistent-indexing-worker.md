@@ -90,7 +90,7 @@ API 和索引进程共用同一套模型与索引配置，部署时一起重启�
 ## 清理时序
 
 - 更新成功后立即清理被替换的文件和索引。最终失败或取消时只清理本次临时数据，当前已发布的文件仍可用。已有回答的原文保存在消息里。
-- 主动删除时立即撤销检索范围，并在同一事务中提交清理任务。每清理一项，删除进度的已完成数加一，数据库释放对应的构建记录、清单和清理任务。
+- 主动删除只按当前租户和文件名定位，若同名文件跨多个知识库，操作会被拒绝。目录事务撤销检索范围、提交清理任务，并直接返回本次删除的任务 ID。每清理一项，删除进度的已完成数加一，数据库释放对应的构建记录、清单和清理任务。
 - 刷新页面仍可查询最近一次失败原因。再次上传或删除该文档时清除这条失败记录。被替换的任务清理后，进度接口返回 404，桌面端停止轮询并刷新目录。
 - `oldest_ready_at` 只统计当前可以处理的任务，不包含等待重试的任务。
 
@@ -114,9 +114,9 @@ API 和索引进程共用同一套模型与索引配置，部署时一起重启�
 - `current_step` 保留任务完成或出错时所在的真实步骤，`status` 表示运行、重试或终态。
 - `total_chunks` 是 L3 片段数。`encoded_chunks` 统计本次尝试已算出的向量，`processed_chunks` 只统计 Milvus 返回成功的条数。每个编码小批次和每次写入都会更新计数。最后一批写入确认前，向量阶段最多显示 99%。完成核验并发布后，新版本才可检索。
 - `chunks_per_second` 和 `eta_seconds` 描述剩余的向量计算。跳过首批预热时间，再按后续批次每片段耗时做指数平滑（最新样本占 30%）。等待采样、缩批重试、计算结束或任务停止时，两项均为空。预计时间不含最后的索引核验与发布。
-- `attempts` 和 `max_attempts` 显示任务尝试次数与上限。自动重试时可以查看带 UTC 偏移的 `next_retry_at`。新尝试会重新计算候选进度，`execution_fence` 随领取递增。失败时查看 `message` 和 `error`。已进入 `failed` 或 `dead_letter` 的候选不会复活，修复根因后重新上传会创建新版本。
+- `attempts` 和 `max_attempts` 显示任务尝试次数与上限。自动重试时可以查看带 UTC 偏移的 `next_retry_at`。每次重试单独计算进度，`execution_fence` 随领取递增。失败时查看 `message` 和 `error`。任务进入 `failed` 或 `dead_letter` 后，临时数据会被清理。修复原因后重新上传即可。
 
-cleanup dead-letter 通过受控 CLI 恢复：
+如果清理任务重试耗尽，管理员可用以下命令重新排队。
 
 ```bash
 uv run python -m backend.workers.indexing list-cleanup --status dead_letter
@@ -127,8 +127,8 @@ uv run python -m backend.workers.indexing requeue-cleanup \
   --max-attempts 5
 ```
 
-`requeue-cleanup` 只接受仍为 dead-letter、尚未 cleaned 且不属于 current/pending 的 exact Document Version scope。校验失败会拒绝操作；禁止直接修改数据库状态。
+`requeue-cleanup` 只接受状态为 `dead_letter` 的清理任务，并再次核对目标没有被当前文件或在建文件使用。
 
-## 回退策略
+## 更新失败
 
-候选版本发布失败时，旧的已发布版本仍可检索。先检查任务失败原因，再按上文重试。切换应用版本时，API、索引进程和存储必须配套，详见[部署手册](deployment.md#使用新存储初始化)。
+更新失败后可继续检索当前文件。修复故障后重新上传。切换应用版本时请参阅[部署手册](deployment.md#使用新存储初始化)。

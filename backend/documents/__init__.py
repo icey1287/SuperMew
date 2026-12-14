@@ -23,7 +23,6 @@ from backend.documents.catalog import (
 from backend.documents.publication import (
     DocumentPublication,
     DocumentPublicationConfig,
-    DocumentRetirementOutcome,
 )
 from backend.documents.retrieval import (
     DocumentRetrievalScope,
@@ -40,7 +39,6 @@ __all__ = [
     "DocumentCatalog",
     "DocumentPublication",
     "DocumentPublicationConfig",
-    "DocumentRetirementOutcome",
     "DocumentRecord",
     "DocumentRetrievalScope",
     "DocumentVersionRecord",

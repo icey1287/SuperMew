@@ -115,20 +115,13 @@ def _delete_job_view_sync(retirement_job_id: str) -> dict:
 
 def _delete_job_view(operation: RetirementJobRecord) -> dict:
     jobs = operation.cleanup_jobs
-    operation_failed = bool(operation.error_code)
     ledger_incomplete = len(jobs) != len(operation.cleanup_version_ids)
-    view_failure_code = operation.error_code or (
-        "CLEANUP_JOB_MISSING" if ledger_incomplete else None
-    )
-    completed = not view_failure_code and not jobs
+    completed = not ledger_incomplete and not jobs
     dead_letter_jobs = [
         item for item in jobs if item.status == CleanupJobStatus.DEAD_LETTER
     ]
     dead_letter = bool(dead_letter_jobs)
-    if operation_failed:
-        status = "failed"
-        message = "删除请求保存失败，请重试"
-    elif ledger_incomplete:
+    if ledger_incomplete:
         status = "failed"
         message = "部分清理记录缺失，请检查删除进度"
     elif completed:
@@ -142,11 +135,7 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
         message = "文档已停止检索，正在清理文件和索引"
 
     diagnostic = next(iter(dead_letter_jobs or jobs), None)
-    if operation_failed:
-        current_step = "prepare"
-    elif ledger_incomplete:
-        current_step = "finalize"
-    elif completed:
+    if ledger_incomplete or completed:
         current_step = "finalize"
     elif diagnostic is None:
         current_step = "milvus"
@@ -168,9 +157,6 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
     for index, (key, label) in enumerate(_DELETE_STEPS):
         if completed:
             step_status, percent = "completed", 100
-        elif operation_failed:
-            step_status = "failed" if key == "prepare" else "pending"
-            percent = 100 if key == "prepare" else 0
         elif ledger_incomplete:
             step_status = "failed" if key == "finalize" else "pending"
             percent = 100 if key in {"prepare", "finalize"} else 0
@@ -204,7 +190,9 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
         "total_chunks": operation.cleanup_completed
         + len(operation.cleanup_version_ids),
         "processed_chunks": operation.cleanup_completed,
-        "error": view_failure_code or (diagnostic.error_code if diagnostic else None),
+        "error": "CLEANUP_JOB_MISSING"
+        if ledger_incomplete
+        else (diagnostic.error_code if diagnostic else None),
         "attempts": diagnostic.attempts if diagnostic else 0,
         "max_attempts": diagnostic.max_attempts if diagnostic else 0,
         "execution_fence": diagnostic.execution_fence if diagnostic else 0,
@@ -318,19 +306,12 @@ async def delete_document_async(
         delete_document_transactionally,
         filename,
     )
-    if not outcome.retirement_job_id:
-        raise AppError(
-            ErrorCode.STORAGE_UNAVAILABLE,
-            "删除任务身份未能持久化",
-            status_code=503,
-            retryable=True,
-        )
     return DocumentDeleteStartResponse(
         job_id=outcome.retirement_job_id,
         filename=filename,
         message=(
             f"{filename} 已停止检索，等待清理文件和索引"
-            if outcome.cleanup_required
+            if outcome.cleanup_version_ids
             else f"{filename} 已删除"
         ),
     )

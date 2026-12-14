@@ -898,7 +898,6 @@ class DocumentRetirementJob(Base):
         default=list,
         nullable=False,
     )
-    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

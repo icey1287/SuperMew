@@ -18,7 +18,6 @@ def _operation(
     job_id: str,
     *version_ids: str,
     tenant_id: str | None = None,
-    error_code: str | None = None,
 ):
     return SimpleNamespace(
         id=job_id,
@@ -28,7 +27,6 @@ def _operation(
         publication_fence=3,
         cleanup_completed=0,
         cleanup_version_ids=tuple(version_ids),
-        error_code=error_code,
         created_at=_NOW,
         updated_at=_NOW,
     )

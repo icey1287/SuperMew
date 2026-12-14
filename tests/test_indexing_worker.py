@@ -749,7 +749,6 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-first",
     )
     with catalog_env.Session.begin() as db:
         old_cleanup = (
@@ -765,7 +764,6 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-second",
     )
 
     first_job = catalog_env.catalog.get_retirement_job(
@@ -779,6 +777,10 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
     assert first_job.id != second_job.id
     assert first_job.cleanup_version_ids == (first.version.id,)
     assert second_job.cleanup_version_ids == (second.version.id,)
+    repeated = catalog_env.catalog.retire(
+        tenant_id="tenant-a", canonical_name="guide.pdf"
+    )
+    assert repeated.cleanup_version_ids == second_job.cleanup_version_ids
     with pytest.raises(AppError) as hidden:
         catalog_env.catalog.get_retirement_job(
             job_id=second_job.id,
@@ -822,17 +824,14 @@ def test_atomic_retirement_scope_is_revoked_and_cleanup_is_immediately_claimable
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-immediate",
     )
 
-    assert current.version.id in {version.id for version in retirement.cleanup_versions}
+    assert current.version.id in retirement.cleanup_version_ids
     operation = catalog_env.catalog.get_retirement_job(
-        job_id="retire-immediate",
+        job_id=retirement.retirement_job_id,
         tenant_id="tenant-a",
     )
-    assert set(operation.cleanup_version_ids) == {
-        version.id for version in retirement.cleanup_versions
-    }
+    assert operation.cleanup_version_ids == retirement.cleanup_version_ids
     with catalog_env.Session() as db:
         jobs = (
             db.query(DocumentCleanupJob)
