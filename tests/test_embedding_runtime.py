@@ -80,6 +80,17 @@ class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await runtime.embed_documents(["中文文档"])
                     await runtime.embed_query("中文查询")
+                options = {
+                    "normalize_embeddings": True,
+                    "convert_to_numpy": True,
+                    "show_progress_bar": False,
+                }
+                self.assertEqual(
+                    [(["中文文档"], options)], model.return_value.document_calls
+                )
+                self.assertEqual(
+                    [(["中文查询"], options)], model.return_value.query_calls
+                )
                 model.assert_called_once_with(
                     settings.model,
                     revision=settings.revision,
@@ -113,7 +124,6 @@ class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(ticks, 3)
         self.assertEqual(RecordingModel._vector("A B"), vector)
         self.assertEqual(["A B"], model.query_calls[0][0])
-        self.assertTrue(model.query_calls[0][1]["normalize_embeddings"])
         self.assertNotEqual(threading.get_ident(), factory_threads[0])
         self.assertTrue(runtime.readiness().ready)
         self.assertEqual(3, runtime.readiness().dimension)

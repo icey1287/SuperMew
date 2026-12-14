@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
 import time
 import unicodedata
@@ -10,7 +9,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.settings import EmbeddingSettings
 from backend.providers.core import (
@@ -22,12 +22,13 @@ from backend.providers.core import (
 )
 from backend.providers.loop_bridge import ProviderLoopBridge
 
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 Vector = list[float]
-ModelFactory = Callable[[], Any]
 
 
-def load_embedding_model(settings: EmbeddingSettings) -> Any:
+def load_embedding_model(settings: EmbeddingSettings) -> SentenceTransformer:
     """按进程配置延迟加载，查询和文档共用一份 FP32 权重。"""
     from sentence_transformers import SentenceTransformer
 
@@ -130,7 +131,7 @@ class EmbeddingRuntime:
     def __init__(
         self,
         *,
-        model_factory: ModelFactory,
+        model_factory: Callable[[], SentenceTransformer],
         provider_name: str = "embedding-model",
         provider_executor: ProviderExecutor | None = None,
         policy: ProviderPolicy | None = None,
@@ -205,7 +206,7 @@ class EmbeddingRuntime:
         )
         self._executor_shutdown = False
         self._owner_loop: asyncio.AbstractEventLoop | None = None
-        self._model: Any | None = None
+        self._model: SentenceTransformer | None = None
         self._model_lock: asyncio.Lock | None = None
         self._cache_lock: asyncio.Lock | None = None
         self._encoder_gate: asyncio.Semaphore | None = None
@@ -601,13 +602,20 @@ class EmbeddingRuntime:
             async with gate:
                 model = await self._get_model()
                 self._batches += 1
-                loop = asyncio.get_running_loop()
-                raw = await loop.run_in_executor(
+                encode = (
+                    model.encode_query
+                    if mode is EmbeddingMode.QUERY
+                    else model.encode_document
+                )
+                raw = await asyncio.get_running_loop().run_in_executor(
                     self._executor,
-                    self._encode_sync,
-                    model,
-                    mode,
-                    [item.text for item in batch],
+                    partial(
+                        encode,
+                        [item.text for item in batch],
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        show_progress_bar=False,
+                    ),
                 )
             vectors = self._validate_vectors(raw, expected_count=len(batch))
         except asyncio.CancelledError:
@@ -655,7 +663,7 @@ class EmbeddingRuntime:
         if not item.future.done():
             item.future.cancel()
 
-    async def _get_model(self) -> Any:
+    async def _get_model(self) -> SentenceTransformer:
         if self._model is not None:
             return self._model
         model_lock = self._require_model_lock()
@@ -670,38 +678,6 @@ class EmbeddingRuntime:
                     raise RuntimeError("embedding model factory returned no model")
                 self._model = model
         return self._model
-
-    def _encode_sync(
-        self,
-        model: Any,
-        mode: EmbeddingMode,
-        texts: Sequence[str],
-    ) -> Any:
-        method_name = (
-            "encode_query" if mode is EmbeddingMode.QUERY else "encode_document"
-        )
-        method = getattr(model, method_name, None)
-        if not callable(method):
-            raise RuntimeError(f"embedding model does not implement {method_name}")
-
-        kwargs: dict[str, Any] = {}
-        try:
-            parameters = inspect.signature(method).parameters.values()
-        except (TypeError, ValueError):
-            parameters = ()
-        accepts_kwargs = any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
-        )
-        names = {parameter.name for parameter in parameters}
-        candidates = {
-            "normalize_embeddings": True,
-            "convert_to_numpy": True,
-            "show_progress_bar": False,
-        }
-        for name, value in candidates.items():
-            if accepts_kwargs or name in names:
-                kwargs[name] = value
-        return method(list(texts), **kwargs)
 
     def _validate_vectors(
         self,
