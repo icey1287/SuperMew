@@ -50,6 +50,19 @@ def grader_max_document_character_budget(
     return max(int(effective.rag.grader_max_document_characters), 1)
 
 
+def _source_location(document: Mapping[str, Any]) -> str:
+    kind = str(document.get("file_type") or "").upper()
+    page = str(document.get("page_number") or "")[:40]
+    section = str(document.get("section_id") or "").strip()[:120]
+    if section == f"page:{page}":
+        section = ""
+    if kind == "HTML":
+        return f"章节 {section}" if section else (f"第 {page} 节" if page else "")
+    if kind == "EXCEL":
+        return f"工作表 {section or page}" if section or page else ""
+    return f"Page {page}" if page else ""
+
+
 def _document_parts(
     document: Mapping[str, Any],
     *,
@@ -57,7 +70,8 @@ def _document_parts(
 ) -> tuple[dict[str, Any], str, bool]:
     projected = dict(document)
     source = str(document.get("filename") or "Unknown")[:240]
-    page = str(document.get("page_number") or "N/A")[:40]
+    if location := _source_location(document):
+        source += f" ({location})"
     text = str(document.get("text") or "")
     truncated = False
     if max_document_characters is not None and len(text) > max_document_characters:
@@ -65,7 +79,7 @@ def _document_parts(
         text += _TRUNCATION_MARKER
         projected["text"] = text
         truncated = True
-    rendered = f"{source} (Page {page}):\n{text}"
+    rendered = f"{source}:\n{text}"
     return projected, rendered, truncated
 
 
@@ -88,7 +102,8 @@ def pack_evidence(
     omitted = 0
     truncated = 0
 
-    for document in documents:
+    # 号码是桌面引用列表里的位置。跳过过长的段落时，后续来源仍须指向原文。
+    for citation, document in enumerate(documents, 1):
         if not isinstance(document, Mapping):
             omitted += 1
             continue
@@ -96,7 +111,6 @@ def pack_evidence(
             document,
             max_document_characters=per_document,
         )
-        citation = len(selected) + 1
         rendered = f"[{citation}] {body}"
         required = len(rendered) + (len(_SEPARATOR) if selected else 0)
         if used + required > maximum:
@@ -107,16 +121,14 @@ def pack_evidence(
         truncated += int(was_truncated)
 
     if not selected:
-        first = next(
-            (item for item in documents if isinstance(item, Mapping)),
-            None,
-        )
-        if first is not None:
+        for citation, first in enumerate(documents, 1):
+            if not isinstance(first, Mapping):
+                continue
             projected, body, _ = _document_parts(
                 first,
                 max_document_characters=None,
             )
-            prefix = "[1] "
+            prefix = f"[{citation}] "
             available = max(maximum - len(prefix) - len(_TRUNCATION_MARKER), 1)
             rendered = prefix + body[:available] + _TRUNCATION_MARKER
             projected["text"] = str(first.get("text") or "")[:available]
@@ -124,6 +136,7 @@ def pack_evidence(
             selected.append((projected, rendered[:maximum]))
             omitted = max(len(documents) - 1, 0)
             truncated = 1
+            break
 
     text = _SEPARATOR.join(rendered for _, rendered in selected)
     return EvidencePack(

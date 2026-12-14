@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +7,11 @@ from types import SimpleNamespace
 import pytest
 from jsonschema.exceptions import SchemaError
 from langchain_core.tools import tool
+from langchain.tools import ToolRuntime
+from langchain_core.messages import AIMessage
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.prebuilt import ToolNode
+from langgraph.config import get_stream_writer
 
 from backend.tools.contracts import (
     TOOL_RESULT_V1_SCHEMA,
@@ -199,36 +205,69 @@ def test_binding_builds_request_owned_adapters_and_includes_hidden_tools():
     assert all(item is request_two for item in calls[2:])
 
 
-def test_overrides_and_factory_results_must_match_registered_name():
+async def test_governed_tool_receives_only_the_current_graph_runtime():
+    @tool
+    def lookup(query: str, runtime: ToolRuntime[dict]) -> dict:
+        """Read a value from this graph invocation."""
+        get_stream_writer()({"query": query})
+        runtime.stream_writer({"owner": runtime.context["owner"]})
+        return {"answer": runtime.context["owner"]}
+
+    registry = ToolRegistry()
+    registry.register(
+        _descriptor("lookup"), lambda _: lookup, exposure=ToolExposure.RESIDENT
+    )
+    session = registry.bind(object(), _access("lookup"))
+    (bound,) = session.tools
+    assert set(bound.args) == {"query"}
+    graph = StateGraph(MessagesState, context_schema=dict)
+    graph.add_node("tools", ToolNode([bound]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    compiled = graph.compile()
+
+    async def run(owner):
+        call = {
+            "name": "lookup",
+            "args": {"query": owner, "runtime": "forged"},
+            "id": owner,
+        }
+        parts = [
+            part
+            async for part in compiled.astream(
+                {"messages": [AIMessage(content="", tool_calls=[call])]},
+                context={"owner": owner},
+                stream_mode=["custom", "values"],
+                version="v2",
+            )
+        ]
+        assert [p["data"] for p in parts if p["type"] == "custom"] == [
+            {"query": owner},
+            {"owner": owner},
+        ]
+        response = parts[-1]["data"]["messages"][-1]
+        assert ToolResultV1.model_validate_json(response.content).data == {
+            "answer": owner
+        }
+
+    await asyncio.gather(run("alice"), run("bob"))
+
+
+def test_factory_results_must_match_registered_name():
     registry = ToolRegistry()
     registry.register(_descriptor("sql_query"), _factory("wrong_name"))
-
-    with pytest.raises(ValueError, match="override name mismatch"):
-        registry.bind(
-            object(),
-            _access("sql_query"),
-            overrides={"sql_query": SimpleNamespace(name="wrong_name")},
-        )
-    with pytest.raises(KeyError, match="unregistered"):
-        registry.bind(
-            object(),
-            _access("sql_query"),
-            overrides={"invented": SimpleNamespace(name="invented")},
-        )
 
     session = registry.bind(object(), _access("sql_query"))
     with pytest.raises(ValueError, match="factory name mismatch"):
         _ = session.tools
 
 
-def test_override_with_matching_name_must_still_be_a_base_tool():
+def test_factory_result_with_matching_name_must_still_be_a_base_tool():
     registry = ToolRegistry()
-    registry.register(_descriptor("sql_query"), _factory("sql_query"))
-    session = registry.bind(
-        object(),
-        _access("sql_query"),
-        overrides={"sql_query": SimpleNamespace(name="sql_query")},
+    registry.register(
+        _descriptor("sql_query"), lambda _: SimpleNamespace(name="sql_query")
     )
+    session = registry.bind(object(), _access("sql_query"))
 
     with pytest.raises(TypeError, match="must return BaseTool"):
         _ = session.tools
@@ -361,14 +400,12 @@ def test_descriptor_schema_mutation_cannot_change_the_registry_snapshot():
         lambda _context: echo_result,
         exposure=ToolExposure.RESIDENT,
     )
-    original_hash = registry.catalog_hash
 
     descriptor.output_schema["type"] = "integer"
     exposed = registry.descriptor("echo_result")
     assert exposed is not None
     exposed.output_schema["type"] = "integer"
 
-    assert registry.catalog_hash == original_hash
     assert registry.descriptor("echo_result").output_schema == {"type": "string"}
 
     session = registry.bind(object(), _resident_access("echo_result"))
@@ -381,47 +418,6 @@ def test_descriptor_schema_mutation_cannot_change_the_registry_snapshot():
     assert result.success is True
     assert result.data == "still-valid"
     assert session.describe("echo_result").output_schema == {"type": "string"}
-
-
-def test_catalog_hash_is_stable_across_registration_and_set_order():
-    first = ToolRegistry()
-    second = ToolRegistry()
-    sql_one = _descriptor(
-        "sql_query",
-        required_roles=frozenset(["auditor", "analyst"]),
-        required_secrets=frozenset(["AUDIT_KEY", "DATA_DSN"]),
-    )
-    sql_two = _descriptor(
-        "sql_query",
-        required_roles=frozenset(["analyst", "auditor"]),
-        required_secrets=frozenset(["DATA_DSN", "AUDIT_KEY"]),
-    )
-    web = _descriptor("web_search")
-
-    first.register(sql_one, _factory("sql_query"), exposure="deferred")
-    first.register(web, _factory("web_search"), exposure="resident")
-    second.register(web, _factory("web_search"), exposure="resident")
-    second.register(sql_two, _factory("sql_query"), exposure="deferred")
-
-    assert first.catalog_hash == second.catalog_hash
-    assert len(first.catalog_hash) == 64
-
-
-def test_catalog_hash_cache_is_invalidated_until_registry_freezes():
-    registry = ToolRegistry()
-    registry.register(_descriptor("sql_query"), _factory("sql_query"))
-
-    first_hash = registry.catalog_hash
-    assert registry._catalog_hash == first_hash
-
-    registry.register(_descriptor("web_search"), _factory("web_search"))
-    assert registry._catalog_hash is None
-
-    second_hash = registry.catalog_hash
-    registry.freeze()
-    assert second_hash != first_hash
-    assert registry.catalog_hash == second_hash
-    assert registry._catalog_hash == second_hash
 
 
 def test_duplicate_registration_is_rejected():

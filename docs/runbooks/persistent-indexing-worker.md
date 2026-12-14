@@ -14,16 +14,21 @@
 ./scripts/start.sh
 ```
 
-启动器同时管理 API、indexing worker 与 RAG evaluation worker。任一子进程退出时会终止其余
-进程，避免形成“API 可访问但后台任务无消费者”的半健康状态。需要关闭 API 自动重载时使用：
+启动器同时管理 API 和索引进程。任一子进程退出时会终止另一个进程。以下命令可关闭 API 自动重载。
 
 ```bash
 ./scripts/start.sh --no-reload
 ```
 
-生产环境使用 systemd、Kubernetes 或等价 supervisor 分别管理 API、indexing worker 与 RAG
-evaluation worker；API 与 indexing worker 必须共享持久上传目录。完整流程见
-`docs/runbooks/deployment.md`。
+生产环境分别托管 API 和索引进程，共享上传目录。详见[部署手册](deployment.md)。
+
+## 向量计算与写入
+
+API 和索引进程都使用 [Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的同一份固定版本配置，各自加载 FP32 权重。每条向量 384 维。`MILVUS_COLLECTION` 直接指定写入的集合，默认是 `embeddings_collection_catalog_v1`。首次启动需要下载模型。缓存就绪后可做[离线检查](repository-quality-gates.md)。
+
+- `EMBEDDING_DOCUMENT_BATCH_SIZE=4` 控制一次编码的片段数。写入器默认收集 32 个片段再提交 Milvus。编码批次大于 32 时，一批编码对应一次写入。
+- `EMBEDDING_DOCUMENT_TIMEOUT_SECONDS=120` 单独限制每个编码批次。超时后仅对尚未完成的片段缩批。单个片段仍超时才触发任务重试。
+- `EMBEDDING_TIMEOUT_SECONDS=15` 限制查询向量的等待时间。启动预热使用两种时限中较长的一项。
 
 ## 发布顺序
 
@@ -46,15 +51,9 @@ evaluation worker；API 与 indexing worker 必须共享持久上传目录。完
    uv run python -m backend.workers.indexing
    ```
 
-5. 启动 RAG evaluation worker：
-
-   ```bash
-   uv run python -m backend.workers.evaluation
-   ```
-
-6. 启动 API，生产保持 `INDEX_WORKER_REQUIRED=true`。
-7. 检查 `/health/ready`：`indexing_worker.ready=true`、`fresh_workers>=1`。
-8. 恢复上传入口，提交测试 Document 并确认 Index Job 最终 completed。
+5. 启动 API，生产保持 `INDEX_WORKER_REQUIRED=true`。
+6. 检查 `/health/ready`：`indexing_worker.ready=true`、`fresh_workers>=1`。
+7. 恢复上传入口，提交测试 Document 并确认 Index Job 最终 completed。
 
 ## 必要配置
 
@@ -74,7 +73,7 @@ INDEX_WORKER_READINESS_TTL_SECONDS=45
 
 `INDEX_WORKER_ID` 只是可读前缀；进程入口会追加 host、PID 与随机后缀。两个活跃进程不能共享完整 worker identity。
 
-worker heartbeat 携带当前 Document build fingerprint。API readiness 只统计 fingerprint 匹配的 worker；不匹配的进程不能满足 readiness，也不能领取非 STAGED Index Job。
+API 和索引进程共用同一套模型与索引配置，部署时一起重启。就绪检查统计心跳未过期且状态为 `running` 的进程。
 
 ## 正常停止与恢复验证
 
@@ -90,10 +89,10 @@ worker heartbeat 携带当前 Document build fingerprint。API readiness 只统�
 
 ## 清理时序
 
-- 新 Document Version 原子发布后，previous current 固定在 1 小时后才允许物理清理。这是唯一 grace。
-- 用户主动删除时，Catalog scope 立即撤销，cleanup job 使用数据库当前时间作为 due time，worker 可立即 claim。
-- 失败、取消、dead-letter 与候选覆盖同样立即可 claim。
-- `oldest_ready_at` 只统计当前已经可 claim 的 backlog，不包含发布替换 grace 或 retry wait 内的任务。
+- 更新成功后立即清理被替换的文件和索引。最终失败或取消时只清理本次临时数据，当前已发布的文件仍可用。已有回答的原文保存在消息里。
+- 主动删除只按当前租户和文件名定位，若同名文件跨多个知识库，操作会被拒绝。目录事务撤销检索范围、提交清理任务，并直接返回本次删除的任务 ID。每清理一项，删除进度的已完成数加一，数据库释放对应的构建记录和清理任务。
+- 刷新页面仍可查询最近一次失败原因。再次上传或删除该文档时清除这条失败记录。被替换的任务清理后，进度接口返回 404，桌面端停止轮询并刷新目录。
+- `oldest_ready_at` 只统计当前可以处理的任务，不包含等待重试的任务。
 
 删除 HTTP 响应只表示 scope revoke 与 durable cleanup ledger 已提交。前端必须立即展示“删除中”，并轮询 `/documents/delete/jobs/{job_id}`。状态含义：
 
@@ -110,9 +109,14 @@ worker heartbeat 携带当前 Document build fingerprint。API readiness 只统�
 - `queue_counts`：index 与 cleanup 各状态数量；
 - `oldest_ready_at`：当前可领取 backlog 的最早创建时间。
 
-上传 Index Job 可通过 `/documents/upload/jobs/{job_id}` 查看 attempts、max_attempts、next_retry_at 与 execution_fence。FAILED/DEAD_LETTER 的候选不可复活；修复根因后重新上传会创建新的 Document Version。
+通过 `GET /documents/upload/jobs/{job_id}` 查看任务。
 
-cleanup dead-letter 通过受控 CLI 恢复：
+- `current_step` 保留任务完成或出错时所在的真实步骤，`status` 表示运行、重试或终态。
+- `total_chunks` 是 L3 片段数。`encoded_chunks` 统计本次尝试已算出的向量，`processed_chunks` 只统计 Milvus 返回成功的条数。每个编码小批次和每次写入都会更新计数。最后一批写入确认前，向量阶段最多显示 99%。完成核验并发布后，新版本才可检索。
+- `chunks_per_second` 和 `eta_seconds` 描述剩余的向量计算。跳过首批预热时间，再按后续批次每片段耗时做指数平滑（最新样本占 30%）。等待采样、缩批重试、计算结束或任务停止时，两项均为空。预计时间不含最后的索引核验与发布。
+- `attempts` 和 `max_attempts` 显示任务尝试次数与上限。自动重试时可以查看带 UTC 偏移的 `next_retry_at`。每次重试单独计算进度，`execution_fence` 随领取递增。失败时查看 `message` 和 `error`。任务进入 `failed` 或 `dead_letter` 后，临时数据会被清理。修复原因后重新上传即可。
+
+如果清理任务重试耗尽，管理员可用以下命令重新排队。
 
 ```bash
 uv run python -m backend.workers.indexing list-cleanup --status dead_letter
@@ -123,8 +127,8 @@ uv run python -m backend.workers.indexing requeue-cleanup \
   --max-attempts 5
 ```
 
-`requeue-cleanup` 只接受仍为 dead-letter、尚未 cleaned 且不属于 current/pending 的 exact Document Version scope。校验失败会拒绝操作；禁止直接修改数据库状态。
+`requeue-cleanup` 只接受状态为 `dead_letter` 的清理任务，并再次核对目标没有被当前文件或在建文件使用。
 
-## 回退策略
+## 更新失败
 
-当前 Document Version identity 迁移不可逆。若发布失败，应修复当前版本并向前发布；不得恢复已删除的 Interface、Adapter、Implementation、schema 字段或运行时双读。数据库迁移前必须完成备份，并在隔离环境验证 `upgrade head`。
+更新失败后可继续检索当前文件。修复故障后重新上传。切换应用版本时请参阅[部署手册](deployment.md#使用新存储初始化)。

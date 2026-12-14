@@ -97,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUpdate, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUpdate, onMounted, onUnmounted, ref, watch } from 'vue';
 import WelcomeScreen from './WelcomeScreen.vue';
 import MessageItem from './MessageItem.vue';
 import ChatInput from './ChatInput.vue';
@@ -166,6 +166,9 @@ const scrollToBottom = () => {
   }
 };
 
+let highlightTimer: number | undefined;
+onUnmounted(() => window.clearTimeout(highlightTimer));
+
 const scrollToChunk = async (msgIndex: number, chunkIndex: number) => {
   const msgItem = messageItemRefs.value[msgIndex];
   if (!msgItem) return;
@@ -176,8 +179,10 @@ const scrollToChunk = async (msgIndex: number, chunkIndex: number) => {
   const chunkEl = document.getElementById('chunk-' + msgIndex + '-' + chunkIndex);
   if (chunkEl) {
     chunkEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    window.clearTimeout(highlightTimer);
+    chatContainerRef.value?.querySelector('.highlight-chunk')?.classList.remove('highlight-chunk');
     chunkEl.classList.add('highlight-chunk');
-    window.setTimeout(() => chunkEl.classList.remove('highlight-chunk'), 2000);
+    highlightTimer = window.setTimeout(() => chunkEl.classList.remove('highlight-chunk'), 2000);
   }
 };
 

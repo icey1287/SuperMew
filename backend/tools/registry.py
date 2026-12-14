@@ -9,23 +9,27 @@ exposure and execution authorization from drifting apart as the catalog grows.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from functools import wraps
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 
 from backend.tools.contracts import ToolResultV1, new_tool_failure, new_tool_success
+
+if TYPE_CHECKING:
+    from backend.runs.request_context import RunRequestContext
 
 
 _TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
@@ -178,29 +182,6 @@ class ToolDescriptor:
                 "observability_metadata_keys contains an invalid identifier"
             )
 
-    def catalog_record(self, *, exposure: ToolExposure) -> dict[str, Any]:
-        """Return a canonical JSON-compatible catalog representation."""
-
-        return {
-            "name": self.name,
-            "description": self.description,
-            "group": self.group,
-            "version": self.version,
-            "input_schema": deepcopy(dict(self.input_schema)),
-            "output_schema": deepcopy(dict(self.output_schema)),
-            "timeout": self.timeout,
-            "max_concurrency": self.max_concurrency,
-            "idempotent": self.idempotent,
-            "required_roles": sorted(self.required_roles),
-            "required_secrets": sorted(self.required_secrets),
-            "requires_approval": self.requires_approval,
-            "network_policy": self.network_policy,
-            "resource_scope": self.resource_scope,
-            "result_size_limit": self.result_size_limit,
-            "observability_metadata_keys": sorted(self.observability_metadata_keys),
-            "exposure": exposure.value,
-        }
-
 
 @dataclass(frozen=True)
 class ToolAccess:
@@ -247,7 +228,7 @@ class ToolAccess:
             )
 
 
-ToolFactory = Callable[[object], BaseTool]
+ToolFactory = Callable[["RunRequestContext"], BaseTool]
 
 
 def _descriptor_copy(descriptor: ToolDescriptor) -> ToolDescriptor:
@@ -265,13 +246,8 @@ class _RegisteredTool:
     descriptor: ToolDescriptor
     factory: ToolFactory
     exposure: ToolExposure
-    executor: ThreadPoolExecutor = field(compare=False, repr=False)
+    executor: ContextThreadPoolExecutor = field(compare=False, repr=False)
     gate: threading.BoundedSemaphore = field(compare=False, repr=False)
-
-
-def _adapter_name(adapter: object) -> str | None:
-    name = getattr(adapter, "name", None)
-    return name if isinstance(name, str) else None
 
 
 def _search_score(descriptor: ToolDescriptor, query: str) -> int:
@@ -358,10 +334,10 @@ def _exception_failure_text(
 
 def _validate_result(
     descriptor: ToolDescriptor,
-    result: Any,
+    result: object,
     *,
     duration_ms: int,
-) -> Any:
+) -> str:
     if isinstance(result, ToolResultV1):
         payload = result.model_dump(mode="json")
         try:
@@ -463,7 +439,7 @@ def _govern_base_tool(
 ) -> BaseTool:
     descriptor = registration.descriptor
 
-    def invoke(**kwargs):
+    def invoke(**kwargs: object) -> str:
         started = time.monotonic()
         if not registration.gate.acquire(timeout=descriptor.timeout):
             return _failure_text(
@@ -501,7 +477,7 @@ def _govern_base_tool(
         duration_ms = int((time.monotonic() - started) * 1000)
         return _validate_result(descriptor, result, duration_ms=duration_ms)
 
-    async def ainvoke(**kwargs):
+    async def ainvoke(**kwargs: object) -> str:
         loop = asyncio.get_running_loop()
         started = loop.time()
         acquired = False
@@ -576,6 +552,12 @@ def _govern_base_tool(
         duration_ms = int((loop.time() - started) * 1000)
         return _validate_result(descriptor, result, duration_ms=duration_ms)
 
+    # ToolNode 通过原函数签名识别 ToolRuntime。对模型仍只暴露注册的 JSON Schema。
+    if isinstance(adapter, StructuredTool):
+        source = adapter.func or adapter.coroutine
+        if source is not None:
+            invoke = wraps(source)(invoke)
+            ainvoke = wraps(source)(ainvoke)
     return StructuredTool.from_function(
         func=invoke,
         coroutine=ainvoke,
@@ -623,7 +605,6 @@ class ToolRegistry:
         self._registrations: dict[str, _RegisteredTool] = {}
         self._lock = threading.RLock()
         self._frozen = False
-        self._catalog_hash: str | None = None
 
     @property
     def is_frozen(self) -> bool:
@@ -656,13 +637,12 @@ class ToolRegistry:
                 descriptor=internal_descriptor,
                 factory=factory,
                 exposure=normalized_exposure,
-                executor=ThreadPoolExecutor(
+                executor=ContextThreadPoolExecutor(
                     max_workers=internal_descriptor.max_concurrency,
                     thread_name_prefix=f"tool-{internal_descriptor.name}",
                 ),
                 gate=threading.BoundedSemaphore(internal_descriptor.max_concurrency),
             )
-            self._catalog_hash = None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -730,61 +710,20 @@ class ToolRegistry:
 
     def bind(
         self,
-        request_context: object,
+        request_context: RunRequestContext,
         access: ToolAccess,
-        *,
-        overrides: Mapping[str, object] | None = None,
     ) -> ToolSession:
         with self._lock:
             self._frozen = True
-            override_map = dict(overrides or {})
-            for name, adapter in override_map.items():
-                if name not in self._registrations:
-                    raise KeyError(f"override references an unregistered tool: {name}")
-                actual_name = _adapter_name(adapter)
-                if actual_name != name:
-                    raise ValueError(
-                        f"tool override name mismatch: expected {name!r}, "
-                        f"got {actual_name!r}"
-                    )
-
             registrations = {
                 name: registration
                 for name, registration in self._registrations.items()
                 if self.authorize(name, access)
             }
-            authorized_overrides = {
-                name: adapter
-                for name, adapter in override_map.items()
-                if name in registrations
-            }
         return ToolSession(
             request_context=request_context,
             registrations=registrations,
-            overrides=authorized_overrides,
         )
-
-    @property
-    def catalog_hash(self) -> str:
-        with self._lock:
-            if self._catalog_hash is not None:
-                return self._catalog_hash
-            records = [
-                registration.descriptor.catalog_record(exposure=registration.exposure)
-                for registration in sorted(
-                    self._registrations.values(),
-                    key=lambda item: item.descriptor.name,
-                )
-            ]
-            encoded = json.dumps(
-                records,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
-            self._catalog_hash = hashlib.sha256(encoded).hexdigest()
-            return self._catalog_hash
 
 
 class ToolSession:
@@ -793,14 +732,12 @@ class ToolSession:
     def __init__(
         self,
         *,
-        request_context: object,
+        request_context: RunRequestContext,
         registrations: Mapping[str, _RegisteredTool],
-        overrides: Mapping[str, object],
     ) -> None:
         self._request_context = request_context
         self._registrations = dict(registrations)
-        self._overrides = dict(overrides)
-        self._adapters: dict[str, object] = {}
+        self._adapters: dict[str, BaseTool] = {}
         self._lock = threading.RLock()
         self._authorized_names = frozenset(self._registrations)
         self._skill_scope = self._authorized_names
@@ -827,7 +764,7 @@ class ToolSession:
             return frozenset(self._executable_names)
 
     @property
-    def tools(self) -> tuple[object, ...]:
+    def tools(self) -> tuple[BaseTool, ...]:
         """Return every authorized Adapter for graph compilation.
 
         Deferred Adapters are intentionally included.  Model schema filtering
@@ -837,7 +774,7 @@ class ToolSession:
         with self._lock:
             return tuple(self._adapter(name) for name in sorted(self._authorized_names))
 
-    def _adapter(self, name: str) -> object:
+    def _adapter(self, name: str) -> BaseTool:
         with self._lock:
             if name not in self._authorized_names:
                 raise PermissionError(
@@ -847,22 +784,18 @@ class ToolSession:
             if cached is not None:
                 return cached
 
-            if name in self._overrides:
-                adapter = self._overrides[name]
-            else:
-                adapter = self._registrations[name].factory(self._request_context)
-            actual_name = _adapter_name(adapter)
-            if actual_name != name:
-                raise ValueError(
-                    f"tool factory name mismatch: expected {name!r}, "
-                    f"got {actual_name!r}"
-                )
+            registration = self._registrations[name]
+            adapter = registration.factory(self._request_context)
             if not isinstance(adapter, BaseTool):
                 raise TypeError(
                     f"tool factory must return BaseTool for {name!r}, "
                     f"got {type(adapter).__name__}"
                 )
-            adapter = _govern_base_tool(adapter, self._registrations[name])
+            if adapter.name != name:
+                raise ValueError(
+                    f"tool factory name mismatch: expected {name!r}, got {adapter.name!r}"
+                )
+            adapter = _govern_base_tool(adapter, registration)
             self._adapters[name] = adapter
             return adapter
 
@@ -872,7 +805,7 @@ class ToolSession:
         with self._lock:
             return name in self._executable_names
 
-    def resolve(self, name: str) -> object:
+    def resolve(self, name: str) -> BaseTool:
         if not self.is_allowed(name):
             raise PermissionError(f"tool is not executable in this session: {name}")
         return self._adapter(name)

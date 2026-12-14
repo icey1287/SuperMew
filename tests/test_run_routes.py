@@ -6,10 +6,20 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import backend.api.routes.runs as routes
+from backend.tools.catalog import build_default_tool_registry
 from backend.core.errors import install_exception_handlers
 from backend.events.contracts import new_run_event
 from backend.infra.auth import get_current_user
 from backend.runs.repository import RunRecord, RunReservation
+
+
+@pytest.fixture(autouse=True)
+def capability_runtime(monkeypatch):
+    monkeypatch.setattr(
+        routes,
+        "capability_control_service",
+        SimpleNamespace(tools=build_default_tool_registry()),
+    )
 
 
 def _run_record(
@@ -22,14 +32,11 @@ def _run_record(
         thread_id=thread_id,
         status="queued",
         idempotency_key="request-1",
-        request_hash="request-hash",
         multitask_strategy="reject",
         fencing_token=1,
         user_message_id=10,
         assistant_message_id=11,
         supersedes_run_id=None,
-        model_name="test-model",
-        model_catalog_hash="a" * 64,
         on_disconnect="continue",
         owner_worker_id=None,
         lease_expires_at=None,
@@ -39,7 +46,6 @@ def _run_record(
         error_code=None,
         skill_name=None,
         skill_version=None,
-        skill_content_hash=None,
         skill_activation_source=None,
         input_tokens=0,
         output_tokens=0,
@@ -281,11 +287,9 @@ def test_canonical_run_route_does_not_implicitly_create_thread() -> None:
     with session_factory.begin() as db:
         db.add(User(username="alice", password_hash="hash", role="user"))
     app, _ = _app()
-    from tests.support import static_model_control
 
     real_service = RunService(
         RunRepository(session_factory),
-        model_control=static_model_control,
     )
     spawn_once = AsyncMock()
     try:

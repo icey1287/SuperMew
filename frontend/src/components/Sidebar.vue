@@ -65,32 +65,12 @@
       <button
         v-if="authStore.isAdmin"
         type="button"
-        :class="['nav-btn', { active: chatStore.activeNav === 'models' }]"
-        aria-label="模型中心"
-        @click="onModels"
-      >
-        <i class="fa-solid fa-microchip"></i>
-        <span>模型中心</span>
-      </button>
-      <button
-        v-if="authStore.isAdmin"
-        type="button"
         :class="['nav-btn', { active: chatStore.activeNav === 'capabilities-admin' }]"
         aria-label="Skill 与 Tool 管理"
         @click="onCapabilitiesAdmin"
       >
         <i class="fa-solid fa-puzzle-piece"></i>
         <span>Skill / Tool</span>
-      </button>
-      <button
-        v-if="authStore.isAdmin"
-        type="button"
-        :class="['nav-btn', { active: chatStore.activeNav === 'evaluations' }]"
-        aria-label="RAG 评估"
-        @click="onEvaluations"
-      >
-        <i class="fa-solid fa-flask-vial"></i>
-        <span>RAG 评估</span>
       </button>
     </nav>
 
@@ -251,15 +231,6 @@ const onSettings = () => {
   threadStore.showHistorySidebar = false;
 };
 
-const onModels = () => {
-  if (!authStore.isAdmin) {
-    alert('仅管理员可访问模型中心');
-    return;
-  }
-  chatStore.activeNav = 'models';
-  threadStore.showHistorySidebar = false;
-};
-
 const onCapabilitiesAdmin = () => {
   if (!authStore.isAdmin) {
     alert('仅管理员可访问 Skill 与 Tool 管理');
@@ -267,15 +238,6 @@ const onCapabilitiesAdmin = () => {
   }
   capabilityStore.closeCenter();
   chatStore.activeNav = 'capabilities-admin';
-  threadStore.showHistorySidebar = false;
-};
-
-const onEvaluations = () => {
-  if (!authStore.isAdmin) {
-    alert('仅管理员可访问 RAG 评估');
-    return;
-  }
-  chatStore.activeNav = 'evaluations';
   threadStore.showHistorySidebar = false;
 };
 

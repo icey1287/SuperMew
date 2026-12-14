@@ -60,17 +60,14 @@
           检索模式：{{ msg.ragTrace.retrieval_mode }}
         </div>
         <div v-if="msg.ragTrace.retrieval_target_count !== undefined" class="trace-line">
-          检索目标：{{ msg.ragTrace.retrieval_target_count }} 个 （必需
-          {{ msg.ragTrace.retrieval_required_target_count ?? 0 }}，可选
-          {{ msg.ragTrace.retrieval_optional_target_count ?? 0 }}，缺失
-          {{ msg.ragTrace.retrieval_optional_missing_count ?? 0 }}）
+          检索目标 {{ msg.ragTrace.retrieval_target_count }} 个
         </div>
         <div
           v-for="target in msg.ragTrace.retrieval_target_results || []"
           :key="target.collection_name"
           class="trace-line"
         >
-          {{ target.collection_name }} · {{ target.mode }} · {{ target.hit_count }} 条
+          {{ target.collection_name }} · {{ target.hit_count }} 条
         </div>
         <div
           v-if="msg.ragTrace.candidate_k !== null && msg.ragTrace.candidate_k !== undefined"
@@ -156,9 +153,6 @@
           <span v-if="msg.ragTrace.rerank_attempts">
             （尝试 {{ msg.ragTrace.rerank_attempts }} 次）
           </span>
-        </div>
-        <div v-if="msg.ragTrace.retrieval_degraded_code" class="trace-line">
-          检索降级：{{ msg.ragTrace.retrieval_degraded_code }}
         </div>
         <div
           v-if="msg.ragTrace.coverage_gap_codes && msg.ragTrace.coverage_gap_codes.length"
@@ -248,82 +242,26 @@
               <div v-if="st.retrieval_mode" class="trace-line">
                 检索模式：{{ st.retrieval_mode }}
               </div>
-              <div v-if="st.route" class="trace-line">评分决策：{{ st.route }}</div>
-              <div
-                v-if="st.retrieved_chunks && st.retrieved_chunks.length"
-                class="sub-trace-chunks"
-              >
-                检索到 {{ st.retrieved_chunks.length }} 个片段
+              <div v-if="st.route" class="trace-line">
+                评分决策：{{ st.route }}
+                <span v-if="st.evidence_confidence != null">
+                  · 置信度 {{ st.evidence_confidence.toFixed(2) }}
+                </span>
               </div>
+              <details v-if="st.retrieved_chunks?.length" class="sub-trace-chunks">
+                <summary>检索到 {{ st.retrieved_chunks.length }} 个片段</summary>
+                <TraceChunks :chunks="st.retrieved_chunks" />
+              </details>
             </div>
           </details>
         </div>
 
-        <div
-          v-if="
-            msg.ragTrace.initial_retrieved_chunks && msg.ragTrace.initial_retrieved_chunks.length
-          "
-          class="sources"
-        >
-          <div class="sources-title">初次检索结果</div>
-          <ul class="sources-list">
-            <li
-              v-for="(chunk, sIndex) in msg.ragTrace.initial_retrieved_chunks"
-              :key="sIndex"
-              class="source-item"
-            >
-              <div class="source-title-line">
-                <span class="source-file">{{ chunk.filename }}</span>
-                <span v-if="chunk.page_number" class="source-page"
-                  >（第 {{ chunk.page_number }} 页）</span
-                >
-              </div>
-              <div class="source-meta-line">
-                <span class="source-page">RRF名次：#{{ chunk.rrf_rank || sIndex + 1 }}</span>
-                <span
-                  v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined"
-                  class="source-page"
-                >
-                  Rerank分数：{{ Number(chunk.rerank_score).toFixed(4) }}
-                </span>
-              </div>
-              <div v-if="chunk.text" class="source-excerpt">{{ chunk.text }}</div>
-            </li>
-          </ul>
-        </div>
-
-        <div
-          v-if="
-            msg.ragTrace.rewrite_retrieved_chunks && msg.ragTrace.rewrite_retrieved_chunks.length
-          "
-          class="sources"
-        >
-          <div class="sources-title">重写后检索结果</div>
-          <ul class="sources-list">
-            <li
-              v-for="(chunk, sIndex) in msg.ragTrace.rewrite_retrieved_chunks"
-              :key="sIndex"
-              class="source-item"
-            >
-              <div class="source-title-line">
-                <span class="source-file">{{ chunk.filename }}</span>
-                <span v-if="chunk.page_number" class="source-page"
-                  >（第 {{ chunk.page_number }} 页）</span
-                >
-              </div>
-              <div class="source-meta-line">
-                <span class="source-page">RRF名次：#{{ chunk.rrf_rank || sIndex + 1 }}</span>
-                <span
-                  v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined"
-                  class="source-page"
-                >
-                  Rerank分数：{{ Number(chunk.rerank_score).toFixed(4) }}
-                </span>
-              </div>
-              <div v-if="chunk.text" class="source-excerpt">{{ chunk.text }}</div>
-            </li>
-          </ul>
-        </div>
+        <TraceChunks title="初次检索结果" :chunks="msg.ragTrace.initial_retrieved_chunks" />
+        <TraceChunks
+          title="补充条件后的检索结果"
+          :chunks="msg.ragTrace.hitl_targeted_retrieved_chunks"
+        />
+        <TraceChunks title="重写后检索结果" :chunks="msg.ragTrace.rewrite_retrieved_chunks" />
       </div>
     </details>
   </div>
@@ -331,6 +269,7 @@
 
 <script setup lang="ts">
 import type { Message, RagTrace } from '@/types/chat';
+import TraceChunks from './TraceChunks.vue';
 
 defineProps<{
   msg: Message;
@@ -341,9 +280,6 @@ const formatCandidateKLabel = (trace: RagTrace) => {
     return '';
   }
   const k = trace.candidate_k;
-  if (trace.candidate_k_config_error) {
-    return `Milvus 候选池：${k}（${trace.candidate_k_config_error}，已回退倍数计算）`;
-  }
   if (trace.candidate_k_source === 'env') {
     return `Milvus 候选池：${k}（环境变量 RETRIEVAL_CANDIDATE_K）`;
   }

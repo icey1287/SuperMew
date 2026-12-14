@@ -24,6 +24,13 @@ class ProviderLoopBridgeTests(unittest.TestCase):
         self.assertNotEqual(threading.get_ident(), first[1])
         self.assertEqual(self.bridge.thread_ident, first[1])
 
+    def test_provider_timeout_is_not_mistaken_for_a_poll_timeout(self):
+        async def fail():
+            raise TimeoutError("provider timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "provider timed out"):
+            self.bridge.call_sync(fail, deadline=time.monotonic() + 0.3)
+
     def test_sync_deadline_cancels_the_concurrent_future(self):
         cleaned_up = threading.Event()
 
@@ -140,6 +147,27 @@ class ProviderLoopBridgeAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(called)
         self.assertFalse(self.bridge.running)
+
+    async def test_shutdown_lets_cancelled_work_finish_async_cleanup(self):
+        started = threading.Event()
+        released = threading.Event()
+
+        async def work():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                released.set()
+
+        task = asyncio.create_task(self.bridge.call_async(work))
+        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+        await asyncio.to_thread(self.bridge.close)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertTrue(released.is_set())
+        self.assertTrue(self.bridge.closed)
 
     async def test_cancelling_async_caller_cancels_bridge_work(self):
         cleaned_up = threading.Event()

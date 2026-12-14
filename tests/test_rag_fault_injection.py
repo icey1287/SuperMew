@@ -1,67 +1,39 @@
 import unittest
 from unittest.mock import patch
 
-from backend.providers import ProviderCode, ProviderError, ProviderExecutor
-from test_rag_latency_guards import load_utils
+import httpx
+from backend.providers import (
+    ProviderCode,
+    ProviderError,
+    ProviderExecutor,
+    ProviderPolicy,
+    HttpxRerankerAdapter,
+)
+from backend.providers.runtime import ProviderRuntime
+from test_rag_latency_guards import FakeMilvusStore, load_utils
 
 
 class _BrokenEmbedding:
     def __init__(self):
         self.calls = 0
 
-    def get_embeddings(self, texts):
+    def embed_query(self, text, **kwargs):
         self.calls += 1
         raise ConnectionError("secret embedding endpoint and token")
 
 
 class _HealthyEmbedding:
-    def get_embeddings(self, texts):
-        return [[0.1, 0.2]]
+    def embed_query(self, text, **kwargs):
+        return [0.1, 0.2]
 
 
-class _NeverCalledStore:
+class _NeverCalledStore(FakeMilvusStore):
     def __init__(self):
         self.calls = 0
 
     def hybrid_retrieve(self, **kwargs):
         self.calls += 1
         return []
-
-
-class _RerankStageStub:
-    def __init__(
-        self,
-        *,
-        enabled=True,
-        error_code=None,
-        retryable=None,
-        attempts=0,
-    ):
-        self.enabled = enabled
-        self.error_code = error_code
-        self.retryable = retryable
-        self.attempts = attempts
-
-    def run(self, query, docs, top_k, **kwargs):
-        del query, kwargs
-        ranked = [{**doc, "rrf_rank": index} for index, doc in enumerate(docs, 1)]
-        selected = ranked[:top_k]
-        return selected, {
-            "rerank_enabled": self.enabled,
-            "rerank_applied": False,
-            "rerank_model": "rerank-model" if self.enabled else None,
-            "rerank_error_code": self.error_code,
-            "rerank_retryable": self.retryable,
-            "rerank_attempts": self.attempts,
-            "rerank_fallback_applied": self.error_code is not None,
-            "rerank_timeout_seconds": 5.0 if self.enabled else 0.0,
-            "rerank_min_score": 0.5,
-            "rerank_threshold_applied": False,
-            "rerank_skip_reason": None if self.enabled else "disabled",
-            "candidate_count": len(ranked),
-            "post_rerank_count": len(selected),
-            "post_threshold_count": len(selected),
-        }
 
 
 class RagFaultInjectionTests(unittest.TestCase):
@@ -76,6 +48,22 @@ class RagFaultInjectionTests(unittest.TestCase):
         utils, _ = load_utils(defaults)
         utils._provider_executor = ProviderExecutor(sleeper=lambda _: None)
         return utils
+
+    def _use_reranker(self, utils, handler):
+        runtime = ProviderRuntime(
+            settings=utils.provider_runtime.settings,
+            reranker_factory=lambda settings: HttpxRerankerAdapter(
+                settings,
+                transport=httpx.MockTransport(handler),
+                policy=ProviderPolicy(max_attempts=2, initial_backoff_seconds=0),
+            ),
+        )
+        self.addCleanup(runtime.close_sync)
+        utils.provider_runtime = runtime
+
+    @staticmethod
+    def _timeout(request):
+        raise httpx.ReadTimeout("upstream timed out", request=request)
 
     def test_embedding_failure_is_typed_and_never_becomes_empty_retrieval(self):
         utils = self._utils()
@@ -93,21 +81,16 @@ class RagFaultInjectionTests(unittest.TestCase):
         self.assertNotIn("secret", raised.exception.message)
         self.assertNotIn("secret", str(raised.exception.safe_details))
 
-    def test_vector_failure_does_not_trigger_dense_fallback_or_no_knowledge(self):
+    def test_vector_failure_is_not_reported_as_no_knowledge(self):
         utils = self._utils()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def __init__(self):
                 self.hybrid_calls = 0
-                self.dense_calls = 0
 
             def hybrid_retrieve(self, **kwargs):
                 self.hybrid_calls += 1
                 raise ConnectionError("secret milvus address")
-
-            def dense_retrieve(self, **kwargs):
-                self.dense_calls += 1
-                return []
 
         store = Store()
         utils._embedding_service = _HealthyEmbedding()
@@ -118,12 +101,11 @@ class RagFaultInjectionTests(unittest.TestCase):
 
         self.assertEqual(ProviderCode.VECTOR_STORE_UNAVAILABLE, raised.exception.code)
         self.assertEqual(2, store.hybrid_calls)
-        self.assertEqual(0, store.dense_calls)
 
     def test_malformed_vector_response_is_typed_provider_failure(self):
         utils = self._utils()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return None
 
@@ -138,12 +120,9 @@ class RagFaultInjectionTests(unittest.TestCase):
     def test_healthy_empty_vector_result_is_the_only_empty_retrieval_outcome(self):
         utils = self._utils()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return []
-
-            def dense_retrieve(self, **kwargs):
-                raise AssertionError("dense fallback is not expected")
 
         utils._embedding_service = _HealthyEmbedding()
         utils._milvus_manager = Store()
@@ -165,12 +144,10 @@ class RagFaultInjectionTests(unittest.TestCase):
             {"text": "second", "chunk_id": "c2", "score": 0.8},
         ]
 
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_TIMEOUT",
-            retryable=True,
-            attempts=2,
+        self._use_reranker(utils, self._timeout)
+        reranked, meta = utils.rerank_documents(
+            "query", docs, 2, runtime=utils.provider_runtime
         )
-        reranked, meta = utils._rerank_documents("query", docs, 2)
 
         self.assertEqual(["c1", "c2"], [item["chunk_id"] for item in reranked])
         self.assertEqual("RERANK_TIMEOUT", meta["rerank_error_code"])
@@ -188,15 +165,14 @@ class RagFaultInjectionTests(unittest.TestCase):
             RERANK_BINDING_HOST="https://rerank.example.test",
             RERANK_API_KEY="top-secret-key",
         )
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_UNAVAILABLE",
-            retryable=True,
-            attempts=2,
+        self._use_reranker(
+            utils, lambda _: httpx.Response(503, text="raw-secret-upstream-body")
         )
-        _, meta = utils._rerank_documents(
+        _, meta = utils.rerank_documents(
             "query",
             [{"text": "doc", "chunk_id": "c1", "score": 0.9}],
             1,
+            runtime=utils.provider_runtime,
         )
 
         self.assertEqual("RERANK_UNAVAILABLE", meta["rerank_error_code"])
@@ -211,15 +187,13 @@ class RagFaultInjectionTests(unittest.TestCase):
         )
         utils._embedding_service = _HealthyEmbedding()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_INVALID_RESPONSE",
-            retryable=False,
-            attempts=1,
+        self._use_reranker(
+            utils, lambda _: httpx.Response(200, json={"results": [{"index": 0}]})
         )
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
@@ -237,16 +211,12 @@ class RagFaultInjectionTests(unittest.TestCase):
         )
         utils._embedding_service = _HealthyEmbedding()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_TIMEOUT",
-            retryable=True,
-            attempts=2,
-        )
+        self._use_reranker(utils, self._timeout)
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual(1, len(result["docs"]))
@@ -258,19 +228,18 @@ class RagFaultInjectionTests(unittest.TestCase):
         utils = self._utils(RERANK_MIN_SCORE="0.5")
         utils._embedding_service = _HealthyEmbedding()
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(enabled=False)
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual(1, len(result["docs"]))
         self.assertFalse(result["meta"]["retrieval_empty"])
         self.assertFalse(result["meta"]["rerank_threshold_applied"])
 
-    def test_dense_fallback_reuses_the_same_vector_stage_deadline(self):
+    def test_hybrid_retry_reuses_the_same_vector_stage_deadline(self):
         utils = self._utils()
 
         class Clock:
@@ -283,15 +252,14 @@ class RagFaultInjectionTests(unittest.TestCase):
                 self.now += seconds
 
         clock = Clock()
-        dense_timeouts = []
+        timeouts = []
 
-        class Store:
+        class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
-                clock.now = 9.0
-                raise utils.HybridRetrievalUnsupported()
-
-            def dense_retrieve(self, **kwargs):
-                dense_timeouts.append(kwargs["timeout"])
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) == 1:
+                    clock.now = 9.0
+                    raise ConnectionError("retry on the same budget")
                 return []
 
         utils._embedding_service = _HealthyEmbedding()
@@ -305,8 +273,8 @@ class RagFaultInjectionTests(unittest.TestCase):
             result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual([], result["docs"])
-        self.assertEqual(1, len(dense_timeouts))
-        self.assertLessEqual(dense_timeouts[0], 1.0)
+        self.assertEqual(2, len(timeouts))
+        self.assertLessEqual(timeouts[1], 1.0)
 
 
 if __name__ == "__main__":

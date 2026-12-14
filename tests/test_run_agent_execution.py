@@ -1,13 +1,16 @@
 import asyncio
 import sys
 import unittest
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
+from langchain_core.messages import AIMessage
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
+from backend.agent.factory import AgentRuntimeFactory
 from backend.agent.runtime import (
     AgentRuntimeEvent,
     AgentRuntimeResult,
@@ -23,21 +26,22 @@ from backend.rag.checkpoint_runner import (
 )
 from backend.runs.agent_executor import RunAgentExecutor, _MessageDeltaBatcher
 from backend.runs.cancellation import CancellationRegistry, RunExecutionManager
+from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
-from tests.support import static_model_control
 from backend.runs.state import MultitaskStrategy
-from backend.skills import ActivatedSkill, SkillPin
+from backend.skills import ActivatedSkill
+from backend.tools.catalog import build_default_tool_registry
 from backend.guardrails import RunToolApprovalGrant
+from test_agent_runtime import ScriptedChatModel
 from test_native_checkpoint_hitl import NativeCheckpointGraphTests
+from test_rag_short_circuit import FakeStructuredModel
 
 
 class FakeRuntime:
-    def __init__(self, factory, request_context, trace_queue=None):
+    def __init__(self, factory):
         self.factory = factory
-        self.request_context = request_context
-        self.trace_queue = trace_queue
 
     async def astream(self, request):
         self.factory.requests.append(request)
@@ -50,72 +54,80 @@ class FakeRuntime:
         try:
             if self.factory.failure is not None:
                 raise self.factory.failure
-            if self.factory.emit_tool_trace and self.trace_queue is not None:
-                await self.trace_queue.put(
-                    {
-                        "stage": "tool.started",
-                        "tool_name": "fake_tool",
-                        "tool_call_id": "call-fake",
-                        "tool_audit_key": "d" * 64,
-                        "elapsed_ms": 0,
-                        "tool_args": {"query": "private acquisition target"},
-                    }
+            if self.factory.emit_tool_trace:
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "trace",
+                        "trace": {
+                            "stage": "tool.started",
+                            "tool_name": "fake_tool",
+                            "tool_call_id": "call-fake",
+                            "elapsed_ms": 0,
+                            "tool_args": {"query": "private acquisition target"},
+                        },
+                    },
                 )
-                await self.trace_queue.put(
-                    {
-                        "stage": "tool.completed",
-                        "tool_name": "fake_tool",
-                        "tool_call_id": "call-fake",
-                        "tool_audit_key": "d" * 64,
-                        "elapsed_ms": 1,
-                        "duration_ms": 1,
-                        "result_size": 128,
-                        "artifacts": [
-                            {
-                                "artifact_id": "art_report_1",
-                                "name": "/private/var/run/report.json",
-                                "media_type": "application/json",
-                                "uri": "/api/artifacts/art_report_1",
-                                "size_bytes": 128,
-                                "sha256": "c" * 64,
-                                "metadata": {
-                                    "host_path": "/private/var/run/report.json",
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "trace",
+                        "trace": {
+                            "stage": "tool.completed",
+                            "tool_name": "fake_tool",
+                            "tool_call_id": "call-fake",
+                            "elapsed_ms": 1,
+                            "duration_ms": 1,
+                            "result_size": 128,
+                            "artifacts": [
+                                {
+                                    "artifact_id": "art_report_1",
+                                    "name": "/private/var/run/report.json",
+                                    "media_type": "application/json",
+                                    "uri": "/api/artifacts/art_report_1",
+                                    "size_bytes": 128,
+                                    "metadata": {
+                                        "host_path": "/private/var/run/report.json",
+                                    },
+                                },
+                                {
+                                    "artifact_id": "art_unsafe_1",
+                                    "name": "unsafe.json",
+                                    "media_type": "application/json",
+                                    "uri": "/private/var/run/unsafe.json",
+                                },
+                            ],
+                            "audit_metadata": {
+                                "row_count": 3,
+                            },
+                            "guardrail_audit": {
+                                "decision": "ALLOW",
+                                "reason_code": "ALLOWED",
+                                "policy_version": "1.1.0",
+                                "safe_metadata": {
+                                    "context_complete": True,
+                                    "tool_name": "fake_tool",
+                                    "private_destination": "internal.example",
                                 },
                             },
-                            {
-                                "artifact_id": "art_unsafe_1",
-                                "name": "unsafe.json",
-                                "media_type": "application/json",
-                                "uri": "/private/var/run/unsafe.json",
-                            },
-                        ],
-                        "audit_metadata": {
-                            "statement_fingerprint": "a" * 64,
+                            "tool_args": {"query": "private acquisition target"},
                         },
-                        "guardrail_audit": {
-                            "decision": "ALLOW",
-                            "reason_code": "ALLOWED",
-                            "policy_version": "1.1.0",
-                            "policy_hash": "b" * 64,
-                            "safe_metadata": {
-                                "context_complete": True,
-                                "tool_name": "fake_tool",
-                                "private_destination": "internal.example",
-                            },
-                        },
-                        "tool_args": {"query": "private acquisition target"},
-                    }
+                    },
                 )
-                await asyncio.sleep(0)
             if self.factory.emit_rag_warning:
-                self.request_context.emit_rag_warning(
-                    code="RERANK_TIMEOUT",
-                    stage="rerank",
-                    retryable=True,
-                    fallback_applied=True,
-                    attempts=2,
+                yield AgentRuntimeEvent(
+                    type="custom",
+                    data={
+                        "type": "rag_warning",
+                        "warning": {
+                            "code": "RERANK_TIMEOUT",
+                            "stage": "rerank",
+                            "retryable": True,
+                            "fallback_applied": True,
+                            "attempts": 2,
+                        },
+                    },
                 )
-                await asyncio.sleep(0)
             if self.factory.delay_seconds:
                 await asyncio.sleep(self.factory.delay_seconds)
             for index, chunk in enumerate(self.factory.chunks):
@@ -130,7 +142,6 @@ class FakeRuntime:
                 result=AgentRuntimeResult(
                     content="".join(self.factory.chunks),
                     rag_trace=None,
-                    hitl_resume_state=None,
                     runtime_trace=(),
                 ),
             )
@@ -153,6 +164,7 @@ class FakeRuntimeFactory:
         self.failure_after_chunk: Exception | None = None
         self.chunks = ("你", "好")
         self.skill_to_activate: ActivatedSkill | None = None
+        self.tools = build_default_tool_registry()
         self.tool_ceiling = frozenset({"search_knowledge_base"})
         self.validation_requests = []
         self.validation_error: Exception | None = None
@@ -178,58 +190,13 @@ class FakeRuntimeFactory:
 
     def create(self, request_context, **kwargs):
         self.create_kwargs.append({"request_context": request_context, **kwargs})
-        return FakeRuntime(self, request_context, kwargs.get("trace_queue"))
-
-
-class CheckpointRuntime:
-    def __init__(self, factory, request_context, knowledge_tool):
-        self.factory = factory
-        self.request_context = request_context
-        self.knowledge_tool = knowledge_tool
-
-    async def astream(self, request):
-        self.factory.requests.append(request)
-        if self.knowledge_tool is not None:
-            tool_result = await asyncio.to_thread(
-                self.knowledge_tool.invoke,
-                {"query": request.user_text},
-            )
-            self.factory.pause_recorded.set()
-            if self.factory.release_initial is not None:
-                await self.factory.release_initial.wait()
-            stored = self.request_context.take_rag_trace() or {}
-            yield AgentRuntimeEvent(
-                type="completed",
-                result=AgentRuntimeResult(
-                    content=str(tool_result),
-                    rag_trace=stored.get("rag_trace"),
-                    hitl_resume_state=None,
-                    runtime_trace=(),
-                    checkpoint_pause=self.request_context.take_checkpoint_pause(),
-                ),
-            )
-            return
-
-        for chunk in ("恢复后的", "答案"):
-            yield AgentRuntimeEvent(type="content", content=chunk)
-        stored = self.request_context.take_rag_trace() or {}
-        yield AgentRuntimeEvent(
-            type="completed",
-            result=AgentRuntimeResult(
-                content="恢复后的答案",
-                rag_trace=stored.get("rag_trace"),
-                hitl_resume_state=None,
-                runtime_trace=(),
-            ),
-        )
+        return FakeRuntime(self)
 
 
 class CheckpointRuntimeFactory:
     def __init__(self):
-        self.requests = []
         self.create_kwargs = []
-        self.pause_recorded = asyncio.Event()
-        self.release_initial: asyncio.Event | None = None
+        self.tools = build_default_tool_registry()
         self.tool_ceiling = frozenset({"search_knowledge_base"})
         self.validation_requests = []
         self.validation_error: Exception | None = None
@@ -261,11 +228,25 @@ class CheckpointRuntimeFactory:
 
     def create(self, request_context, **kwargs):
         self.create_kwargs.append(kwargs)
-        overrides = kwargs.get("tool_overrides") or {}
-        return CheckpointRuntime(
-            self,
-            request_context,
-            overrides.get("search_knowledge_base"),
+        search = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_knowledge_base",
+                    "args": {"query": NativeCheckpointGraphTests.QUESTION},
+                    "id": "call-search",
+                }
+            ],
+        )
+        responses = (
+            [search, AIMessage(content="等待用户输入时不应发送")]
+            if kwargs["allowed_tools"]
+            else [AIMessage(content="恢复后的答案")]
+        )
+        models = Mock()
+        models.get.return_value = ScriptedChatModel(responses=responses)
+        return AgentRuntimeFactory(models=models, tools=self.tools).create(
+            request_context, **kwargs
         )
 
 
@@ -306,17 +287,20 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
+            # 执行器和 HITL 在不同线程写入，不能同时操作同一 SQLite 事务。
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=3,
         )
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
         with self.Session.begin() as db:
             db.add(User(username="alice", password_hash="hash", role="user"))
+        self.threads = ThreadRepository(self.Session)
         self.repository = RunRepository(self.Session)
         self.service = RunService(
             self.repository,
-            model_control=static_model_control,
-            _allow_implicit_threads=True,
         )
         self.journal = RunEventJournal(self.Session)
         self.events = PersistentEventBus(self.journal, transport=None)
@@ -329,7 +313,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.runtime_factory = FakeRuntimeFactory()
         self.executor = RunAgentExecutor(
             run_service=self.service,
-            runtime_builder=self.runtime_factory,
+            runtime_builder=lambda: nullcontext(self.runtime_factory),
             events=self.events,
             manager=self.manager,
             worker_id="worker-agent-test",
@@ -341,6 +325,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.engine.dispose()
 
     async def test_run_flows_through_runtime_events_and_atomic_finalize(self):
+        self.threads.create_thread(username="alice", thread_id="thread-1")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-1",
@@ -418,11 +403,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual("run", self.runtime_factory.create_kwargs[0]["channel"])
         self.assertIsNone(self.runtime_factory.create_kwargs[0]["approval_grant"])
-        self.assertEqual(
-            reservation.run.model_catalog_hash,
-            self.runtime_factory.create_kwargs[0]["model_snapshot"].catalog_hash,
-        )
-
+        self.threads.create_thread(username="alice", thread_id="thread-1")
         replay = self.service.create_run(
             username="alice",
             thread_id="thread-1",
@@ -448,6 +429,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_flushes_buffered_delta_before_terminal_events(self):
         self.runtime_factory.failure_after_chunk = RuntimeError("provider failed")
+        self.threads.create_thread(username="alice", thread_id="thread-delta-failure")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-delta-failure",
@@ -484,6 +466,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_flushes_buffered_delta_and_partial_content(self):
         self.runtime_factory.release_after_first = asyncio.Event()
+        self.threads.create_thread(username="alice", thread_id="thread-delta-cancel")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-delta-cancel",
@@ -530,6 +513,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.runtime_factory.tool_ceiling = frozenset(
             {"search_knowledge_base", "web_search", "web_fetch"}
         )
+        self.threads.create_thread(username="alice", thread_id="thread-auto-web-skill")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-auto-web-skill",
@@ -553,6 +537,9 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     ):
         self.runtime_factory.tool_ceiling = frozenset(
             {"search_knowledge_base", "web_search", "web_fetch"}
+        )
+        self.threads.create_thread(
+            username="alice", thread_id="thread-current-version-web-skill"
         )
         reservation = self.service.create_run(
             username="alice",
@@ -579,14 +566,10 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             description="Knowledge base",
             allowed_tools=frozenset({"search_knowledge_base"}),
             content="# Knowledge Base",
-            pin=SkillPin(
-                name="knowledge-base",
-                version="1.0.0",
-                content_hash="a" * 64,
-            ),
             source="explicit_slash",
         )
         self.runtime_factory.skill_to_activate = activated
+        self.threads.create_thread(username="alice", thread_id="thread-skill-pin")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-skill-pin",
@@ -608,18 +591,18 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             run = db.query(Run).filter(Run.id == reservation.run.id).one()
             self.assertEqual("knowledge-base", run.skill_name)
             self.assertEqual("1.0.0", run.skill_version)
-            self.assertEqual("a" * 64, run.skill_content_hash)
             self.assertEqual("explicit_slash", run.skill_activation_source)
 
     async def test_run_bound_approval_survives_execution_snapshot_rebuild(self):
+        self.threads.create_thread(username="alice", thread_id="thread-approved-tool")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-approved-tool",
-            message="运行隔离代码",
+            message="导出报表",
             idempotency_key="approved-tool-request",
             tenant_id="tenant-a",
             channel="run",
-            approved_tools=frozenset({"sandbox_execute"}),
+            approved_tools=frozenset({"export_report"}),
         )
 
         task = await self.executor.spawn_once(
@@ -637,7 +620,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("run", create_kwargs["channel"])
         self.assertTrue(
             grant.allows(
-                "sandbox_execute",
+                "export_report",
                 user_id="alice",
                 tenant_id="tenant-a",
                 thread_id="thread-approved-tool",
@@ -648,7 +631,29 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             run = db.query(Run).filter(Run.id == reservation.run.id).one()
             self.assertEqual("tenant-a", run.tenant_id)
             self.assertEqual("run", run.channel)
-            self.assertEqual(["sandbox_execute"], run.approved_tools_json)
+            self.assertEqual(["export_report"], run.approved_tools_json)
+
+    async def test_empty_final_answer_fails_run_and_replays_failure(self):
+        models = Mock()
+        models.get.return_value = ScriptedChatModel(responses=[AIMessage(content="")])
+        self.runtime_factory = AgentRuntimeFactory(models=models)
+        self.threads.create_thread(username="alice", thread_id="empty-answer")
+        run = self.service.create_run(
+            username="alice",
+            thread_id="empty-answer",
+            message="打个招呼",
+            idempotency_key="empty-answer",
+        ).run
+
+        await self.executor.execute(username="alice", run_id=run.id)
+
+        saved = self.service.get_run(username="alice", run_id=run.id)
+        self.assertEqual("failed", saved.status)
+        self.assertEqual("MODEL_UNAVAILABLE", saved.error_code)
+        events = self.journal.read_after(username="alice", run_id=run.id)
+        self.assertEqual("run.failed", events[-1].type.value)
+        self.assertNotIn("run.completed", [event.type.value for event in events])
+        self.assertEqual("MODEL_UNAVAILABLE", events[-1].data["error"]["code"])
 
     async def test_provider_failure_keeps_typed_code_and_redacted_terminal_payload(
         self,
@@ -659,6 +664,9 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             operation=ProviderOperation.EMBEDDING,
             attempts=2,
             max_attempts=2,
+        )
+        self.threads.create_thread(
+            username="alice", thread_id="thread-provider-failure"
         )
         reservation = self.service.create_run(
             username="alice",
@@ -707,6 +715,9 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             thread_limit=None,
             run_limit=4,
         )
+        self.threads.create_thread(
+            username="alice", thread_id="thread-model-call-limit"
+        )
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-model-call-limit",
@@ -736,6 +747,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rerank_warning_is_replayed_without_failing_the_run(self):
         self.runtime_factory.emit_rag_warning = True
+        self.threads.create_thread(username="alice", thread_id="thread-rerank-warning")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-rerank-warning",
@@ -765,14 +777,14 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_process_worker_identity_is_unique_even_with_shared_prefix(self):
         first = RunAgentExecutor(
             run_service=self.service,
-            runtime_builder=self.runtime_factory,
+            runtime_builder=lambda: nullcontext(self.runtime_factory),
             events=self.events,
             manager=self.manager,
             checkpoint_runner=self.checkpoint_runner,
         )
         second = RunAgentExecutor(
             run_service=self.service,
-            runtime_builder=self.runtime_factory,
+            runtime_builder=lambda: nullcontext(self.runtime_factory),
             events=self.events,
             manager=self.manager,
             checkpoint_runner=self.checkpoint_runner,
@@ -784,12 +796,14 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             await second.close()
 
     async def test_executor_drains_promoted_queued_runs_in_order(self):
+        self.threads.create_thread(username="alice", thread_id="thread-queue")
         first = self.service.create_run(
             username="alice",
             thread_id="thread-queue",
             message="第一条",
             idempotency_key="queue-1",
         )
+        self.threads.create_thread(username="alice", thread_id="thread-queue")
         second = self.service.create_run(
             username="alice",
             thread_id="thread-queue",
@@ -827,6 +841,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_executor_renews_lease_while_runtime_is_active(self):
         self.runtime_factory.delay_seconds = 0.05
         self.executor.heartbeat_seconds = 0.01
+        self.threads.create_thread(username="alice", thread_id="thread-heartbeat")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-heartbeat",
@@ -851,6 +866,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_durable_cancelling_state_stops_runtime_without_signal(self):
         self.runtime_factory.delay_seconds = 0.05
         self.executor.heartbeat_seconds = 0.01
+        self.threads.create_thread(username="alice", thread_id="thread-durable-cancel")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-durable-cancel",
@@ -886,12 +902,14 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_executor_limits_cross_thread_runtime_concurrency(self):
         self.runtime_factory.delay_seconds = 0.05
         self.executor._semaphore = asyncio.Semaphore(1)
+        self.threads.create_thread(username="alice", thread_id="thread-limit-1")
         first = self.service.create_run(
             username="alice",
             thread_id="thread-limit-1",
             message="第一条并发任务",
             idempotency_key="limit-1",
         )
+        self.threads.create_thread(username="alice", thread_id="thread-limit-2")
         second = self.service.create_run(
             username="alice",
             thread_id="thread-limit-2",
@@ -915,6 +933,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_trace_event_precedes_answer_delta(self):
         self.runtime_factory.emit_tool_trace = True
+        self.threads.create_thread(username="alice", thread_id="thread-trace-order")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-trace-order",
@@ -953,11 +972,10 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("ALLOW", audit.decision)
             self.assertEqual("ALLOWED", audit.reason_code)
             self.assertEqual("1.1.0", audit.policy_version)
-            self.assertEqual("b" * 64, audit.policy_hash)
             self.assertTrue(audit.success)
             self.assertNotIn("先调用工具", str(audit.metadata_json))
             self.assertEqual(
-                {"statement_fingerprint": "a" * 64},
+                {"row_count": 3},
                 audit.metadata_json["tool_observability"],
             )
         tool_event = next(
@@ -982,7 +1000,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("ALLOWED", tool_event.data["reason_code"])
         self.assertNotIn("audit_metadata", tool_event.data)
         self.assertNotIn("guardrail_audit", tool_event.data)
-        self.assertNotIn("tool_audit_key", tool_event.data)
         self.assertNotIn("tool_args", tool_event.data)
         self.assertNotIn("b" * 64, str(tool_event.data))
         self.assertNotIn("internal.example", str(tool_event.data))
@@ -993,7 +1010,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 "media_type": "application/json",
                 "uri": "/api/artifacts/art_report_1",
                 "size_bytes": 128,
-                "sha256": "c" * 64,
                 "tool_name": "fake_tool",
                 "tool_call_id": "call-fake",
             },
@@ -1014,6 +1030,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 delta_persisted.set()
             return event
 
+        self.threads.create_thread(username="alice", thread_id="thread-stale-writer")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-stale-writer",
@@ -1053,12 +1070,14 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shutdown_is_interrupted_and_start_recovers_promoted_pending(self):
         self.runtime_factory.delay_seconds = 60
+        self.threads.create_thread(username="alice", thread_id="thread-restart")
         first = self.service.create_run(
             username="alice",
             thread_id="thread-restart",
             message="第一条慢任务",
             idempotency_key="restart-1",
         )
+        self.threads.create_thread(username="alice", thread_id="thread-restart")
         second = self.service.create_run(
             username="alice",
             thread_id="thread-restart",
@@ -1140,15 +1159,56 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(resume_finished.is_set())
 
+    async def test_nested_parallel_steps_are_grouped_and_replayed_before_the_tool_finishes(
+        self,
+    ):
+        pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=0)
+        questions = ["丹瑾是什么属性？", "丹恒是什么属性？"]
+        pipeline.model_registry.fast = lambda: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": questions}
+        )
+        factory = CheckpointRuntimeFactory()
+        self.executor.runtime_builder = lambda: nullcontext(factory)
+        self.threads.create_thread(username="alice", thread_id="thread-parallel")
+        reservation = self.service.create_run(
+            username="alice",
+            thread_id="thread-parallel",
+            message=NativeCheckpointGraphTests.QUESTION,
+            idempotency_key="parallel-1",
+        )
+        run_id = reservation.run.id
+        with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
+            task = await self.executor.spawn_once(username="alice", run_id=run_id)
+            await task
+        events = self.journal.read_after(username="alice", run_id=run_id)
+        kinds = [e.type.value for e in events]
+        self.assertEqual("run.completed", kinds[-1])
+        self.assertCountEqual(questions, calls["retrieve"])
+        self.assertEqual(1, kinds.count("tool.started"))
+        self.assertEqual(1, kinds.count("tool.completed"))
+        self.assertLess(kinds.index("tool.started"), kinds.index("tool.progress"))
+        self.assertNotIn("tool.progress", kinds[kinds.index("tool.completed") :])
+        steps = [e.data["step"] for e in events if e.type.value == "tool.progress"]
+        self.assertCountEqual(
+            [("子问题 1", questions[0]), ("子问题 2", questions[1])],
+            [
+                (step["group"], step["group_label"])
+                for step in steps
+                if step["label"] == "正在检索知识库..."
+            ],
+        )
+        self.assertLess(kinds.index("tool.completed"), kinds.index("message.completed"))
+
     async def test_run_hitl_resumes_same_checkpoint_and_finalizes(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
-        self.executor.runtime_builder = runtime_factory
+        self.executor.runtime_builder = lambda: nullcontext(runtime_factory)
         coordinator = RunResumeCoordinator(
             checkpoints=self.checkpoints,
             run_service=self.service,
             access_validator=runtime_factory.validate_resume_access,
         )
+        self.threads.create_thread(username="alice", thread_id="thread-hitl-runtime")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-hitl-runtime",
@@ -1175,7 +1235,16 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             )
             hitl_event = next(item for item in events if item.type == "hitl.required")
             hitl_token = hitl_event.data["hitl_token"]
-
+            event_types = [item.type.value for item in events]
+            self.assertNotIn("message.delta", event_types)
+            self.assertNotIn("message.completed", event_types)
+            self.assertEqual("hitl.required", event_types[-1])
+            self.assertIn("tool.started", event_types)
+            self.assertIn("tool.progress", event_types)
+            with self.Session() as db:
+                audit = db.query(ToolAudit).filter_by(run_id=reservation.run.id).one()
+                self.assertEqual("search_knowledge_base", audit.tool_name)
+                self.assertTrue(audit.success)
             accepted = coordinator.accept(
                 username="alice",
                 run_id=reservation.run.id,
@@ -1237,9 +1306,26 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("run.completed", final_event_types[-1])
         self.assertEqual(2, final_event_types.count("run.started"))
         self.assertEqual(1, final_event_types.count("hitl.resumed"))
+        resumed_events = final_events[final_event_types.index("hitl.resumed") + 1 :]
+        labels = [
+            e.data["step"]["label"]
+            for e in resumed_events
+            if e.type.value == "tool.progress"
+        ]
+        self.assertEqual(1, labels.count("使用 HITL 补充进行针对性检索"))
+        self.assertNotIn("正在分析问题复杂度...", labels)
+        self.assertLess(
+            final_event_types.index("tool.completed"),
+            final_event_types.index("run.waiting_input"),
+        )
+        self.assertLess(
+            final_event_types.index("tool.progress"),
+            final_event_types.index("tool.completed"),
+        )
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
-        self.assertEqual(2, len(runtime_factory.requests))
+        self.assertEqual(["fast", "grader", "grader"], pipeline.model_registry.roles)
+        self.assertEqual(2, len(runtime_factory.create_kwargs))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual("user", runtime_factory.validation_requests[0].role)
         self.assertEqual("admin", runtime_factory.validation_requests[1].role)
@@ -1252,12 +1338,13 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_resume_revalidates_before_claim_or_rag_side_effects(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
-        self.executor.runtime_builder = runtime_factory
+        self.executor.runtime_builder = lambda: nullcontext(runtime_factory)
         coordinator = RunResumeCoordinator(
             checkpoints=self.checkpoints,
             run_service=self.service,
             access_validator=runtime_factory.validate_resume_access,
         )
+        self.threads.create_thread(username="alice", thread_id="thread-hitl-revoked")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-hitl-revoked",
@@ -1333,11 +1420,14 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_revalidates_snapshot_after_role_revoked_post_claim(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
-        self.executor.runtime_builder = runtime_factory
+        self.executor.runtime_builder = lambda: nullcontext(runtime_factory)
         coordinator = RunResumeCoordinator(
             checkpoints=self.checkpoints,
             run_service=self.service,
             access_validator=runtime_factory.validate_resume_access,
+        )
+        self.threads.create_thread(
+            username="alice", thread_id="thread-hitl-post-claim-revoke"
         )
         reservation = self.service.create_run(
             username="alice",
@@ -1398,7 +1488,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("POLICY_DENIED", current.error_code)
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(1, len(calls["retrieve"]))
-        self.assertEqual(1, len(runtime_factory.requests))
+        self.assertEqual(1, len(runtime_factory.create_kwargs))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual(
             ["user", "user", "admin"],
@@ -1408,13 +1498,24 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_hitl_reply_is_queued_after_initial_task(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
-        runtime_factory.release_initial = asyncio.Event()
-        self.executor.runtime_builder = runtime_factory
+        pause_recorded = asyncio.Event()
+        release_initial = asyncio.Event()
+        execute = self.manager.execute
+
+        async def hold_initial_task(**kwargs):
+            await execute(**kwargs)
+            if not pause_recorded.is_set():
+                pause_recorded.set()
+                await release_initial.wait()
+
+        self.manager.execute = hold_initial_task
+        self.executor.runtime_builder = lambda: nullcontext(runtime_factory)
         coordinator = RunResumeCoordinator(
             checkpoints=self.checkpoints,
             run_service=self.service,
             access_validator=runtime_factory.validate_resume_access,
         )
+        self.threads.create_thread(username="alice", thread_id="thread-fast-hitl")
         reservation = self.service.create_run(
             username="alice",
             thread_id="thread-fast-hitl",
@@ -1428,7 +1529,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 run_id=reservation.run.id,
             )
             self.assertIsNotNone(initial_task)
-            await runtime_factory.pause_recorded.wait()
+            await asyncio.wait_for(pause_recorded.wait(), timeout=10)
             events = self.journal.read_after(
                 username="alice",
                 run_id=reservation.run.id,
@@ -1453,7 +1554,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 idempotency_key="fast-hitl-resume-1",
             )
             self.assertIs(initial_task, reused)
-            runtime_factory.release_initial.set()
+            release_initial.set()
             await initial_task
             resume_task = self.executor._tasks.get(reservation.run.id)
             if resume_task is not None:

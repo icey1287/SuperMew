@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
-import os
 import time
 import unicodedata
 from collections import OrderedDict
@@ -11,8 +9,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol
 
+from backend.core.settings import EmbeddingSettings
 from backend.providers.core import (
     CancellationProbe,
     ProviderCallContext,
@@ -22,9 +22,22 @@ from backend.providers.core import (
 )
 from backend.providers.loop_bridge import ProviderLoopBridge
 
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 Vector = list[float]
-ModelFactory = Callable[[], Any]
+
+
+def load_embedding_model(settings: EmbeddingSettings) -> SentenceTransformer:
+    """按进程配置延迟加载，查询和文档共用一份 FP32 权重。"""
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(
+        settings.model,
+        revision=settings.revision,
+        device=settings.device,
+        model_kwargs={"dtype": "float32"},
+    )
 
 
 class EmbeddingMode(StrEnum):
@@ -93,8 +106,6 @@ class EmbeddingProvider(Protocol):
 
 @dataclass(frozen=True)
 class _CacheKey:
-    model_name: str
-    model_revision: str
     namespace: str
     tenant_id: str
     index_id: str
@@ -120,16 +131,14 @@ class EmbeddingRuntime:
     def __init__(
         self,
         *,
-        model_name: str | None = None,
-        model_revision: str | None = None,
-        device: str | None = None,
+        model_factory: Callable[[], SentenceTransformer],
         provider_name: str = "embedding-model",
-        model_factory: ModelFactory | None = None,
         provider_executor: ProviderExecutor | None = None,
         policy: ProviderPolicy | None = None,
         encoder_concurrency: int = 2,
         executor_workers: int | None = None,
         max_batch_size: int = 32,
+        max_document_batch_size: int | None = None,
         max_queue_size: int = 256,
         max_request_size: int = 4096,
         cache_size: int = 2048,
@@ -145,6 +154,8 @@ class EmbeddingRuntime:
         _validate_positive_int("encoder_concurrency", encoder_concurrency)
         _validate_positive_int("executor_workers", workers)
         _validate_positive_int("max_batch_size", max_batch_size)
+        if max_document_batch_size is not None:
+            _validate_positive_int("max_document_batch_size", max_document_batch_size)
         _validate_positive_int("max_queue_size", max_queue_size)
         _validate_positive_int("max_request_size", max_request_size)
         _validate_positive_int("max_text_characters", max_text_characters)
@@ -167,29 +178,18 @@ class EmbeddingRuntime:
         ):
             raise ValueError("default_timeout_seconds must be positive and finite")
 
-        self.model_name = (
-            model_name or os.getenv("EMBEDDING_MODEL") or "BAAI/bge-m3"
-        ).strip()
-        self.model_revision = (
-            model_revision
-            if model_revision is not None
-            else (os.getenv("EMBEDDING_MODEL_REVISION") or "").strip()
-        )
-        self.device = (device or os.getenv("EMBEDDING_DEVICE") or "cpu").strip()
         self.provider_name = provider_name
-        if not self.model_name:
-            raise ValueError("model_name cannot be empty")
-        if not self.device:
-            raise ValueError("device cannot be empty")
-
-        self._model_factory = model_factory or self._create_default_model
+        self._model_factory = model_factory
         self._provider_executor = provider_executor or ProviderExecutor(
             clock=clock,
             async_sleeper=async_sleeper,
         )
         self._policy = policy or ProviderPolicy(max_attempts=2)
         self._encoder_concurrency = encoder_concurrency
-        self._max_batch_size = max_batch_size
+        self._batch_limits = {
+            EmbeddingMode.QUERY: max_batch_size,
+            EmbeddingMode.DOCUMENT: max_document_batch_size or max_batch_size,
+        }
         self._max_queue_size = max_queue_size
         self._max_request_size = max_request_size
         self._cache_size = cache_size
@@ -206,7 +206,7 @@ class EmbeddingRuntime:
         )
         self._executor_shutdown = False
         self._owner_loop: asyncio.AbstractEventLoop | None = None
-        self._model: Any | None = None
+        self._model: SentenceTransformer | None = None
         self._model_lock: asyncio.Lock | None = None
         self._cache_lock: asyncio.Lock | None = None
         self._encoder_gate: asyncio.Semaphore | None = None
@@ -556,7 +556,7 @@ class EmbeddingRuntime:
             first = await queue.get()
             batch = [first]
             try:
-                await self._collect_microbatch(queue, batch)
+                await self._collect_microbatch(mode, queue, batch)
                 await self._process_batch(mode, batch)
             except asyncio.CancelledError:
                 for item in batch:
@@ -569,17 +569,20 @@ class EmbeddingRuntime:
 
     async def _collect_microbatch(
         self,
+        mode: EmbeddingMode,
         queue: asyncio.Queue[_WorkItem],
         batch: list[_WorkItem],
     ) -> None:
         loop = asyncio.get_running_loop()
         expires_at = loop.time() + self._microbatch_window_seconds
-        while len(batch) < self._max_batch_size:
+        while len(batch) < self._batch_limits[mode]:
             try:
                 batch.append(queue.get_nowait())
                 continue
             except asyncio.QueueEmpty:
-                pass
+                # 文档按批提交，不用等下一条查询填满窗口。
+                if mode is EmbeddingMode.DOCUMENT:
+                    return
 
             remaining = expires_at - loop.time()
             if remaining <= 0:
@@ -599,13 +602,20 @@ class EmbeddingRuntime:
             async with gate:
                 model = await self._get_model()
                 self._batches += 1
-                loop = asyncio.get_running_loop()
-                raw = await loop.run_in_executor(
+                encode = (
+                    model.encode_query
+                    if mode is EmbeddingMode.QUERY
+                    else model.encode_document
+                )
+                raw = await asyncio.get_running_loop().run_in_executor(
                     self._executor,
-                    self._encode_sync,
-                    model,
-                    mode,
-                    [item.text for item in batch],
+                    partial(
+                        encode,
+                        [item.text for item in batch],
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        show_progress_bar=False,
+                    ),
                 )
             vectors = self._validate_vectors(raw, expected_count=len(batch))
         except asyncio.CancelledError:
@@ -653,7 +663,7 @@ class EmbeddingRuntime:
         if not item.future.done():
             item.future.cancel()
 
-    async def _get_model(self) -> Any:
+    async def _get_model(self) -> SentenceTransformer:
         if self._model is not None:
             return self._model
         model_lock = self._require_model_lock()
@@ -668,38 +678,6 @@ class EmbeddingRuntime:
                     raise RuntimeError("embedding model factory returned no model")
                 self._model = model
         return self._model
-
-    def _encode_sync(
-        self,
-        model: Any,
-        mode: EmbeddingMode,
-        texts: Sequence[str],
-    ) -> Any:
-        method_name = (
-            "encode_query" if mode is EmbeddingMode.QUERY else "encode_document"
-        )
-        method = getattr(model, method_name, None)
-        if not callable(method):
-            raise RuntimeError(f"embedding model does not implement {method_name}")
-
-        kwargs: dict[str, Any] = {}
-        try:
-            parameters = inspect.signature(method).parameters.values()
-        except (TypeError, ValueError):
-            parameters = ()
-        accepts_kwargs = any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
-        )
-        names = {parameter.name for parameter in parameters}
-        candidates = {
-            "normalize_embeddings": True,
-            "convert_to_numpy": True,
-            "show_progress_bar": False,
-        }
-        for name, value in candidates.items():
-            if accepts_kwargs or name in names:
-                kwargs[name] = value
-        return method(list(texts), **kwargs)
 
     def _validate_vectors(
         self,
@@ -761,8 +739,6 @@ class EmbeddingRuntime:
         scope: EmbeddingScope,
     ) -> _CacheKey:
         return _CacheKey(
-            model_name=self.model_name,
-            model_revision=self.model_revision,
             namespace=scope.namespace,
             tenant_id=scope.tenant_id,
             index_id=scope.index_id,
@@ -794,14 +770,6 @@ class EmbeddingRuntime:
         if deadline is not None or self._default_timeout_seconds is None:
             return deadline
         return self._clock() + self._default_timeout_seconds
-
-    def _create_default_model(self) -> Any:
-        from sentence_transformers import SentenceTransformer
-
-        kwargs: dict[str, Any] = {"device": self.device}
-        if self.model_revision:
-            kwargs["revision"] = self.model_revision
-        return SentenceTransformer(self.model_name, **kwargs)
 
     def _assert_owner_loop(self) -> None:
         if (
@@ -841,16 +809,11 @@ class EmbeddingService:
 
     def __init__(
         self,
-        state_path: str | None = None,
         *,
-        runtime: EmbeddingRuntime | None = None,
+        runtime: EmbeddingRuntime,
         bridge: ProviderLoopBridge,
-        **runtime_kwargs: Any,
     ) -> None:
-        del state_path
-        if runtime is not None and runtime_kwargs:
-            raise ValueError("runtime_kwargs cannot be used with an existing runtime")
-        self._runtime = runtime or EmbeddingRuntime(**runtime_kwargs)
+        self._runtime = runtime
         self._bridge = bridge
 
     @property
@@ -875,7 +838,7 @@ class EmbeddingService:
             cancellation=cancellation,
         )
 
-    def get_embeddings(
+    def embed_documents(
         self,
         texts: Sequence[str],
         *,
@@ -890,21 +853,6 @@ class EmbeddingService:
                 deadline=deadline,
                 cancellation=cancellation,
             ),
-            cancellation=cancellation,
-        )
-
-    def embed_documents(
-        self,
-        texts: Sequence[str],
-        *,
-        scope: EmbeddingScope | None = None,
-        deadline: float | None = None,
-        cancellation: CancellationProbe | None = None,
-    ) -> list[Vector]:
-        return self.get_embeddings(
-            texts,
-            scope=scope,
-            deadline=deadline,
             cancellation=cancellation,
         )
 

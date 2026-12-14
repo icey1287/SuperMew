@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -9,9 +7,9 @@ from decimal import Decimal
 from typing import Callable
 from uuid import uuid4
 
+from sqlalchemy import and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
-from pydantic import ValidationError
 
 from backend.core.errors import (
     AppError,
@@ -33,10 +31,7 @@ from backend.db.models import (
 from backend.events.generated.run_event_v1 import RunEventType, RunEventV1
 from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
-from backend.model_control import (
-    EMPTY_MODEL_CATALOG_SNAPSHOT,
-    ModelCatalogSnapshot,
-)
+from backend.rag.checkpoint_state import link_final_evidence
 from backend.runs.state import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -56,14 +51,11 @@ class RunRecord:
     thread_id: str
     status: str
     idempotency_key: str
-    request_hash: str
     multitask_strategy: str
     fencing_token: int
     user_message_id: int
     assistant_message_id: int
     supersedes_run_id: str | None
-    model_name: str
-    model_catalog_hash: str
     on_disconnect: str
     owner_worker_id: str | None
     lease_expires_at: str | None
@@ -73,7 +65,6 @@ class RunRecord:
     error_code: str | None
     skill_name: str | None
     skill_version: str | None
-    skill_content_hash: str | None
     skill_activation_source: str | None
     input_tokens: int
     output_tokens: int
@@ -109,34 +100,6 @@ class RunExecutionSnapshot:
     user_text: str
     history: tuple[ExecutionMessage, ...]
     persistent_note: str
-    model_snapshot: ModelCatalogSnapshot
-
-
-def hash_run_request(
-    message: str,
-    *,
-    model_name: str = "",
-    model_catalog_hash: str = EMPTY_MODEL_CATALOG_SNAPSHOT.catalog_hash,
-    tenant_id: str = "default",
-    channel: str = "run",
-    approved_tools: frozenset[str] = frozenset(),
-    schema_version: int = 2,
-) -> str:
-    payload = json.dumps(
-        {
-            "message": message,
-            "model_name": model_name,
-            "model_catalog_hash": model_catalog_hash,
-            "tenant_id": tenant_id,
-            "channel": channel,
-            "approved_tools": sorted(approved_tools),
-            "schema_version": schema_version,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _cancelled_public_error() -> PublicError:
@@ -164,14 +127,11 @@ class RunRepository:
             thread_id=thread_id,
             status=run.status,
             idempotency_key=run.idempotency_key,
-            request_hash=run.request_hash,
             multitask_strategy=run.multitask_strategy,
             fencing_token=run.fencing_token,
             user_message_id=int(run.user_message_id or 0),
             assistant_message_id=int(run.assistant_message_id or 0),
             supersedes_run_id=run.supersedes_run_id,
-            model_name=run.model_name,
-            model_catalog_hash=run.model_catalog_hash,
             on_disconnect=run.on_disconnect,
             owner_worker_id=run.owner_worker_id,
             lease_expires_at=(
@@ -183,7 +143,6 @@ class RunRepository:
             error_code=run.error_code,
             skill_name=run.skill_name,
             skill_version=run.skill_version,
-            skill_content_hash=run.skill_content_hash,
             skill_activation_source=run.skill_activation_source,
             input_tokens=run.input_tokens,
             output_tokens=run.output_tokens,
@@ -253,13 +212,12 @@ class RunRepository:
         )
 
     @staticmethod
-    def _get_or_create_thread(
+    def _require_thread(
         db: Session,
         user: User,
         thread_id: str,
         *,
         title: str | None = None,
-        allow_create: bool,
     ) -> Thread:
         thread = (
             RunRepository._thread_query(db, user.id, thread_id)
@@ -273,38 +231,7 @@ class RunRepository:
                     "title": title,
                 }
             return thread
-        if not allow_create:
-            raise AppError(ErrorCode.NOT_FOUND, "Thread 不存在", status_code=404)
-        metadata = {"title": title} if title else {}
-        thread = Thread(
-            user_id=user.id,
-            thread_id=thread_id,
-            status="active",
-            version=0,
-            message_count=0,
-            last_sequence=0,
-            metadata_json=metadata,
-        )
-        db.add(thread)
-        db.flush()
-        return thread
-
-    @staticmethod
-    def _existing_run(
-        db: Session,
-        user_id: int,
-        thread_ref_id: int,
-        idempotency_key: str,
-    ) -> Run | None:
-        return (
-            db.query(Run)
-            .filter(
-                Run.user_id == user_id,
-                Run.thread_ref_id == thread_ref_id,
-                Run.idempotency_key == idempotency_key,
-            )
-            .first()
-        )
+        raise AppError(ErrorCode.NOT_FOUND, "Thread 不存在", status_code=404)
 
     @staticmethod
     def _active_run(db: Session, thread_ref_id: int) -> Run | None:
@@ -319,31 +246,6 @@ class RunRepository:
             .first()
         )
 
-    def _load_reservation(
-        self,
-        username: str,
-        thread_id: str,
-        idempotency_key: str,
-    ) -> RunReservation | None:
-        db = self._session_factory()
-        try:
-            user = db.query(User).filter(User.username == username).first()
-            if not user:
-                return None
-            thread = self._thread_query(db, user.id, thread_id).first()
-            if not thread:
-                return None
-            run = self._existing_run(db, user.id, thread.id, idempotency_key)
-            if not run:
-                return None
-            return RunReservation(
-                run=self._record(run, thread_id),
-                created=False,
-                thread_version=thread.version,
-            )
-        finally:
-            db.close()
-
     def reserve(
         self,
         *,
@@ -351,17 +253,13 @@ class RunRepository:
         thread_id: str,
         message: str,
         idempotency_key: str,
-        request_hash: str | None = None,
         expected_thread_version: int | None = None,
-        model_name: str = "",
-        model_snapshot: ModelCatalogSnapshot | None = None,
         on_disconnect: str | None = None,
         multitask_strategy: MultitaskStrategy | str | None = None,
         title: str | None = None,
         tenant_id: str = "default",
         channel: str = "run",
         approved_tools: frozenset[str] = frozenset(),
-        _allow_implicit_thread: bool = False,
     ) -> RunReservation:
         thread_id = validate_thread_id(thread_id)
         key = self._validate_idempotency_key(idempotency_key)
@@ -376,19 +274,44 @@ class RunRepository:
             maximum=32,
         )
         normalized_approved_tools = self._approved_tools(approved_tools)
-        resolved_model_snapshot = model_snapshot or EMPTY_MODEL_CATALOG_SNAPSHOT
-        calculated_hash = request_hash or hash_run_request(
-            message,
-            model_name=model_name,
-            model_catalog_hash=resolved_model_snapshot.catalog_hash,
-            tenant_id=normalized_tenant,
-            channel=normalized_channel,
-            approved_tools=normalized_approved_tools,
-        )
         settings = get_settings().runs
         strategy = MultitaskStrategy(multitask_strategy or settings.multitask_strategy)
         now = utcnow()
         db = self._session_factory()
+        thread = None
+
+        def existing_reservation(thread: Thread) -> RunReservation | None:
+            # 重试只比对请求本身。部署配置变化不应重复创建消息。
+            row = (
+                db.query(Run, Message.content)
+                .outerjoin(Message, Message.id == Run.user_message_id)
+                .filter(
+                    Run.user_id == thread.user_id,
+                    Run.thread_ref_id == thread.id,
+                    Run.idempotency_key == key,
+                )
+                .first()
+            )
+            if row is None:
+                return None
+            run, original_message = row
+            if (
+                original_message != message
+                or run.tenant_id != normalized_tenant
+                or run.channel != normalized_channel
+                or frozenset(run.approved_tools_json) != normalized_approved_tools
+            ):
+                raise AppError(
+                    ErrorCode.IDEMPOTENCY_CONFLICT,
+                    "相同 idempotency_key 对应了不同请求",
+                    status_code=409,
+                )
+            return RunReservation(
+                run=self._record(run, thread_id),
+                created=False,
+                thread_version=thread.version,
+            )
+
         try:
             with db.begin():
                 user = db.query(User).filter(User.username == username).first()
@@ -398,26 +321,14 @@ class RunRepository:
                         "用户不存在或已失效",
                         status_code=401,
                     )
-                thread = self._get_or_create_thread(
+                thread = self._require_thread(
                     db,
                     user,
                     thread_id,
                     title=title,
-                    allow_create=_allow_implicit_thread,
                 )
-                existing = self._existing_run(db, user.id, thread.id, key)
-                if existing:
-                    if existing.request_hash != calculated_hash:
-                        raise AppError(
-                            ErrorCode.IDEMPOTENCY_CONFLICT,
-                            "相同 idempotency_key 对应了不同请求",
-                            status_code=409,
-                        )
-                    return RunReservation(
-                        run=self._record(existing, thread_id),
-                        created=False,
-                        thread_version=thread.version,
-                    )
+                if existing := existing_reservation(thread):
+                    return existing
 
                 if (
                     expected_thread_version is not None
@@ -455,10 +366,6 @@ class RunRepository:
                     approved_tools_json=sorted(normalized_approved_tools),
                     status=initial_status,
                     idempotency_key=key,
-                    request_hash=calculated_hash,
-                    model_name=model_name,
-                    model_catalog_hash=resolved_model_snapshot.catalog_hash,
-                    model_snapshot_json=resolved_model_snapshot.model_dump(mode="json"),
                     on_disconnect=on_disconnect or settings.disconnect_policy,
                     multitask_strategy=strategy.value,
                     fencing_token=1,
@@ -529,8 +436,7 @@ class RunRepository:
                 )
         except IntegrityError as exc:
             db.rollback()
-            existing = self._load_reservation(username, thread_id, key)
-            if existing and existing.run.request_hash == calculated_hash:
+            if thread is not None and (existing := existing_reservation(thread)):
                 return existing
             raise AppError(
                 ErrorCode.RUN_ACTIVE,
@@ -646,9 +552,26 @@ class RunRepository:
         db = self._session_factory()
         try:
             row = (
-                db.query(Run, Thread, User)
+                db.query(
+                    Run,
+                    Thread.thread_id,
+                    Thread.metadata_json,
+                    User.role,
+                    Message.sequence,
+                    Message.content,
+                )
+                .select_from(Run)
                 .join(Thread, Thread.id == Run.thread_ref_id)
                 .join(User, User.id == Run.user_id)
+                .outerjoin(
+                    Message,
+                    and_(
+                        Message.id == Run.user_message_id,
+                        Message.thread_ref_id == Run.thread_ref_id,
+                        Message.run_id == Run.id,
+                        Message.message_type == "human",
+                    ),
+                )
                 .filter(Run.id == run_id, User.username == username)
                 .first()
             )
@@ -658,7 +581,7 @@ class RunRepository:
                     "Run 不存在",
                     status_code=404,
                 )
-            run, thread, user = row
+            run, thread_id, metadata, role, sequence, user_text = row
             self._assert_fencing(run, fencing_token)
             if (
                 run.status != RunStatus.RUNNING.value
@@ -669,69 +592,37 @@ class RunRepository:
                     "当前 worker 不再拥有该 Run",
                     status_code=409,
                 )
-            user_message = (
-                db.query(Message)
-                .filter(
-                    Message.id == run.user_message_id,
-                    Message.thread_ref_id == thread.id,
-                    Message.run_id == run.id,
-                )
-                .first()
-            )
-            if not user_message or user_message.message_type != "human":
+            if sequence is None:
                 raise AppError(
                     ErrorCode.RUN_STATE_CONFLICT,
                     "Run 缺少已预留的用户消息",
                     status_code=409,
                 )
             history_rows = (
-                db.query(Message)
+                db.query(Message.message_type, Message.content)
                 .filter(
-                    Message.thread_ref_id == thread.id,
-                    Message.sequence < user_message.sequence,
+                    Message.thread_ref_id == run.thread_ref_id,
+                    Message.sequence < sequence,
+                    Message.message_type.in_(("human", "ai", "system")),
                     Message.status == "completed",
                 )
                 .order_by(Message.sequence.asc())
                 .all()
             )
-            try:
-                model_snapshot = ModelCatalogSnapshot.model_validate(
-                    run.model_snapshot_json
-                )
-            except ValidationError as exc:
-                raise AppError(
-                    ErrorCode.RUN_STATE_CONFLICT,
-                    "Run 的模型快照无效",
-                    status_code=409,
-                    category="model",
-                    stage="snapshot",
-                ) from exc
-            if model_snapshot.catalog_hash != run.model_catalog_hash:
-                raise AppError(
-                    ErrorCode.RUN_STATE_CONFLICT,
-                    "Run 的模型目录哈希不匹配",
-                    status_code=409,
-                    category="model",
-                    stage="snapshot",
-                )
             return RunExecutionSnapshot(
-                run=self._record(run, thread.thread_id),
-                user_db_id=user.id,
-                username=user.username,
-                role=user.role,
+                run=self._record(run, thread_id),
+                user_db_id=run.user_id,
+                username=username,
+                role=role,
                 tenant_id=run.tenant_id,
                 channel=run.channel,
                 approved_tools=frozenset(run.approved_tools_json or ()),
-                user_text=user_message.content,
+                user_text=user_text,
                 history=tuple(
                     ExecutionMessage(role=item.message_type, content=item.content)
                     for item in history_rows
-                    if item.message_type in {"human", "ai", "system"}
                 ),
-                persistent_note=str(
-                    (thread.metadata_json or {}).get("persistent_note") or ""
-                ),
-                model_snapshot=model_snapshot,
+                persistent_note=str((metadata or {}).get("persistent_note") or ""),
             )
         finally:
             db.close()
@@ -744,7 +635,6 @@ class RunRepository:
         fencing_token: int,
         name: str,
         version: str,
-        content_hash: str,
         source: str,
     ) -> RunRecord:
         """Persist the immutable Skill snapshot selected by the current owner."""
@@ -779,10 +669,9 @@ class RunRepository:
             existing = (
                 run.skill_name,
                 run.skill_version,
-                run.skill_content_hash,
                 run.skill_activation_source,
             )
-            requested = (name, version, content_hash, source)
+            requested = (name, version, source)
             if any(existing):
                 if existing != requested:
                     raise AppError(
@@ -793,7 +682,6 @@ class RunRepository:
             else:
                 run.skill_name = name
                 run.skill_version = version
-                run.skill_content_hash = content_hash
                 run.skill_activation_source = source
                 db.commit()
                 db.refresh(run)
@@ -810,14 +698,12 @@ class RunRepository:
         run_id: str,
         worker_id: str,
         fencing_token: int,
-        audit_key: str,
-        tool_call_id: str | None,
+        tool_call_id: str,
         tool_name: str,
         tool_version: str,
         decision: str,
         reason_code: str | None,
         policy_version: str | None,
-        policy_hash: str | None,
         success: bool,
         error_code: str | None,
         duration_ms: int,
@@ -828,10 +714,6 @@ class RunRepository:
 
         db = self._session_factory()
         try:
-            if len(audit_key) != 64 or any(
-                character not in "0123456789abcdef" for character in audit_key
-            ):
-                raise ValueError("audit_key must be a lowercase SHA-256 digest")
             row = (
                 db.query(Run, Thread)
                 .join(Thread, Thread.id == Run.thread_ref_id)
@@ -856,75 +738,33 @@ class RunRepository:
                     "当前 worker 不再拥有该 Run",
                     status_code=409,
                 )
-            normalized_tool_call_id = tool_call_id[:128] if tool_call_id else None
-            normalized_tool_name = tool_name[:128]
-            normalized_tool_version = tool_version[:64]
-            normalized_decision = decision[:32]
-            normalized_reason_code = reason_code[:64] if reason_code else None
-            normalized_policy_version = policy_version[:64] if policy_version else None
-            normalized_policy_hash = policy_hash or None
-            if normalized_policy_hash is not None and (
-                len(normalized_policy_hash) != 64
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in normalized_policy_hash
-                )
-            ):
-                raise ValueError("policy_hash must be a lowercase SHA-256 digest")
-            normalized_success = bool(success)
-            normalized_error_code = error_code[:64] if error_code else None
-            normalized_duration_ms = max(int(duration_ms), 0)
-            normalized_result_size = max(int(result_size), 0)
-            safe_metadata = dict(metadata or {})
-            safe_metadata.update(
-                {
+            identity = dict(
+                run_id=run.id, tool_name=tool_name, tool_call_id=tool_call_id
+            )
+            values = dict(
+                tool_version=tool_version[:64],
+                skill_name=run.skill_name or "",
+                decision=decision[:32],
+                reason_code=reason_code[:64] if reason_code else None,
+                policy_version=policy_version[:64] if policy_version else None,
+                success=bool(success),
+                error_code=error_code[:64] if error_code else None,
+                duration_ms=max(int(duration_ms), 0),
+                result_size=max(int(result_size), 0),
+                metadata_json={
+                    **(metadata or {}),
                     "skill_name": run.skill_name or "",
                     "skill_version": run.skill_version or "",
-                }
+                },
             )
-            expected = (
-                normalized_tool_call_id,
-                normalized_tool_name,
-                normalized_tool_version,
-                run.skill_name or "",
-                normalized_decision,
-                normalized_reason_code,
-                normalized_policy_version,
-                normalized_policy_hash,
-                normalized_success,
-                normalized_error_code,
-                normalized_duration_ms,
-                normalized_result_size,
-                safe_metadata,
-            )
-            existing = (
-                db.query(ToolAudit)
-                .filter(
-                    ToolAudit.run_id == run.id,
-                    ToolAudit.audit_key == audit_key,
-                )
-                .first()
-            )
+            existing = db.query(ToolAudit).filter_by(**identity).one_or_none()
             if existing is not None:
-                actual = (
-                    existing.tool_call_id,
-                    existing.tool_name,
-                    existing.tool_version,
-                    existing.skill_name,
-                    existing.decision,
-                    existing.reason_code,
-                    existing.policy_version,
-                    existing.policy_hash,
-                    existing.success,
-                    existing.error_code,
-                    existing.duration_ms,
-                    existing.result_size,
-                    existing.metadata_json,
-                )
-                if actual != expected:
+                if any(
+                    getattr(existing, key) != value for key, value in values.items()
+                ):
                     raise AppError(
                         ErrorCode.RUN_STATE_CONFLICT,
-                        "重复工具审计键与既有结果不一致",
+                        "同一次工具调用的审计结果不一致",
                         status_code=409,
                     )
                 return
@@ -932,21 +772,8 @@ class RunRepository:
                 ToolAudit(
                     user_id=run.user_id,
                     thread_id=thread.thread_id,
-                    run_id=run.id,
-                    audit_key=audit_key,
-                    tool_call_id=normalized_tool_call_id,
-                    tool_name=normalized_tool_name,
-                    tool_version=normalized_tool_version,
-                    skill_name=run.skill_name or "",
-                    decision=normalized_decision,
-                    reason_code=normalized_reason_code,
-                    policy_version=normalized_policy_version,
-                    policy_hash=normalized_policy_hash,
-                    success=normalized_success,
-                    error_code=normalized_error_code,
-                    duration_ms=normalized_duration_ms,
-                    result_size=normalized_result_size,
-                    metadata_json=safe_metadata,
+                    **identity,
+                    **values,
                 )
             )
             db.commit()
@@ -1068,52 +895,6 @@ class RunRepository:
         finally:
             db.close()
 
-    def set_waiting_input(
-        self,
-        *,
-        run_id: str,
-        worker_id: str,
-        fencing_token: int,
-    ) -> RunRecord:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                run = db.query(Run).filter(Run.id == run_id).with_for_update().first()
-                if not run:
-                    raise AppError(
-                        ErrorCode.RUN_NOT_FOUND, "Run 不存在", status_code=404
-                    )
-                self._assert_fencing(run, fencing_token)
-                if run.owner_worker_id != worker_id:
-                    raise AppError(
-                        ErrorCode.RUN_STATE_CONFLICT,
-                        "当前 worker 不再拥有该 Run",
-                        status_code=409,
-                    )
-                self._transition(run, RunStatus.WAITING_INPUT)
-                run.owner_worker_id = None
-                run.lease_expires_at = None
-                thread = db.query(Thread).filter(Thread.id == run.thread_ref_id).first()
-                if run.assistant_message_id:
-                    message = (
-                        db.query(Message)
-                        .filter(Message.id == run.assistant_message_id)
-                        .first()
-                    )
-                    if message:
-                        message.status = "waiting_input"
-                        message.updated_at = utcnow()
-                append_event_in_session(
-                    db,
-                    run=run,
-                    thread_id=thread.thread_id,
-                    event_type=RunEventType.RUN_WAITING_INPUT,
-                    data={"status": run.status},
-                )
-                return self._record(run, thread.thread_id)
-        finally:
-            db.close()
-
     def mark_cancelling(self, *, username: str, run_id: str) -> RunRecord:
         db = self._session_factory()
         try:
@@ -1220,12 +1001,6 @@ class RunRepository:
                     .with_for_update()
                     .first()
                 )
-                assistant = (
-                    db.query(Message)
-                    .filter(Message.id == run.assistant_message_id)
-                    .with_for_update()
-                    .first()
-                )
                 self._assert_fencing(run, fencing_token)
                 if _lease_expired_before is not None and (
                     run.status
@@ -1265,11 +1040,29 @@ class RunRepository:
                 run.input_tokens = max(0, input_tokens)
                 run.output_tokens = max(0, output_tokens)
                 run.cost = Decimal(str(cost))
-                if assistant:
-                    assistant.content = content
-                    assistant.status = self._message_status(target, partial)
-                    assistant.rag_trace = rag_trace
-                    assistant.updated_at = now
+                assistant = (
+                    db.query(Message)
+                    .filter_by(
+                        id=run.assistant_message_id,
+                        thread_ref_id=thread.id,
+                        run_id=run.id,
+                        message_type="ai",
+                    )
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if assistant is None:
+                    raise AppError(
+                        ErrorCode.RUN_STATE_CONFLICT,
+                        "Run 缺少所属的助手消息",
+                        status_code=409,
+                    )
+                assistant.content = content
+                assistant.status = self._message_status(target, partial)
+                assistant.rag_trace = rag_trace
+                assistant.updated_at = now
+                if target == RunStatus.SUCCEEDED.value:
+                    link_final_evidence(db, assistant)
                 thread.updated_at = now
                 if input_tokens or output_tokens or Decimal(str(cost)) != Decimal("0"):
                     append_event_in_session(
@@ -1288,16 +1081,7 @@ class RunRepository:
                     run=run,
                     thread_id=thread.thread_id,
                     event_type=RunEventType.MESSAGE_COMPLETED,
-                    data={
-                        "message_id": run.assistant_message_id,
-                        "content": content,
-                        "status": (
-                            assistant.status
-                            if assistant
-                            else self._message_status(target, partial)
-                        ),
-                        "rag_trace": rag_trace,
-                    },
+                    completed_message=assistant,
                 )
                 terminal_type = {
                     RunStatus.SUCCEEDED.value: RunEventType.RUN_COMPLETED,

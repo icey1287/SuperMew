@@ -98,7 +98,7 @@ uv run --frozen pytest -q tests/test_sql_policy.py tests/test_sql_assistant.py \
 2. 小型聚合 `SELECT` 成功，DDL/DML、多 statement、锁查询、越权表和高成本查询全部返回稳定
    policy error。
 
-同时确认 audit 中有 literal-redacted query shape fingerprint、结果规模和 outcome，但没有
+同时确认 audit 中有 Run 和工具调用 ID、结果规模和执行状态，但没有
 DSN、密码、原始 SQL、literal、表中值或内部异常文本。
 
 ## 常见故障

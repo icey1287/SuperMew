@@ -17,12 +17,12 @@ class RedisEventTransport:
         self.redis_url = redis_url or settings.storage.redis_url.get_secret_value()
         self.key_prefix = key_prefix or settings.storage.redis_key_prefix
         self.maxlen = settings.runs.redis_stream_maxlen
-        self._client = None
+        self._client: redis_async.Redis[str] | None = None
 
     def _stream_key(self, run_id: str) -> str:
         return f"{self.key_prefix}:run_events:v1:{run_id}"
 
-    def _get_client(self):
+    def _get_client(self) -> redis_async.Redis[str]:
         if self._client is None:
             self._client = redis_async.Redis.from_url(
                 self.redis_url,

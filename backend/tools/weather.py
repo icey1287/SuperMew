@@ -3,6 +3,7 @@ import time
 from typing import Optional
 
 import requests
+from langchain_core.tools import BaseTool, tool
 
 from backend.runs.request_context import RunRequestContext
 from backend.providers import (
@@ -13,11 +14,6 @@ from backend.providers import (
     ProviderOperation,
     ProviderPolicy,
 )
-
-try:
-    from langchain_core.tools import tool
-except ImportError:
-    from langchain_core.tools import tool
 
 AMAP_WEATHER_API = os.getenv("AMAP_WEATHER_API")
 AMAP_API_KEY = os.getenv("AMAP_API_KEY")
@@ -159,7 +155,7 @@ def get_current_weather_tool(location: str, extensions: Optional[str] = "base") 
     return get_current_weather(location, extensions)
 
 
-def make_weather_tool(ctx: RunRequestContext):
+def make_weather_tool(ctx: RunRequestContext) -> BaseTool:
     """Build a request-owned weather Adapter with Run deadline/cancellation."""
 
     @tool("get_current_weather")

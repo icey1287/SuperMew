@@ -13,11 +13,11 @@ from backend.core.errors import AppError, ErrorCode
 from backend.db.models import Base, Message, Run, RunEvent, User
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
 from backend.runs.cancellation import CancellationRegistry, RunExecutionManager
+from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
 from backend.runs.state import RunStatus
 from backend.schemas.runs import RunResponse
-from tests.support import static_model_control
 
 
 class FakeCancellationTransport:
@@ -52,11 +52,10 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
                     User(username="bob", password_hash="hash", role="user"),
                 ]
             )
+        self.threads = ThreadRepository(self.Session)
         self.repository = RunRepository(self.Session)
         self.service = RunService(
             self.repository,
-            model_control=static_model_control,
-            _allow_implicit_threads=True,
         )
         self.registry = CancellationRegistry(transport=None)
         self.manager = RunExecutionManager(self.service, self.registry)
@@ -65,6 +64,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.engine.dispose()
 
     def create(self):
+        self.threads.create_thread(username="alice", thread_id="thread-1")
         return self.service.create_run(
             username="alice",
             thread_id="thread-1",
@@ -86,7 +86,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(60)
             return "unreachable"
 
-        task = self.manager.spawn(run=claimed, runner=runner)
+        task = asyncio.create_task(self.manager.execute(run=claimed, runner=runner))
         await started.wait()
         cancelling = self.service.request_cancel(
             username="alice",
@@ -271,7 +271,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(RunStatus.CANCELLED, response.status)
 
     async def test_closed_request_context_keeps_provider_cancellation_probe(self):
-        context = RunRequestContext.for_sync(user_id="alice", thread_id="thread-1")
+        context = RunRequestContext.create(user_id="alice", thread_id="thread-1")
         context.configure_provider_runtime(cancellation_probe=lambda: True)
 
         context.close()
@@ -364,7 +364,7 @@ class CancellationTests(unittest.IsolatedAsyncioTestCase):
                     operation=ProviderOperation.MODEL,
                 ) from cause
 
-        task = self.manager.spawn(run=claimed, runner=runner)
+        task = asyncio.create_task(self.manager.execute(run=claimed, runner=runner))
         await started.wait()
         cancelling = self.service.request_cancel(
             username="alice",

@@ -20,7 +20,7 @@ def _doc(name: str, text: str) -> dict:
     }
 
 
-def test_pack_evidence_keeps_complete_ranked_chunks_and_renumbers_citations():
+def test_pack_evidence_keeps_complete_ranked_chunks_and_original_citations():
     documents = [
         _doc("first.md", "a" * 60),
         _doc("oversized.md", "b" * 500),
@@ -35,10 +35,55 @@ def test_pack_evidence_keeps_complete_ranked_chunks_and_renumbers_citations():
         "third.md",
     ]
     assert "[1] first.md" in packed.text
-    assert "[2] third.md" in packed.text
+    assert "[3] third.md" in packed.text
     assert "oversized.md" not in packed.text
     assert packed.omitted_count == 1
     assert packed.truncated_count == 0
+
+
+def test_evidence_distinguishes_section_and_sheet_from_pdf_page_number():
+    evidence = [
+        {**_doc("a.html", "正文"), "file_type": "HTML", "section_id": "续航与充电"},
+        {**_doc("b.xls", "数据"), "file_type": "Excel", "section_id": "电池容量"},
+        {**_doc("c.html", "正文"), "file_type": "HTML", "section_id": "page:1"},
+        {**_doc("d.pdf", "正文"), "file_type": "PDF"},
+        {**_doc("e.docx", "正文"), "file_type": "Word", "page_number": 0},
+    ]
+
+    packed = pack_evidence(evidence, maximum_characters=1000)
+
+    assert "[1] a.html (章节 续航与充电)" in packed.text
+    assert "[2] b.xls (工作表 电池容量)" in packed.text
+    assert "[3] c.html (第 1 节)" in packed.text
+    assert "[4] d.pdf (Page 1)" in packed.text
+    assert "[5] e.docx:" in packed.text
+    assert list(packed.documents) == evidence
+
+
+def test_tool_and_hitl_prompts_reference_the_same_positions_as_the_desktop():
+    from backend.runs.agent_executor import _resume_answer_prompt
+
+    docs = [_doc("a", "one"), _doc("b", "long" * 200), _doc("c", "three")]
+    trace = {"retrieved_chunks": docs, "route": "answer"}
+    stored = []
+    ctx = SimpleNamespace(store_rag_trace=stored.append)
+    result = {"rag_trace": trace, "docs": docs, "original_question": "why?"}
+    with (
+        patch(
+            "backend.tools.knowledge.agent_evidence_character_budget", return_value=90
+        ),
+        patch(
+            "backend.runs.agent_executor.agent_evidence_character_budget",
+            return_value=90,
+        ),
+    ):
+        rendered = _render_rag_result(ctx, result)
+        resumed = _resume_answer_prompt(result, "clarification")
+
+    assert stored[0]["retrieved_chunks"] == docs
+    for prompt in (rendered, resumed):
+        assert "[1] a " in prompt and "[3] c " in prompt
+        assert "[2] c " not in prompt and "long" not in prompt
 
 
 def test_pack_evidence_truncates_only_when_no_complete_chunk_can_fit():
@@ -77,8 +122,7 @@ def test_grader_evidence_budget_is_independent_from_answer_context():
 
 def test_knowledge_tool_result_is_bounded_before_entering_agent_history():
     context = SimpleNamespace(
-        store_checkpoint_pause=lambda _pause: None,
-        store_rag_trace=lambda _trace, _resume: None,
+        store_rag_trace=lambda _trace: None,
     )
     result = {
         "docs": [_doc(f"doc-{index}.md", str(index) * 900) for index in range(6)],

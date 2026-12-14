@@ -18,7 +18,6 @@ env:
   APP_ENV: test
   DATABASE_URL: "sqlite+pysqlite:///:memory:"
   JWT_SECRET_KEY: ci-only-secret-ci-only-secret-ci-only-secret
-  SANDBOX_ENABLED: "false"
 
 jobs:
   backend-quality:
@@ -56,31 +55,22 @@ jobs:
       - name: Lint and reject known blocking calls in async functions
         run: uv run --no-sync ruff check .
 
-      - name: Type-check critical interfaces
+      - name: Type-check the entire backend
         run: uv run --no-sync mypy
 
       - name: Verify generated contracts
         run: |
           uv run --no-sync python scripts/generate_contract_types.py --check
-          uv run --no-sync python scripts/generate_rag_eval_schemas.py --check
 
       - name: Validate Skill and Tool Registry
         run: uv run --no-sync python -m backend.tools.registry_cli validate
 
-      - name: Exercise SQLite migration compatibility tests
-        run: >-
-          uv run --no-sync pytest -q
-          tests/test_migrations.py
-          tests/test_document_catalog_migration.py
-          tests/test_indexing_worker_migration.py
-
-      - name: Exercise production Alembic chain on PostgreSQL
+      - name: Verify fresh Alembic schema on PostgreSQL
         env:
           DATABASE_URL: postgresql+psycopg2://supermew_ci:ci-only-password@127.0.0.1:5432/supermew_ci
         run: |
           uv run --no-sync alembic upgrade head
-          uv run --no-sync alembic downgrade -1
-          uv run --no-sync alembic upgrade head
+          MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py::test_postgres_fresh_baseline
 
       - name: Verify cross-instance refresh rotation on PostgreSQL
         env:
@@ -88,16 +78,6 @@ jobs:
         run: >-
           uv run --no-sync pytest -q
           tests/test_auth_postgres_integration.py
-
-      - name: Rebuild committed RAG baseline
-        run: |
-          uv run --no-sync python scripts/evaluate_rag.py score \
-            --dataset evals/rag/rag_smoke_v1.json \
-            --observations evals/rag/offline_smoke_observations_v1.json \
-            --gates evals/rag/gates_v1.json \
-            --report /tmp/rebuilt-rag-baseline.json \
-            --fail-on-regression
-          cmp /tmp/rebuilt-rag-baseline.json evals/rag/baseline_v1.json
 
       - name: Check deterministic non-model runtime baseline
         run: >-

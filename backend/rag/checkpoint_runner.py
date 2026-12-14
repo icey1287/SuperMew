@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from uuid import uuid4
 
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,97 +17,41 @@ from backend.db.models import Message, Thread, Run, RunCheckpoint, User, utcnow
 from backend.events.generated.run_event_v1 import RunEventType
 from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
-from backend.rag.runtime_context import bind_rag_runtime_context
+from backend.rag.checkpoint_state import (
+    compact_hitl_state,
+    compact_resume_result,
+    read_resume_state,
+    restore_resume_result,
+)
+from backend.rag.outcomes import needs_human_input
 from backend.runs.state import RunStatus
 
 
 SessionFactory = Callable[[], Session]
 
 
-_RAG_TRACE_BULK_FIELDS = {
-    "retrieved_chunks",
-    "initial_retrieved_chunks",
-    "rewrite_retrieved_chunks",
-    "hitl_targeted_retrieved_chunks",
-    "sub_traces",
-}
-
-
-def _jsonable(value):
-    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
-
-
-def _compact_hitl_state(state: dict) -> dict:
-    compact = dict(state)
-    for key in ("docs", "context", "sub_results"):
-        compact.pop(key, None)
-    trace = state.get("rag_trace")
-    if isinstance(trace, dict):
-        compact["rag_trace"] = {
-            key: value
-            for key, value in trace.items()
-            if key not in _RAG_TRACE_BULK_FIELDS
-        }
-    return _jsonable(compact)
-
-
-def _compact_resume_result(state: dict) -> dict:
-    compact = _compact_hitl_state(state)
-    compact["docs"] = _jsonable(state.get("docs") or [])
-    return compact
-
-
-def _restore_resume_result(state: dict) -> dict:
-    restored = dict(state)
-    docs = list(restored.get("docs") or [])
-    if docs:
-        trace = dict(restored.get("rag_trace") or {})
-        trace.setdefault("retrieved_chunks", docs)
-        if trace.get("hitl_resumed"):
-            trace.setdefault("hitl_targeted_retrieved_chunks", docs)
-        restored["rag_trace"] = trace
-    return restored
-
-
-def _assert_checkpoint_tenant(
-    state: dict,
-    context: RunRequestContext,
-) -> str:
-    checkpoint_tenant = state.get("tenant_id")
-    if not isinstance(checkpoint_tenant, str) or not checkpoint_tenant.strip():
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 缺少 tenant 上下文",
-            status_code=409,
-        )
-    checkpoint_tenant = checkpoint_tenant.strip()
-    try:
-        context_tenant = context.require_tenant_id()
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL 恢复缺少 tenant 上下文",
-            status_code=409,
-        ) from exc
-    if checkpoint_tenant != context_tenant:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint tenant 不匹配",
-            status_code=409,
-        )
-    return checkpoint_tenant
-
-
 @dataclass(frozen=True)
 class CheckpointPause:
-    run_id: str
     checkpoint_id: str
-    interrupt_id: str
     hitl_token: str
+    original_question: str
     prompt: str
     options: list[str]
-    route: str | None
-    retrieval_status: str | None
+    route: str
+    retrieval_status: str
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: RunCheckpoint) -> CheckpointPause:
+        state = checkpoint.state_json
+        return cls(
+            checkpoint_id=checkpoint.checkpoint_id,
+            hitl_token=checkpoint.hitl_token,
+            original_question=state["original_question"],
+            prompt=state["hitl_prompt"],
+            options=state["hitl_options"],
+            route=state["route"],
+            retrieval_status=state["retrieval_status"],
+        )
 
 
 @dataclass(frozen=True)
@@ -115,7 +60,6 @@ class ConsumedResume:
     thread_id: str
     answer: str
     state: dict
-    next_nodes: tuple[str, ...]
     fencing_token: int
     already_consumed: bool
     should_resume: bool
@@ -130,7 +74,6 @@ class ResumeAccessState:
     role: str
     skill_name: str | None
     skill_version: str | None
-    skill_content_hash: str | None
     skill_activation_source: str | None
 
 
@@ -163,12 +106,10 @@ class HitlCheckpointRepository:
         run_id: str,
         worker_id: str,
         fencing_token: int,
-        checkpoint_id: str,
-        interrupt_id: str,
-        interrupt_value: dict,
         state: dict,
-        next_nodes: tuple[str, ...],
     ) -> CheckpointPause:
+        hitl_round = len(state["hitl_answers"])
+        checkpoint_id = f"{run_id}:hitl:{hitl_round}"
         db = self._session_factory()
         try:
             with db.begin():
@@ -192,22 +133,7 @@ class HitlCheckpointRepository:
                             "Run fencing token 已失效",
                             status_code=409,
                         )
-                    if existing.interrupt_id != interrupt_id:
-                        raise AppError(
-                            ErrorCode.RUN_STATE_CONFLICT,
-                            "checkpoint interrupt 标识不匹配",
-                            status_code=409,
-                        )
-                    return CheckpointPause(
-                        run_id=run_id,
-                        checkpoint_id=checkpoint_id,
-                        interrupt_id=existing.interrupt_id or interrupt_id,
-                        hitl_token=existing.hitl_token or "",
-                        prompt=str(interrupt_value.get("prompt") or ""),
-                        options=list(interrupt_value.get("options") or []),
-                        route=interrupt_value.get("route"),
-                        retrieval_status=interrupt_value.get("retrieval_status"),
-                    )
+                    return CheckpointPause.from_checkpoint(existing)
                 if existing:
                     raise AppError(
                         ErrorCode.RUN_STATE_CONFLICT,
@@ -231,16 +157,11 @@ class HitlCheckpointRepository:
                     )
 
                 thread = db.query(Thread).filter(Thread.id == run.thread_ref_id).one()
-                hitl_token = f"hitl_{uuid4().hex}"
                 checkpoint = RunCheckpoint(
                     run_id=run.id,
-                    thread_ref_id=thread.id,
-                    user_id=run.user_id,
                     checkpoint_id=checkpoint_id,
-                    hitl_token=hitl_token,
-                    interrupt_id=interrupt_id,
-                    state_json=_jsonable(state),
-                    next_nodes_json=list(next_nodes),
+                    hitl_token=f"hitl_{uuid4().hex}",
+                    state_json=compact_hitl_state(state),
                     created_at=utcnow(),
                     updated_at=utcnow(),
                 )
@@ -265,29 +186,15 @@ class HitlCheckpointRepository:
                     event_type=RunEventType.RUN_WAITING_INPUT,
                     data={"status": run.status},
                 )
+                pause = CheckpointPause.from_checkpoint(checkpoint)
                 append_event_in_session(
                     db,
                     run=run,
                     thread_id=thread.thread_id,
                     event_type=RunEventType.HITL_REQUIRED,
-                    data={
-                        "hitl_token": hitl_token,
-                        "checkpoint_id": checkpoint_id,
-                        **_jsonable(interrupt_value),
-                    },
+                    data=asdict(pause),
                 )
-                return CheckpointPause(
-                    run_id=run_id,
-                    checkpoint_id=checkpoint_id,
-                    interrupt_id=interrupt_id,
-                    hitl_token=hitl_token,
-                    prompt=str(interrupt_value.get("prompt") or ""),
-                    options=[
-                        str(item) for item in (interrupt_value.get("options") or [])
-                    ],
-                    route=interrupt_value.get("route"),
-                    retrieval_status=interrupt_value.get("retrieval_status"),
-                )
+                return pause
         finally:
             db.close()
 
@@ -347,11 +254,9 @@ class HitlCheckpointRepository:
                         role=user.role,
                         skill_name=run.skill_name,
                         skill_version=run.skill_version,
-                        skill_content_hash=run.skill_content_hash,
                         skill_activation_source=run.skill_activation_source,
                     )
                 )
-                payload = {"answer": clean_answer}
                 conflicting_key = (
                     db.query(RunCheckpoint.id)
                     .filter(
@@ -370,7 +275,7 @@ class HitlCheckpointRepository:
                 if checkpoint.consumed_at is not None:
                     same_request = (
                         checkpoint.resume_idempotency_key == idempotency_key
-                        and checkpoint.resume_payload_json == payload
+                        and checkpoint.resume_answer == clean_answer
                     )
                     if not same_request:
                         raise AppError(
@@ -416,8 +321,7 @@ class HitlCheckpointRepository:
                         checkpoint_id=checkpoint.checkpoint_id,
                         thread_id=thread.thread_id,
                         answer=clean_answer,
-                        state=_jsonable(checkpoint.state_json),
-                        next_nodes=tuple(checkpoint.next_nodes_json or ()),
+                        state=read_resume_state(db, run, checkpoint),
                         fencing_token=run.fencing_token,
                         already_consumed=True,
                         should_resume=should_resume,
@@ -428,22 +332,26 @@ class HitlCheckpointRepository:
                         f"状态为 {run.status} 的 Run 不能恢复",
                         status_code=409,
                     )
-                checkpoint.consumed_at = utcnow()
+                now = utcnow()
+                # 首次消费断点时只补回人的等待时间。重试和 worker 再次领取走上面的幂等分支。
+                if run.deadline_at is not None and now > checkpoint.created_at:
+                    run.deadline_at += now - checkpoint.created_at
+                checkpoint.consumed_at = now
                 checkpoint.resume_idempotency_key = idempotency_key
-                checkpoint.resume_payload_json = payload
-                checkpoint.updated_at = utcnow()
+                checkpoint.resume_answer = clean_answer
+                checkpoint.updated_at = now
                 if worker_id:
                     run.status = RunStatus.RUNNING.value
                     run.owner_worker_id = worker_id
                     run.fencing_token += 1
-                    run.lease_expires_at = utcnow() + timedelta(
+                    run.lease_expires_at = now + timedelta(
                         seconds=get_settings().worker.lease_seconds
                     )
                 else:
                     run.status = RunStatus.PENDING.value
                     run.owner_worker_id = None
                     run.lease_expires_at = None
-                run.updated_at = utcnow()
+                run.updated_at = now
                 if run.assistant_message_id:
                     message = (
                         db.query(Message)
@@ -452,7 +360,7 @@ class HitlCheckpointRepository:
                     )
                     if message:
                         message.status = "streaming"
-                        message.updated_at = utcnow()
+                        message.updated_at = now
                 append_event_in_session(
                     db,
                     run=run,
@@ -481,8 +389,7 @@ class HitlCheckpointRepository:
                     checkpoint_id=checkpoint.checkpoint_id,
                     thread_id=thread.thread_id,
                     answer=clean_answer,
-                    state=_jsonable(checkpoint.state_json),
-                    next_nodes=tuple(checkpoint.next_nodes_json or ()),
+                    state=dict(checkpoint.state_json),
                     fencing_token=run.fencing_token,
                     already_consumed=False,
                     should_resume=bool(worker_id),
@@ -540,50 +447,68 @@ class HitlCheckpointRepository:
                         "当前 worker 不再拥有该 Run",
                         status_code=409,
                     )
-                checkpoint.state_json = _compact_resume_result(state)
-                checkpoint.next_nodes_json = []
+                checkpoint.state_json = compact_resume_result(state)
                 checkpoint.updated_at = utcnow()
         finally:
             db.close()
 
     def list_pending_resumes(self, *, limit: int = 500) -> list[PendingResume]:
-        db = self._session_factory()
-        try:
-            rows = (
-                db.query(RunCheckpoint, Run, User)
-                .join(Run, Run.id == RunCheckpoint.run_id)
-                .join(User, User.id == Run.user_id)
-                .filter(
-                    Run.status == RunStatus.PENDING.value,
-                    RunCheckpoint.consumed_at.is_not(None),
-                    RunCheckpoint.resume_idempotency_key.is_not(None),
-                )
-                .order_by(RunCheckpoint.consumed_at.desc())
-                .limit(max(1, min(limit, 5000)))
-                .all()
+        """每个待处理 Run 只加载最近一轮的恢复参数，避免取回正文和快照。"""
+        latest_id = (
+            select(func.max(RunCheckpoint.id))
+            .where(RunCheckpoint.run_id == Run.id)
+            .correlate(Run)
+            .scalar_subquery()
+        )
+        statement = (
+            select(
+                User.username,
+                Run.id.label("run_id"),
+                RunCheckpoint.hitl_token,
+                RunCheckpoint.resume_answer.label("answer"),
+                RunCheckpoint.resume_idempotency_key.label("idempotency_key"),
             )
-            pending: list[PendingResume] = []
-            seen: set[str] = set()
-            for checkpoint, run, user in rows:
-                if run.id in seen:
-                    continue
-                payload = checkpoint.resume_payload_json or {}
-                answer = str(payload.get("answer") or "").strip()
-                if not answer or not checkpoint.resume_idempotency_key:
-                    continue
-                seen.add(run.id)
-                pending.append(
-                    PendingResume(
-                        username=user.username,
-                        run_id=run.id,
-                        hitl_token=checkpoint.hitl_token or "",
-                        answer=answer,
-                        idempotency_key=checkpoint.resume_idempotency_key,
-                    )
-                )
-            return pending
-        finally:
-            db.close()
+            .select_from(Run)
+            .join(User, User.id == Run.user_id)
+            .join(RunCheckpoint, RunCheckpoint.id == latest_id)
+            .where(
+                Run.status == RunStatus.PENDING.value,
+                RunCheckpoint.consumed_at.is_not(None),
+            )
+            .order_by(RunCheckpoint.consumed_at.desc())
+            .limit(max(1, min(limit, 5000)))
+        )
+        with self._session_factory() as db:
+            return [PendingResume(**row) for row in db.execute(statement).mappings()]
+
+
+def assert_checkpoint_tenant(
+    state: dict,
+    context: RunRequestContext,
+) -> str:
+    checkpoint_tenant = state.get("tenant_id")
+    if not isinstance(checkpoint_tenant, str) or not checkpoint_tenant.strip():
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint 缺少 tenant 上下文",
+            status_code=409,
+        )
+    checkpoint_tenant = checkpoint_tenant.strip()
+    try:
+        context_tenant = context.require_tenant_id()
+    except ValueError as exc:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL 恢复缺少 tenant 上下文",
+            status_code=409,
+        ) from exc
+    if checkpoint_tenant != context_tenant:
+        raise AppError(
+            ErrorCode.RUN_STATE_CONFLICT,
+            "HITL checkpoint tenant 不匹配",
+            status_code=409,
+        )
+    return checkpoint_tenant
 
 
 class CheckpointedRagRunner:
@@ -594,7 +519,7 @@ class CheckpointedRagRunner:
     ) -> None:
         self.checkpoints = checkpoint_repository or HitlCheckpointRepository()
 
-    def _outcome(
+    def record_result(
         self,
         *,
         result: dict,
@@ -603,36 +528,13 @@ class CheckpointedRagRunner:
         fencing_token: int,
         resumed_checkpoint_id: str | None = None,
     ) -> RagRunOutcome:
-        from backend.rag.pipeline import _is_hitl_result
-
         pause = None
-        if _is_hitl_result(result):
-            trace = dict(result.get("rag_trace") or {})
-            hitl_round = len(result.get("hitl_answers") or [])
-            checkpoint_id = f"{run_id}:hitl:{hitl_round}"
-            interrupt_id = f"interrupt:{checkpoint_id}"
-            interrupt_value = {
-                "prompt": result.get("hitl_prompt")
-                or trace.get("hitl_prompt")
-                or "请补充一个关键信息后继续。",
-                "options": result.get("hitl_options")
-                or trace.get("hitl_options")
-                or [],
-                "route": result.get("route") or trace.get("route"),
-                "retrieval_status": result.get("retrieval_status")
-                or trace.get("retrieval_status"),
-                "original_question": result.get("original_question")
-                or result.get("question"),
-            }
+        if needs_human_input(result):
             pause = self.checkpoints.record_pause(
                 run_id=run_id,
                 worker_id=worker_id,
                 fencing_token=fencing_token,
-                checkpoint_id=checkpoint_id,
-                interrupt_id=interrupt_id,
-                interrupt_value=interrupt_value,
-                state=_compact_hitl_state(result),
-                next_nodes=("await_hitl",),
+                state=result,
             )
         if resumed_checkpoint_id is not None:
             self.checkpoints.record_resume_result(
@@ -644,68 +546,14 @@ class CheckpointedRagRunner:
             )
         return RagRunOutcome(result=result, fencing_token=fencing_token, pause=pause)
 
-    def start(
-        self,
-        *,
-        run_id: str,
-        question: str,
-        context: RunRequestContext,
-        worker_id: str,
-        fencing_token: int,
-    ) -> RagRunOutcome:
-        from backend.rag.pipeline import _initial_state, checkpointless_rag_graph
-
-        with bind_rag_runtime_context(context) as runtime_context_id:
-            result = checkpointless_rag_graph.invoke(
-                _initial_state(
-                    question,
-                    tenant_id=context.require_tenant_id(),
-                    runtime_context_id=runtime_context_id,
-                    model_snapshot=context.model_catalog_snapshot(),
-                )
-            )
-        return self._outcome(
-            result=result,
-            run_id=run_id,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-        )
-
-    def resume(
-        self,
-        *,
-        username: str,
-        run_id: str,
-        hitl_token: str,
-        answer: str,
-        idempotency_key: str,
-        context: RunRequestContext,
-        worker_id: str,
-        preflight: ResumeAccessValidator,
-    ) -> RagRunOutcome:
-        consumed = self.checkpoints.consume_resume(
-            username=username,
-            run_id=run_id,
-            hitl_token=hitl_token,
-            answer=answer,
-            idempotency_key=idempotency_key,
-            worker_id=worker_id,
-            preflight=preflight,
-        )
-        return self.resume_consumed(
-            run_id=run_id,
-            consumed=consumed,
-            context=context,
-            worker_id=worker_id,
-        )
-
-    def resume_consumed(
+    async def resume_consumed(
         self,
         *,
         run_id: str,
         consumed: ConsumedResume,
         context: RunRequestContext,
         worker_id: str,
+        on_progress: Callable[[dict], Awaitable[None]],
     ) -> RagRunOutcome:
         from backend.rag.pipeline import resume_rag_state
 
@@ -716,16 +564,21 @@ class CheckpointedRagRunner:
                 "HITL checkpoint 状态不存在",
                 status_code=409,
             )
-        _assert_checkpoint_tenant(state, context)
-        if not consumed.should_resume or not consumed.next_nodes:
+        assert_checkpoint_tenant(state, context)
+        # 只有完成恢复检索后才会写入 docs。空列表也是已完成的结果。
+        if "docs" in state or not consumed.should_resume:
             return RagRunOutcome(
-                result=_restore_resume_result(state),
+                result=restore_resume_result(state) if "docs" in state else state,
                 fencing_token=consumed.fencing_token,
             )
-        runtime_context_id = state.get("runtime_context_id")
-        with bind_rag_runtime_context(context, runtime_context_id):
-            result = resume_rag_state(state, consumed.answer)
-        return self._outcome(
+        result = await resume_rag_state(
+            state,
+            consumed.answer,
+            context,
+            on_progress=on_progress,
+        )
+        return await asyncio.to_thread(
+            self.record_result,
             result=result,
             run_id=run_id,
             worker_id=worker_id,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import re
 import stat
@@ -9,6 +8,7 @@ import unicodedata
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -69,7 +69,31 @@ class StoredUpload:
     extension: str
     media_type: str
     size_bytes: int
-    content_sha256: str
+
+    def matches_object(self, object_key: str) -> bool:
+        """只对同名且同大小的候选逐段比对，原对象已丢失时重新入库。"""
+        path = upload_object_path(self.path.parent, object_key)
+        try:
+            previous = path.open("rb")
+        except FileNotFoundError:
+            return False
+        with previous, self.path.open("rb") as incoming:
+            while chunk := incoming.read(1024 * 1024):
+                if chunk != previous.read(len(chunk)):
+                    return False
+            return not previous.read(1)
+
+
+def upload_object_path(directory: Path, object_key: str) -> Path:
+    root = directory.resolve()
+    path = (root / object_key).resolve()
+    if path.parent != root:
+        raise AppError(
+            ErrorCode.STORAGE_UNAVAILABLE,
+            "文档对象路径无效",
+            status_code=503,
+        )
+    return path
 
 
 def sanitize_original_filename(value: str) -> str:
@@ -82,10 +106,6 @@ def sanitize_original_filename(value: str) -> str:
         stem = Path(basename).stem[:200]
         basename = f"{stem}{Path(basename).suffix[:20]}"
     return basename
-
-
-def is_supported_document(filename: str) -> bool:
-    return Path(filename).suffix.lower() in _SUPPORTED_EXTENSIONS
 
 
 def _validate_claimed_mime(extension: str, content_type: str | None) -> None:
@@ -207,7 +227,7 @@ def _validate_saved_document(path: Path, extension: str, policy: UploadPolicy) -
 
 
 def _store_upload_stream(
-    stream,
+    stream: BinaryIO,
     *,
     policy: UploadPolicy,
     original_name: str,
@@ -222,7 +242,6 @@ def _store_upload_stream(
     temporary_path = final_path.with_suffix(f"{final_path.suffix}.uploading")
 
     total = 0
-    digest = hashlib.sha256()
     head = bytearray()
     try:
         with temporary_path.open("xb") as output:
@@ -239,7 +258,6 @@ def _store_upload_stream(
                     )
                 if len(head) < 8192:
                     head.extend(chunk[: 8192 - len(head)])
-                digest.update(chunk)
                 output.write(chunk)
             output.flush()
             os.fsync(output.fileno())
@@ -258,7 +276,6 @@ def _store_upload_stream(
             extension=extension,
             media_type=media_type,
             size_bytes=total,
-            content_sha256=digest.hexdigest(),
         )
     except Exception:
         temporary_path.unlink(missing_ok=True)
@@ -280,66 +297,10 @@ async def store_upload(
         )
     _validate_claimed_mime(extension, file.content_type)
 
-    sync_stream = getattr(file, "file", None)
-    if sync_stream is not None and callable(getattr(sync_stream, "read", None)):
-        return await asyncio.to_thread(
-            _store_upload_stream,
-            sync_stream,
-            policy=policy,
-            original_name=original_name,
-            extension=extension,
-        )
-
-    # Lightweight test doubles may only expose the async UploadFile interface.
-    # Production Starlette UploadFile objects always take the fully threaded path above.
-    policy.directory.mkdir(parents=True, exist_ok=True)
-    directory = policy.directory.resolve()
-    object_key = f"{uuid4().hex}{extension}"
-    final_path = (directory / object_key).resolve()
-    if final_path.parent != directory:
-        raise AppError(ErrorCode.UPLOAD_INVALID, "上传路径无效", status_code=400)
-    temporary_path = final_path.with_suffix(f"{final_path.suffix}.uploading")
-
-    total = 0
-    digest = hashlib.sha256()
-    head = bytearray()
-    try:
-        with temporary_path.open("xb") as output:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > policy.max_bytes:
-                    raise AppError(
-                        ErrorCode.UPLOAD_TOO_LARGE,
-                        f"文件超过大小限制（最多 {policy.max_bytes} 字节）",
-                        status_code=413,
-                    )
-                if len(head) < 8192:
-                    head.extend(chunk[: 8192 - len(head)])
-                digest.update(chunk)
-                output.write(chunk)
-            output.flush()
-            os.fsync(output.fileno())
-
-        if total == 0:
-            raise AppError(
-                ErrorCode.UPLOAD_INVALID, "上传文件不能为空", status_code=400
-            )
-        media_type = _sniff_media_type(extension, bytes(head))
-        _validate_saved_document(temporary_path, extension, policy)
-        os.replace(temporary_path, final_path)
-        return StoredUpload(
-            original_name=original_name,
-            object_key=object_key,
-            path=final_path,
-            extension=extension,
-            media_type=media_type,
-            size_bytes=total,
-            content_sha256=digest.hexdigest(),
-        )
-    except Exception:
-        temporary_path.unlink(missing_ok=True)
-        final_path.unlink(missing_ok=True)
-        raise
+    return await asyncio.to_thread(
+        _store_upload_stream,
+        file.file,
+        policy=policy,
+        original_name=original_name,
+        extension=extension,
+    )

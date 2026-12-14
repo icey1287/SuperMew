@@ -53,14 +53,11 @@ class RunResponse(RunSchema):
     thread_id: ThreadId
     status: str
     idempotency_key: str
-    request_hash: str
     multitask_strategy: str
     fencing_token: int
     user_message_id: int
     assistant_message_id: int
     supersedes_run_id: str | None = None
-    model_name: str
-    model_catalog_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     on_disconnect: str
     owner_worker_id: str | None = None
     lease_expires_at: str | None = None
@@ -70,7 +67,6 @@ class RunResponse(RunSchema):
     error_code: str | None = None
     skill_name: str | None = None
     skill_version: str | None = None
-    skill_content_hash: str | None = None
     skill_activation_source: str | None = None
     input_tokens: int
     output_tokens: int

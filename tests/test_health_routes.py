@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import backend.api.routes.health as health
 
@@ -14,7 +14,6 @@ def _runtime(
     worker_required: bool = True,
     sql_enabled: bool = False,
     web_enabled: bool = False,
-    sandbox_enabled: bool = False,
 ):
     snapshot = SimpleNamespace(
         running=running,
@@ -37,7 +36,6 @@ def _runtime(
             ),
             sql_assistant=SimpleNamespace(enabled=sql_enabled),
             web_research=SimpleNamespace(enabled=web_enabled),
-            sandbox=SimpleNamespace(enabled=sandbox_enabled),
         ),
         readiness=lambda: snapshot,
     )
@@ -48,7 +46,7 @@ def _catalog(
     worker_ready: bool = True,
 ):
     return SimpleNamespace(
-        current_index_fingerprint=lambda **_kwargs: "a" * 64,
+        check_readiness=lambda **_kwargs: None,
         worker_readiness=lambda **_kwargs: SimpleNamespace(
             worker_kind="indexing",
             ready=worker_ready,
@@ -65,15 +63,42 @@ def _catalog(
                 "cleanup_running": 0,
             },
             oldest_ready_at=None,
-            incompatible_fresh_workers=0,
-            expected_build_fingerprint=(
-                health.document_publication.config.build_profile.fingerprint
-            ),
         ),
     )
 
 
 class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        patcher = patch.object(health, "capability_control_service")
+        capabilities = patcher.start()
+        self.addCleanup(patcher.stop)
+        type(capabilities).active_runtime = PropertyMock(
+            side_effect=lambda: SimpleNamespace(
+                settings=health.provider_runtime.settings,
+                sql_runtime=None,
+                web_runtime=None,
+            )
+        )
+
+    async def test_ready_rejects_an_uninitialized_capability_runtime(self):
+        with (
+            patch.object(
+                health,
+                "provider_runtime",
+                _runtime(running=True, embedding_ready=True, warmup=True),
+            ),
+            patch.object(health, "document_catalog", _catalog()),
+            patch.object(
+                health,
+                "capability_control_service",
+                SimpleNamespace(active_runtime=None),
+            ),
+        ):
+            response = await health.ready()
+
+        self.assertEqual(503, response.status_code)
+        self.assertEqual("not_ready", json.loads(response.body)["status"])
+
     async def test_live_is_process_only(self):
         self.assertEqual({"status": "live"}, await health.live())
 
@@ -124,43 +149,6 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(503, response.status_code)
         self.assertFalse(payload["indexing_worker"]["ready"])
 
-    async def test_ready_requires_a_worker_with_the_current_build_profile(self):
-        expected = health.document_publication.config.build_profile.fingerprint
-        captured: list[dict] = []
-
-        def worker_readiness(**kwargs):
-            captured.append(kwargs)
-            matching = len(captured) > 1
-            return SimpleNamespace(
-                worker_kind="indexing",
-                ready=matching,
-                fresh_workers=1 if matching else 0,
-                incompatible_fresh_workers=0 if matching else 1,
-                expected_build_fingerprint=expected,
-                latest_heartbeat_at=None,
-                queue_counts={},
-                oldest_ready_at=None,
-            )
-
-        catalog = _catalog()
-        catalog.worker_readiness = worker_readiness
-        with (
-            patch.object(
-                health,
-                "provider_runtime",
-                _runtime(running=True, embedding_ready=True, warmup=True),
-            ),
-            patch.object(health, "document_catalog", catalog),
-        ):
-            incompatible = await health.ready()
-            matching = await health.ready()
-
-        self.assertEqual(503, incompatible.status_code)
-        self.assertEqual(200, matching.status_code)
-        self.assertEqual(expected, captured[0]["expected_build_fingerprint"])
-        payload = json.loads(incompatible.body)
-        self.assertEqual(1, payload["indexing_worker"]["incompatible_fresh_workers"])
-
     async def test_ready_can_explicitly_disable_the_indexing_worker_gate(self):
         with (
             patch.object(
@@ -183,36 +171,6 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(200, response.status_code)
 
-    async def test_ready_does_not_probe_or_gate_a_disabled_sandbox(self):
-        with (
-            patch.object(
-                health,
-                "provider_runtime",
-                _runtime(running=True, embedding_ready=True, warmup=True),
-            ),
-            patch.object(health, "document_catalog", _catalog()),
-            patch.object(
-                health,
-                "get_sandbox_runtime",
-                side_effect=AssertionError("disabled Sandbox must not be probed"),
-            ) as get_runtime,
-        ):
-            response = await health.ready()
-
-        self.assertEqual(200, response.status_code)
-        get_runtime.assert_not_called()
-        self.assertEqual(
-            {
-                "enabled": False,
-                "ready": False,
-                "adapter": "disabled",
-                "daemon_reachable": False,
-                "image_available": False,
-                "active_executions": 0,
-            },
-            json.loads(response.body)["sandbox"],
-        )
-
     async def test_ready_gates_enabled_sql_runtime_and_exposes_only_safe_state(self):
         runtime = _runtime(
             running=True,
@@ -224,20 +182,18 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
             (
                 SimpleNamespace(
                     ready=False,
-                    catalog_hash=None,
                     database={"role": "must-not-escape"},
                 ),
                 SimpleNamespace(
                     ready=True,
-                    catalog_hash="b" * 64,
                     database={"dsn": "must-not-escape"},
                 ),
             )
         )
         sql_runtime = SimpleNamespace(readiness=lambda: next(sql_snapshots))
         capabilities = SimpleNamespace(
-            active_settings=None,
             active_runtime=SimpleNamespace(
+                settings=runtime.settings,
                 sql_runtime=sql_runtime,
                 web_runtime=None,
             ),
@@ -257,7 +213,6 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "enabled": True,
                 "ready": True,
-                "catalog_hash": "b" * 64,
             },
             payload["sql_assistant"],
         )
@@ -285,8 +240,8 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         web_runtime = SimpleNamespace(readiness=lambda: next(snapshots))
         capabilities = SimpleNamespace(
-            active_settings=None,
             active_runtime=SimpleNamespace(
+                settings=runtime.settings,
                 sql_runtime=None,
                 web_runtime=web_runtime,
             ),
@@ -311,64 +266,9 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
             payload["web_research"],
         )
 
-    async def test_ready_gates_enabled_sandbox_and_exposes_only_safe_state(self):
-        runtime = _runtime(
-            running=True,
-            embedding_ready=True,
-            warmup=True,
-            sandbox_enabled=True,
-        )
-        snapshots = iter(
-            (
-                SimpleNamespace(
-                    ready=False,
-                    adapter="docker",
-                    daemon_reachable=False,
-                    image_available=True,
-                    active_executions=0,
-                    internal_path="must-not-escape",
-                ),
-                SimpleNamespace(
-                    ready=True,
-                    adapter="docker",
-                    daemon_reachable=True,
-                    image_available=True,
-                    active_executions=1,
-                    container_id="must-not-escape",
-                ),
-            )
-        )
-        sandbox_runtime = SimpleNamespace(readiness=lambda: next(snapshots))
-        with (
-            patch.object(health, "provider_runtime", runtime),
-            patch.object(health, "document_catalog", _catalog()),
-            patch.object(
-                health,
-                "get_sandbox_runtime",
-                return_value=sandbox_runtime,
-            ),
-        ):
-            unavailable = await health.ready()
-            ready = await health.ready()
-
-        self.assertEqual(503, unavailable.status_code)
-        self.assertEqual(200, ready.status_code)
-        payload = json.loads(ready.body)
-        self.assertEqual(
-            {
-                "enabled": True,
-                "ready": True,
-                "adapter": "docker",
-                "daemon_reachable": True,
-                "image_available": True,
-                "active_executions": 1,
-            },
-            payload["sandbox"],
-        )
-
     async def test_ready_redacts_catalog_failure_as_unavailable(self):
         catalog = SimpleNamespace(
-            current_index_fingerprint=lambda **_kwargs: (_ for _ in ()).throw(
+            check_readiness=lambda **_kwargs: (_ for _ in ()).throw(
                 ConnectionError("postgres password=secret")
             )
         )

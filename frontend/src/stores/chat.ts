@@ -53,16 +53,7 @@ function publicMessageContent(message: ThreadMessage): string {
   if (!message.content.startsWith(activation)) return message.content;
   const remainder = message.content.slice(activation.length);
   if (remainder && !/^\s/.test(remainder)) return message.content;
-  const body = remainder.trimStart();
-  if (skillName !== 'sandbox') return body;
-  const jsonStart = body.indexOf('{');
-  if (jsonStart < 0) return body;
-  try {
-    const payload = JSON.parse(body.slice(jsonStart));
-    return typeof payload?.source === 'string' ? payload.source : body;
-  } catch {
-    return body;
-  }
+  return remainder.trimStart();
 }
 
 function messageIdentity(message: Message): string {
@@ -81,8 +72,7 @@ export const useChatStore = defineStore('chat', {
     messagesByThread: {} as Record<string, Message[]>,
     messagePagesByThread: {} as Record<string, ThreadMessagePageState>,
     userInput: '',
-    activeNav: 'newChat' as
-      'newChat' | 'history' | 'settings' | 'models' | 'evaluations' | 'capabilities-admin',
+    activeNav: 'newChat' as 'newChat' | 'history' | 'settings' | 'capabilities-admin',
     threadId: '',
     isCreatingThread: false,
     loadingThreadId: '',
@@ -172,7 +162,6 @@ export const useChatStore = defineStore('chat', {
       const skillName = useCapabilityStore().selectedSkillName;
       if (skillName === 'web-research') return '描述要调研的公开问题、时间范围或来源偏好…';
       if (skillName === 'sql-assistant') return '描述要分析的业务问题、指标、维度与时间范围…';
-      if (skillName === 'sandbox') return '输入要在隔离环境中执行的代码…';
       if (skillName === 'knowledge-base') return '询问已上传文档，并说明需要引用的范围…';
       return '和喵喵说点什么吧... (Shift+Enter 换行)';
     },
@@ -425,15 +414,15 @@ export const useChatStore = defineStore('chat', {
       const runsStore = useRunsStore();
       const effectiveThreadId = threadId || this.threadId;
       this.attachRunProjection(runId, effectiveThreadId);
-      const run = await runsStore.replay(runId, effectiveThreadId, authStore.token);
+      const run = await runsStore.replay(runId, effectiveThreadId);
       this.projectRunState(run);
-      if (!run.terminal && run.status !== 'waiting_input') {
+      if (!run.terminal && BUSY_RUN_STATUSES.has(run.status)) {
         void this.connectRun(runId, authStore.token);
       }
       return run;
     },
 
-    async restoreRecoverableRunsForThread(threadId: string) {
+    async restoreRunsForThread(threadId: string) {
       const runsStore = useRunsStore();
       const threadStore = useThreadStore();
       const messages = this.ensureThreadMessages(threadId);
@@ -459,6 +448,11 @@ export const useChatStore = defineStore('chat', {
         } else {
           runIds.push(activeRunId);
         }
+      }
+
+      const latestAssistant = [...messages].reverse().find((message) => !message.isUser);
+      if (latestAssistant?.runId && !runIds.includes(latestAssistant.runId)) {
+        runIds.push(latestAssistant.runId);
       }
 
       const restore = async (runId: string) => {
@@ -505,12 +499,12 @@ export const useChatStore = defineStore('chat', {
         useCapabilityStore().restoreThreadSkill(latestRunMessage?.skillName ?? null, threadId);
         this.setViewedThread(threadId, loadedMessages);
         this.mergeCachedThreadsIntoHistory();
-        await this.restoreRecoverableRunsForThread(threadId);
+        await this.restoreRunsForThread(threadId);
       } catch (error) {
         const publicError = getPublicError(error);
         this.threadLoadError = publicError.message;
         if (!cachedMessages && this.threadId === threadId) this.messages = [];
-        if (cachedMessages) await this.restoreRecoverableRunsForThread(threadId);
+        if (cachedMessages) await this.restoreRunsForThread(threadId);
         throw publicError;
       } finally {
         if (this.loadingThreadId === threadId) this.loadingThreadId = '';
@@ -613,7 +607,7 @@ export const useChatStore = defineStore('chat', {
       const runsStore = useRunsStore();
       const activeRun = runsStore.activeForThread(this.threadId);
       if (!activeRun || activeRun.status === 'cancelling') return;
-      void runsStore.cancel(activeRun.runId, useAuthStore().token).catch((error) => {
+      void runsStore.cancel(activeRun.runId).catch((error) => {
         alert(getPublicError(error).message);
       });
     },
@@ -737,7 +731,6 @@ export const useChatStore = defineStore('chat', {
           text: '',
           isUser: false,
           isThinking: true,
-          thinkingStartedAt: Date.now(),
           status: 'creating',
           skillName: selectedSkillName,
           skillVersion: selectedSkillVersion,

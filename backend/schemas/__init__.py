@@ -6,9 +6,6 @@ from backend.schemas.auth import (
     RegisterRequest,
 )
 from backend.schemas.rag import (
-    HitlResumeState,
-    PendingHitlState,
-    PendingSkillPin,
     RagTrace,
     RagSubTrace,
     RetrievedChunk,
@@ -47,9 +44,6 @@ __all__ = [
     "RetrievedChunk",
     "RagTrace",
     "RagSubTrace",
-    "HitlResumeState",
-    "PendingHitlState",
-    "PendingSkillPin",
     "DocumentInfo",
     "DocumentListResponse",
     "DocumentUploadStartResponse",

@@ -675,7 +675,7 @@ class PinnedWebHttpTransport:
 
         encoding = headers.get("content-encoding", "identity").strip().casefold()
         if encoding in {"", "identity"}:
-            decoder: zlib.decompressobj | None = None
+            decoder = None
         elif encoding == "gzip":
             decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
         else:

@@ -23,6 +23,9 @@ from backend.documents.publication import DocumentPublication
 
 logger = logging.getLogger(__name__)
 
+# 写任务时，租约失效或记录已被其他执行者清理，都意味着本次执行必须停止。
+_LOST_OWNERSHIP = frozenset({ErrorCode.CONFLICT, ErrorCode.NOT_FOUND})
+
 
 @dataclass(frozen=True, slots=True)
 class IndexingWorkerConfig:
@@ -92,9 +95,6 @@ class IndexingWorker:
         self.config = config or IndexingWorkerConfig.from_settings()
         self._random = random_source or random.Random()
         self._prefer_cleanup = False
-        publication_config = getattr(self.publication, "config", None)
-        build_profile = getattr(publication_config, "build_profile", None)
-        self.build_fingerprint = getattr(build_profile, "fingerprint", None)
 
     def _record_heartbeat(
         self,
@@ -108,8 +108,6 @@ class IndexingWorker:
             metadata["current_job_id"] = current_job_id
         if current_job_kind:
             metadata["current_job_kind"] = current_job_kind
-        if self.build_fingerprint:
-            metadata["build_fingerprint"] = self.build_fingerprint
         self.catalog.record_worker_heartbeat(
             worker_id=self.worker_id,
             worker_kind=self.worker_kind,
@@ -131,20 +129,21 @@ class IndexingWorker:
         *,
         job_id: str,
         execution: IndexJobExecution | CleanupJobExecution,
-        cleanup: bool,
         stop_event: Event,
         ownership_lost: Event,
     ) -> Thread:
         def loop() -> None:
             while not stop_event.wait(self.config.heartbeat_seconds):
                 try:
-                    if cleanup:
+                    if isinstance(execution, CleanupJobExecution):
+                        kind = "cleanup"
                         self.catalog.heartbeat_cleanup_job(
                             job_id=job_id,
                             execution=execution,
                             lease_seconds=self.config.lease_seconds,
                         )
                     else:
+                        kind = "index"
                         self.catalog.heartbeat_index_job(
                             job_id=job_id,
                             execution=execution,
@@ -153,10 +152,10 @@ class IndexingWorker:
                     self._record_heartbeat(
                         WorkerStatus.RUNNING,
                         current_job_id=job_id,
-                        current_job_kind="cleanup" if cleanup else "index",
+                        current_job_kind=kind,
                     )
                 except AppError as exc:
-                    if str(exc.public_error.code) == ErrorCode.CONFLICT.value:
+                    if exc.code in _LOST_OWNERSHIP:
                         ownership_lost.set()
                         return
                     logger.warning(
@@ -182,22 +181,6 @@ class IndexingWorker:
         stop_event.set()
         thread.join(timeout=5)
 
-    def _still_owns_index(
-        self,
-        build: VersionBuild,
-        execution: IndexJobExecution,
-    ) -> bool:
-        try:
-            self.catalog.assert_index_lease(
-                job_id=build.job.id,
-                execution=execution,
-            )
-            return True
-        except AppError as exc:
-            if str(exc.public_error.code) == ErrorCode.CONFLICT.value:
-                return False
-            raise
-
     def _run_index(self, build: VersionBuild) -> None:
         execution = IndexJobExecution(
             worker_id=self.worker_id,
@@ -208,16 +191,15 @@ class IndexingWorker:
         heartbeat = self._heartbeat_thread(
             job_id=build.job.id,
             execution=execution,
-            cleanup=False,
             stop_event=heartbeat_stop,
             ownership_lost=ownership_lost,
         )
         try:
-            self.publication.run(build.job.id, execution=execution)
+            self.publication.run(build, execution=execution)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
-            if ownership_lost.is_set() or not self._still_owns_index(build, execution):
+            if ownership_lost.is_set():
                 logger.warning(
                     "indexing execution lost ownership",
                     extra={"job_id": build.job.id},
@@ -225,22 +207,28 @@ class IndexingWorker:
                 return
             code, retryable, stage = _public_error(exc)
             detail = f"stage={stage}" if stage else None
-            if retryable:
-                self.catalog.schedule_index_retry(
-                    job_id=build.job.id,
-                    execution=execution,
-                    retry_delay_seconds=self._retry_delay_seconds(build.job.attempts),
-                    error_code=code,
-                    error_detail_redacted=detail,
-                )
-            else:
-                self.catalog.fail(
-                    job_id=build.job.id,
-                    publication_fence=build.job.publication_fence,
-                    error_code=code,
-                    error_detail_redacted=detail,
-                    execution=execution,
-                )
+            try:
+                if retryable:
+                    self.catalog.schedule_index_retry(
+                        job_id=build.job.id,
+                        execution=execution,
+                        retry_delay_seconds=self._retry_delay_seconds(
+                            build.job.attempts
+                        ),
+                        error_code=code,
+                        error_detail_redacted=detail,
+                    )
+                else:
+                    self.catalog.fail(
+                        job_id=build.job.id,
+                        publication_fence=build.job.publication_fence,
+                        error_code=code,
+                        error_detail_redacted=detail,
+                        execution=execution,
+                    )
+            except AppError as transition_error:
+                if transition_error.code not in _LOST_OWNERSHIP:
+                    raise
         finally:
             self._stop_heartbeat(heartbeat_stop, heartbeat)
 
@@ -254,25 +242,21 @@ class IndexingWorker:
         heartbeat = self._heartbeat_thread(
             job_id=build.job.id,
             execution=execution,
-            cleanup=True,
             stop_event=heartbeat_stop,
             ownership_lost=ownership_lost,
         )
-        try:
+
+        def report_step(step: str) -> None:
             self.catalog.update_cleanup_job(
-                job_id=build.job.id,
-                execution=execution,
-                current_step="physical_cleanup",
+                job_id=build.job.id, execution=execution, current_step=step
             )
+
+        try:
+            report_step("physical_cleanup")
             self.publication.cleanup_version(
                 document=build.document,
                 version=build.version,
-                finalize=False,
-                step_callback=lambda step: self.catalog.update_cleanup_job(
-                    job_id=build.job.id,
-                    execution=execution,
-                    current_step=step,
-                ),
+                step_callback=report_step,
             )
             if ownership_lost.is_set():
                 return
@@ -306,30 +290,19 @@ class IndexingWorker:
                         error_detail_redacted=detail,
                     )
             except AppError as transition_error:
-                if str(transition_error.public_error.code) != ErrorCode.CONFLICT.value:
+                if transition_error.code not in _LOST_OWNERSHIP:
                     raise
         finally:
             self._stop_heartbeat(heartbeat_stop, heartbeat)
 
     def run_once(self, stop_event: Event | None = None) -> bool:
         self._record_heartbeat(WorkerStatus.RUNNING)
-        claimers = (
-            ("cleanup", self.catalog.claim_cleanup_job, self._run_cleanup),
-            ("index", self.catalog.claim_index_job, self._run_index),
-        )
-        if not self._prefer_cleanup:
-            claimers = tuple(reversed(claimers))
-        for kind, claim, runner in claimers:
+        claimers = (self.catalog.claim_cleanup_job, self.catalog.claim_index_job)
+        for claim in claimers if self._prefer_cleanup else reversed(claimers):
             if stop_event is not None and stop_event.is_set():
                 return False
-            claim_kwargs = {
-                "worker_id": self.worker_id,
-                "lease_seconds": self.config.lease_seconds,
-            }
-            if kind == "index" and self.build_fingerprint:
-                claim_kwargs["build_fingerprint"] = self.build_fingerprint
             build = claim(
-                **claim_kwargs,
+                worker_id=self.worker_id, lease_seconds=self.config.lease_seconds
             )
             if build is None:
                 continue
@@ -341,7 +314,10 @@ class IndexingWorker:
                     "cleanup" if isinstance(build, CleanupBuild) else "index"
                 ),
             )
-            runner(build)
+            if isinstance(build, CleanupBuild):
+                self._run_cleanup(build)
+            else:
+                self._run_index(build)
             self._record_heartbeat(WorkerStatus.RUNNING)
             return True
         return False

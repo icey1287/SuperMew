@@ -33,14 +33,11 @@ export interface CapabilityTool {
 
 export interface CapabilityCatalogResponse {
   schema_version: 1;
-  catalog_hash: string;
   skills: CapabilitySkill[];
   tools: CapabilityTool[];
 }
 
 export type CapabilityAvailabilityFilter = 'all' | 'available' | 'unavailable';
-
-export type SandboxLanguage = 'python' | 'sh';
 
 export interface CapabilityApprovalDraft {
   skillName: string;

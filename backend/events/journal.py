@@ -4,14 +4,17 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Callable
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.query import RowReturningQuery
 
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
+    Message,
     Thread,
     Run,
     RunEvent,
-    TransactionOutbox,
+    utcnow,
     User,
 )
 from backend.events.contracts import RunEventType, RunEventV1, new_run_event
@@ -27,6 +30,15 @@ class JournalAppend:
     outbox_id: int
 
 
+def _message_data(message: Message) -> dict:
+    return {
+        "message_id": message.id,
+        "content": message.content,
+        "status": message.status,
+        "rag_trace": message.rag_trace,
+    }
+
+
 def append_event_in_session(
     db: Session,
     *,
@@ -34,14 +46,19 @@ def append_event_in_session(
     thread_id: str,
     event_type: RunEventType | str,
     data: dict | None = None,
+    completed_message: Message | None = None,
 ) -> JournalAppend:
+    if (event_type == RunEventType.MESSAGE_COMPLETED) != (
+        completed_message is not None
+    ):
+        raise ValueError("message.completed 只能由助手消息提交生成")
     run.last_event_sequence += 1
     event = new_run_event(
         sequence=run.last_event_sequence,
         run_id=run.id,
         thread_id=thread_id,
         event_type=event_type,
-        data=data,
+        data=_message_data(completed_message) if completed_message else data,
     )
     created_at = event.timestamp.astimezone(UTC).replace(tzinfo=None)
     row = RunEvent(
@@ -50,19 +67,15 @@ def append_event_in_session(
         sequence=event.sequence,
         schema_version=event.schema_version,
         event_type=event.type.value,
-        payload_json=event.data,
+        # 已终结的助手消息不可修改，事件只保存同一事务中的引用。
+        payload_json={"message_ref": completed_message.id}
+        if completed_message
+        else event.data,
         created_at=created_at,
     )
-    outbox = TransactionOutbox(
-        topic="run_event",
-        aggregate_id=run.id,
-        payload_json=event.model_dump(mode="json"),
-        attempts=0,
-        created_at=created_at,
-    )
-    db.add_all([row, outbox])
+    db.add(row)
     db.flush()
-    return JournalAppend(event=event, outbox_id=outbox.id)
+    return JournalAppend(event=event, outbox_id=row.id)
 
 
 class RunEventJournal:
@@ -113,7 +126,16 @@ class RunEventJournal:
             db.close()
 
     @staticmethod
-    def _to_event(row: RunEvent, thread_id: str) -> RunEventV1:
+    def _to_event(row: RunEvent, thread_id: str, message: Message | None) -> RunEventV1:
+        data = row.payload_json or {}
+        if row.event_type == RunEventType.MESSAGE_COMPLETED:
+            if message is None or data.get("message_ref") != message.id:
+                raise AppError(
+                    ErrorCode.RUN_STATE_CONFLICT,
+                    "完成事件缺少所属的助手消息",
+                    status_code=500,
+                )
+            data = _message_data(message)
         return RunEventV1(
             schema_version=row.schema_version,
             event_id=row.event_id,
@@ -122,7 +144,7 @@ class RunEventJournal:
             thread_id=thread_id,
             type=row.event_type,
             timestamp=row.created_at.replace(tzinfo=UTC),
-            data=row.payload_json or {},
+            data=data,
         )
 
     def assert_access(self, *, username: str, run_id: str) -> str:
@@ -141,6 +163,38 @@ class RunEventJournal:
         finally:
             db.close()
 
+    @staticmethod
+    def _events(db: Session) -> RowReturningQuery[tuple[RunEvent, str, Message | None]]:
+        return (
+            db.query(RunEvent, Thread.thread_id, Message)
+            .select_from(RunEvent)
+            .join(Run, Run.id == RunEvent.run_id)
+            .join(Thread, Thread.id == Run.thread_ref_id)
+            .outerjoin(
+                Message,
+                (RunEvent.event_type == RunEventType.MESSAGE_COMPLETED)
+                & (Message.id == Run.assistant_message_id)
+                & (Message.thread_ref_id == Thread.id)
+                & (Message.run_id == Run.id)
+                & (Message.message_type == "ai"),
+            )
+        )
+
+    def pending(self, limit: int) -> list[JournalAppend]:
+        with self._session_factory() as db:
+            rows = (
+                self._events(db)
+                .filter(RunEvent.published_at.is_(None))
+                .order_by(RunEvent.id)
+                .limit(limit)
+            )
+            return [
+                JournalAppend(
+                    event=self._to_event(row, thread_id, message), outbox_id=row.id
+                )
+                for row, thread_id, message in rows
+            ]
+
     def read_after(
         self,
         *,
@@ -151,11 +205,8 @@ class RunEventJournal:
     ) -> list[RunEventV1]:
         db = self._session_factory()
         try:
-            query = (
-                db.query(RunEvent, Thread.thread_id)
-                .join(Run, Run.id == RunEvent.run_id)
-                .join(Thread, Thread.id == Run.thread_ref_id)
-                .filter(RunEvent.run_id == run_id, RunEvent.sequence > max(after, 0))
+            query = self._events(db).filter(
+                RunEvent.run_id == run_id, RunEvent.sequence > max(after, 0)
             )
             if username is not None:
                 query = query.join(User, User.id == Run.user_id).filter(
@@ -168,26 +219,28 @@ class RunEventJournal:
             )
             if username is not None and not rows:
                 self.assert_access(username=username, run_id=run_id)
-            return [self._to_event(row, thread_id) for row, thread_id in rows]
+            return [
+                self._to_event(row, thread_id, message)
+                for row, thread_id, message in rows
+            ]
         finally:
             db.close()
 
-    def mark_outbox_published(self, outbox_id: int) -> None:
-        from backend.db.models import utcnow
+    def mark_outbox_published(self, *row_ids: int) -> None:
+        with self._session_factory() as db, db.begin():
+            db.execute(
+                update(RunEvent)
+                .where(RunEvent.id.in_(row_ids), RunEvent.published_at.is_(None))
+                .values(published_at=utcnow())
+            )
 
-        db = self._session_factory()
-        try:
-            with db.begin():
-                row = (
-                    db.query(TransactionOutbox)
-                    .filter(TransactionOutbox.id == outbox_id)
-                    .with_for_update()
-                    .first()
-                )
-                if row and row.published_at is None:
-                    row.published_at = utcnow()
-        finally:
-            db.close()
+    def mark_outbox_failure(self, row_id: int) -> None:
+        with self._session_factory() as db, db.begin():
+            db.execute(
+                update(RunEvent)
+                .where(RunEvent.id == row_id, RunEvent.published_at.is_(None))
+                .values(publish_attempts=RunEvent.publish_attempts + 1)
+            )
 
 
 journal = RunEventJournal()

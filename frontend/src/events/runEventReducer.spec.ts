@@ -146,7 +146,9 @@ describe('run event reducer', () => {
         tool_call_id: 'call_1',
       })
     );
+    expect(state.timeline[1].title).toBe('正在调用工具');
     state = applyRunEvent(state, event(3, terminalType));
+    expect(state.timeline[1].title).toBe('已发起工具调用');
 
     expect(state.timeline.filter((item) => item.status === 'running')).toEqual([]);
     expect(state.timeline.slice(0, 2).map((item) => item.status)).toEqual([
@@ -192,6 +194,36 @@ describe('run event reducer', () => {
     expect(state.status).toBe('running');
     expect(state.pendingHitl).toBeNull();
     expect(state.lastResumeAnswer).toBe('丹瑾');
+  });
+
+  it('keeps the latest retrieval step after the Run phase that emitted it', () => {
+    const tool = { tool_name: 'search_knowledge_base', tool_call_id: 'search-1' };
+    const progress = (sequence: number, label: string) =>
+      event(sequence, 'tool.progress', { tool_name: tool.tool_name, step: { label } });
+    const paused = [
+      event(1, 'run.started'),
+      event(2, 'tool.started', tool),
+      progress(3, '需要补充型号'),
+      event(4, 'tool.completed', tool),
+      event(5, 'run.waiting_input'),
+      event(6, 'hitl.required', { prompt: '哪个型号？' }),
+    ].reduce(applyRunEvent, initialRunEventState('run_1', 'thread-1'));
+    expect(paused.timeline.map((item) => item.sequence)).toEqual([1, 3, 4]);
+
+    const resumed = [
+      event(7, 'hitl.resumed', { answer: 'P2' }),
+      event(8, 'run.started', { resume_checkpoint_id: 'checkpoint-1' }),
+      progress(9, '定向检索'),
+      progress(10, '证据足够'),
+      event(11, 'run.completed'),
+    ].reduce(applyRunEvent, paused);
+    expect(resumed.timeline.map((item) => item.sequence)).toEqual([1, 4, 8, 10, 11]);
+    expect(resumed.timeline[2].title).toBe('根据补充继续检索');
+    expect(resumed.toolProgress.map((item) => item.step.label)).toEqual([
+      '需要补充型号',
+      '定向检索',
+      '证据足够',
+    ]);
   });
 
   it('adds active execution intervals across HITL without counting human wait time', () => {
@@ -258,6 +290,11 @@ describe('run event reducer', () => {
       })
     );
 
+    expect(state.timeline[0]).toMatchObject({
+      title: '检索中',
+      detail: null,
+      toolName: 'search_knowledge_base',
+    });
     expect(state.toolProgress).toEqual([
       { toolName: 'search_knowledge_base', step: { label: '检索中' } },
     ]);
@@ -319,14 +356,14 @@ describe('run event reducer', () => {
     state = applyRunEvent(
       state,
       event(1, 'tool.started', {
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
       })
     );
     state = applyRunEvent(
       state,
       event(2, 'tool.completed', {
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
         duration_ms: 245,
         result_size: 512,
@@ -342,16 +379,16 @@ describe('run event reducer', () => {
         media_type: 'application/json',
         uri: '/api/artifacts/art_result_1',
         size_bytes: 512,
-        sha256: 'a'.repeat(64),
-        tool_name: 'sandbox_execute',
+        tool_name: 'export_report',
         tool_call_id: 'call_1',
       })
     );
 
     expect(state.timeline[0]).toMatchObject({
       id: 'tool:call_1',
+      title: '工具执行完成',
       status: 'completed',
-      toolName: 'sandbox_execute',
+      toolName: 'export_report',
       durationMs: 245,
       resultSize: 512,
       guardrailDecision: 'ALLOW',

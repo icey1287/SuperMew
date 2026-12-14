@@ -70,12 +70,10 @@ function runRecord(runId = 'run_1', threadId = 'thread-1', status = 'pending') {
     thread_id: threadId,
     status,
     idempotency_key: 'run_stable_key',
-    request_hash: 'hash',
     multitask_strategy: 'reject',
     fencing_token: 1,
     user_message_id: Number(runId.replace(/\D/g, '') || '1') * 10 + 1,
     assistant_message_id: Number(runId.replace(/\D/g, '') || '1') * 10 + 2,
-    model_name: 'test-model',
     on_disconnect: 'continue',
     input_tokens: 0,
     output_tokens: 0,
@@ -162,7 +160,6 @@ function installCapabilityCatalog() {
   const store = useCapabilityStore();
   store.catalog = {
     schema_version: 1,
-    catalog_hash: 'a'.repeat(64),
     skills: [
       {
         name: 'web-research',
@@ -178,17 +175,17 @@ function installCapabilityCatalog() {
         resource_scopes: ['public-web'],
       },
       {
-        name: 'sandbox',
+        name: 'report',
         version: '1.0.0',
-        description: 'Execute isolated code.',
-        activation: '/sandbox',
+        description: '导出业务报表。',
+        activation: '/report',
         available: true,
         availability_reason: null,
         required_roles: ['admin'],
-        tool_names: ['sandbox_execute'],
-        approval_tools: ['sandbox_execute'],
+        tool_names: ['export_report'],
+        approval_tools: ['export_report'],
         network_policies: ['none'],
-        resource_scopes: ['code-execution'],
+        resource_scopes: ['thread-write'],
       },
     ],
     tools: [],
@@ -213,7 +210,7 @@ function installControlledStreams() {
   });
   vi.mocked(createRunEventStream).mockImplementation(async (options) => {
     const runId =
-      options.threadId === 'thread-2' || options.request.approved_tools?.includes('sandbox_execute')
+      options.threadId === 'thread-2' || options.request.approved_tools?.includes('export_report')
         ? 'run_2'
         : 'run_1';
     const reservation = {
@@ -251,6 +248,7 @@ describe('durable chat projection', () => {
       'confirm',
       vi.fn(() => true)
     );
+    vi.mocked(getRunEvents).mockResolvedValue({ events: [], next_after: 0 });
     vi.mocked(createThread).mockResolvedValue(threadDetail());
     vi.mocked(getThreadMessages).mockResolvedValue({
       messages: [],
@@ -352,13 +350,12 @@ describe('durable chat projection', () => {
     await sending;
   });
 
-  it('opens a real pre-Run approval flow before sending Sandbox source', async () => {
+  it('opens a real pre-Run approval flow before sending an export request', async () => {
     const streams = installControlledStreams();
     const { chatStore } = setupStores();
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    capabilityStore.setSandboxLanguage('python');
-    chatStore.userInput = 'print(6 * 7)';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '导出月报';
 
     await chatStore.handleSend();
 
@@ -373,8 +370,8 @@ describe('durable chat projection', () => {
       expect.objectContaining({
         threadId: 'thread-1',
         request: expect.objectContaining({
-          message: expect.stringContaining('"source": "print(6 * 7)"'),
-          approved_tools: ['sandbox_execute'],
+          message: '/report\n导出月报',
+          approved_tools: ['export_report'],
         }),
         token: 'test-token',
       })
@@ -391,7 +388,7 @@ describe('durable chat projection', () => {
     await sending;
   });
 
-  it('restores an approved Sandbox draft when Run creation fails before reservation', async () => {
+  it('restores an approved custom Tool draft when Run creation fails before reservation', async () => {
     vi.mocked(createRunEventStream).mockRejectedValue({
       code: 'SERVICE_UNAVAILABLE',
       message: '运行服务暂不可用',
@@ -400,8 +397,8 @@ describe('durable chat projection', () => {
     });
     const { chatStore } = setupStores();
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    chatStore.userInput = 'print("retry")';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '重试导出';
     capabilityStore.openApproval();
     capabilityStore.confirmPendingApproval();
 
@@ -409,12 +406,12 @@ describe('durable chat projection', () => {
       code: 'SERVICE_UNAVAILABLE',
     });
 
-    expect(chatStore.userInput).toBe('print("retry")');
+    expect(chatStore.userInput).toBe('重试导出');
     expect(chatStore.messages).toEqual([]);
     expect(capabilityStore.pendingApprovalDraft?.confirmed).toBe(false);
   });
 
-  it('clears approved Sandbox state when creating the first Thread fails', async () => {
+  it('clears approved custom Tool state when creating the first Thread fails', async () => {
     vi.mocked(createThread).mockRejectedValue({
       code: 'SERVICE_UNAVAILABLE',
       message: 'Thread 服务暂不可用',
@@ -423,15 +420,15 @@ describe('durable chat projection', () => {
     });
     const { chatStore } = setupStores('');
     const capabilityStore = installCapabilityCatalog();
-    capabilityStore.selectSkill('sandbox');
-    chatStore.userInput = 'print("new thread")';
+    capabilityStore.selectSkill('report');
+    chatStore.userInput = '新报表';
     capabilityStore.openApproval();
     capabilityStore.confirmPendingApproval();
 
     await chatStore.handleSend({ approvalConfirmed: true });
 
     expect(createRunEventStream).not.toHaveBeenCalled();
-    expect(chatStore.userInput).toBe('print("new thread")');
+    expect(chatStore.userInput).toBe('新报表');
     expect(capabilityStore.pendingApprovalDraft?.confirmed).toBe(false);
     expect(alert).toHaveBeenCalledWith('Thread 服务暂不可用');
   });
@@ -514,7 +511,7 @@ describe('durable chat projection', () => {
       isStreaming: false,
     });
     expect(chatStore.isInputLocked).toBe(false);
-    expect(getRunEvents).not.toHaveBeenCalled();
+    expect(getRunEvents).toHaveBeenCalledOnce();
   });
 
   it('restores an active Run missing from the latest Message page', async () => {
@@ -540,11 +537,7 @@ describe('durable chat projection', () => {
     await chatStore.loadThread('thread-1');
 
     expect(getRun).not.toHaveBeenCalled();
-    expect(getRunEvents).toHaveBeenCalledWith(
-      'run-server',
-      'test-token',
-      expect.objectContaining({ after: 0 })
-    );
+    expect(getRunEvents).toHaveBeenCalledWith('run-server', expect.objectContaining({ after: 0 }));
     expect(connectRunEventStream).toHaveBeenCalledWith(
       expect.objectContaining({ runId: 'run-server', threadId: 'thread-1', after: 2 })
     );
@@ -602,21 +595,21 @@ describe('durable chat projection', () => {
 
     expect(capabilityStore.selectedSkillName).toBeNull();
     expect(getRun).not.toHaveBeenCalled();
-    expect(getRunEvents).not.toHaveBeenCalled();
+    expect(getRunEvents).toHaveBeenCalledOnce();
+    expect(getRunEvents).toHaveBeenCalledWith('run-general', { after: 0, limit: 1000 });
   });
 
   it.each(['completed', 'failed', 'cancelled'] as const)(
-    'loads a persisted %s Message without querying its terminal Run',
+    'loads a historical %s Message without a Run ID',
     async (messageStatus) => {
-      const runId = `run-${messageStatus}`;
       const content = `${messageStatus} 持久正文`;
       const { chatStore, runsStore } = setupStores();
       vi.mocked(getThreadMessages).mockResolvedValue({
         messages: [
-          threadMessage(1, 'user', '问题', { run_id: runId }),
+          threadMessage(1, 'user', '问题'),
           threadMessage(2, 'assistant', content, {
-            run_id: runId,
             status: messageStatus,
+            rag_trace: { retrieved_chunks: [{ filename: '历史.pdf', text: '引用原文' }] },
           }),
         ],
         previous_cursor: null,
@@ -628,14 +621,15 @@ describe('durable chat projection', () => {
         isThinking: false,
         text: content,
       });
-      expect(runsStore.byId[runId]).toBeUndefined();
+      expect(chatStore.messages[1].ragTrace?.retrieved_chunks?.[0].filename).toBe('历史.pdf');
+      expect(runsStore.byId).toEqual({});
       expect(getRun).not.toHaveBeenCalled();
       expect(getRunEvents).not.toHaveBeenCalled();
     }
   );
 
   it.each(['completed', 'failed', 'cancelled'] as const)(
-    'keeps a persisted %s Message authoritative when on-demand Event replay fails',
+    'keeps a persisted %s Message authoritative when Event replay fails',
     async (messageStatus) => {
       const runId = `run-${messageStatus}`;
       const content = `${messageStatus} 持久正文`;
@@ -653,9 +647,6 @@ describe('durable chat projection', () => {
       vi.mocked(getRunEvents).mockRejectedValue(new TypeError('offline journal'));
 
       await chatStore.loadThread('thread-1');
-      await expect(chatStore.restoreRunProjection(runId, 'thread-1')).rejects.toThrow(
-        'offline journal'
-      );
 
       expect(chatStore.messages[1]).toMatchObject({
         status: messageStatus,
@@ -667,7 +658,7 @@ describe('durable chat projection', () => {
     }
   );
 
-  it('loads terminal Run timeline and Artifacts on demand without a Run metadata hop', async () => {
+  it('restores the latest terminal Run timeline and Artifacts from Event replay', async () => {
     const { chatStore } = setupStores();
     vi.mocked(getThreadMessages).mockResolvedValue({
       messages: [
@@ -684,11 +675,11 @@ describe('durable chat projection', () => {
         event('run-terminal', 'thread-1', 1, 'run.created', { status: 'pending' }),
         event('run-terminal', 'thread-1', 2, 'run.started'),
         event('run-terminal', 'thread-1', 3, 'tool.started', {
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
         }),
         event('run-terminal', 'thread-1', 4, 'tool.completed', {
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
           duration_ms: 20,
           guardrail_decision: 'ALLOW',
@@ -699,7 +690,7 @@ describe('durable chat projection', () => {
           name: 'report.json',
           media_type: 'application/json',
           uri: '/api/artifacts/art_terminal',
-          tool_name: 'sandbox_execute',
+          tool_name: 'export_report',
           tool_call_id: 'call-terminal',
         }),
         event('run-terminal', 'thread-1', 6, 'message.completed', {
@@ -713,15 +704,7 @@ describe('durable chat projection', () => {
 
     await chatStore.loadThread('thread-1');
 
-    let assistant = chatStore.messages.find((message) => !message.isUser);
-    expect(assistant?.runTimeline).toBeUndefined();
-    expect(assistant?.artifacts).toBeUndefined();
-    expect(getRun).not.toHaveBeenCalled();
-    expect(getRunEvents).not.toHaveBeenCalled();
-
-    await chatStore.restoreRunProjection('run-terminal', 'thread-1');
-
-    assistant = chatStore.messages.find((message) => !message.isUser);
+    const assistant = chatStore.messages.find((message) => !message.isUser);
     expect(assistant?.runTimeline).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -923,8 +906,7 @@ describe('durable chat projection', () => {
     const resumedConnection = streams.connections.get('run_1');
     expect(resumeRun).toHaveBeenCalledWith(
       'run_1',
-      expect.objectContaining({ hitl_token: 'hitl_1', answer: '丹瑾' }),
-      'test-token'
+      expect.objectContaining({ hitl_token: 'hitl_1', answer: '丹瑾' })
     );
 
     resumedConnection?.options.onEvent(
@@ -974,7 +956,7 @@ describe('durable chat projection', () => {
     chatStore.handleStop();
     await flushPromises();
 
-    expect(cancelRun).toHaveBeenCalledWith('run_1', 'test-token');
+    expect(cancelRun).toHaveBeenCalledWith('run_1');
     expect(streams.connections.get('run_1')?.options.signal?.aborted).toBe(false);
     expect(chatStore.currentRunStatus).toBe('cancelling');
 
@@ -1035,11 +1017,7 @@ describe('durable chat projection', () => {
     await chatStore.loadThread('thread-1');
 
     expect(getRun).not.toHaveBeenCalled();
-    expect(getRunEvents).toHaveBeenCalledWith(
-      'run_1',
-      'test-token',
-      expect.objectContaining({ after: 0 })
-    );
+    expect(getRunEvents).toHaveBeenCalledWith('run_1', expect.objectContaining({ after: 0 }));
     expect(connectRunEventStream).not.toHaveBeenCalled();
     expect(chatStore.currentPendingHitl).toMatchObject({
       runId: 'run_1',

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
@@ -18,18 +17,15 @@ from backend.db.models import (
     DocumentCleanupJob,
     DocumentVersion,
     IndexJob,
-    IndexManifest,
     User,
     utcnow,
 )
 from backend.documents.catalog import (
-    BuildProfile,
     CleanupBuild,
     CleanupJobExecution,
     DocumentCatalog,
     IndexJobExecution,
     IndexJobStatus,
-    ManifestEntry,
     VersionBuild,
 )
 from backend.documents.publication import (
@@ -41,10 +37,6 @@ from backend.documents.worker import (
     IndexingWorkerConfig,
     default_indexing_worker_id,
 )
-
-
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def test_configured_worker_id_is_only_a_prefix_and_each_process_is_unique(monkeypatch):
@@ -101,48 +93,24 @@ def _reserve(
     content: str,
     *,
     max_attempts: int = 3,
-    profile: BuildProfile | None = None,
 ):
-    digest = _digest(content)
+    from tests.support import stored_upload
+
     return env.catalog.reserve_upload(
         tenant_id="tenant-a",
         knowledge_base_id=env.knowledge_base.id,
-        canonical_name="guide.pdf",
         owner_id=1,
-        content_sha256=digest,
-        source_object_key=f"objects/{digest}",
-        media_type="application/pdf",
-        size_bytes=len(content),
-        processing_profile=profile or BuildProfile(embedding_model="embed-v1"),
+        upload=stored_upload(env.upload_dir, content.encode()),
+        index_version="catalog-v1",
         vector_collection="documents_v2",
         max_attempts=max_attempts,
     )
 
 
-def _manifest(version_id: str) -> list[ManifestEntry]:
-    return [
-        ManifestEntry(
-            chunk_id=f"{version_id}:leaf:0",
-            content_hash=_digest(f"{version_id}:leaf"),
-            store_kind="vector",
-            section_id="section-1",
-            chunk_level=3,
-        ),
-        ManifestEntry(
-            chunk_id=f"{version_id}:parent:0",
-            content_hash=_digest(f"{version_id}:parent"),
-            store_kind="parent",
-            section_id="section-1",
-            chunk_level=2,
-        ),
-    ]
-
-
-def _stage(env, reservation, *, execution: IndexJobExecution | None = None):
-    return env.catalog.record_manifest(
+def _stage(env, reservation, *, execution):
+    env.catalog.mark_staged(
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
-        entries=_manifest(reservation.version.id),
         vector_chunk_count=1,
         parent_chunk_count=1,
         execution=execution,
@@ -150,8 +118,11 @@ def _stage(env, reservation, *, execution: IndexJobExecution | None = None):
 
 
 def _publish(env, reservation):
-    _stage(env, reservation)
+    build = env.catalog.claim_index_job(worker_id="builder", lease_seconds=30)
+    execution = _index_execution(build)
+    _stage(env, reservation, execution=execution)
     return env.catalog.publish(
+        execution=execution,
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
         expected_current_version_id=reservation.expected_current_version_id,
@@ -182,19 +153,6 @@ def _expire_cleanup_lease(env, job_id: str) -> None:
     with env.Session.begin() as db:
         row = db.get(DocumentCleanupJob, job_id)
         row.lease_expires_at = utcnow() - timedelta(seconds=1)
-
-
-def _make_cleanup_due(env, version_id: str) -> None:
-    due = utcnow() - timedelta(seconds=1)
-    with env.Session.begin() as db:
-        version = db.get(DocumentVersion, version_id)
-        job = (
-            db.query(DocumentCleanupJob)
-            .filter(DocumentCleanupJob.document_version_id == version_id)
-            .one()
-        )
-        version.cleanup_after = due
-        job.next_retry_at = due
 
 
 def test_second_worker_cannot_claim_live_job_but_reclaims_expired_lease(catalog_env):
@@ -229,44 +187,6 @@ def test_second_worker_cannot_claim_live_job_but_reclaims_expired_lease(catalog_
     assert reclaimed.job.owner_worker_id == "index-worker-b"
     assert reclaimed.job.execution_fence > first.job.execution_fence
     assert reclaimed.job.publication_fence == first.job.publication_fence
-
-
-def test_index_claim_only_selects_jobs_matching_worker_build_capability(catalog_env):
-    expected_profile = BuildProfile(
-        parser_version="parser-v2",
-        chunker_version="chunker-v2",
-        embedding_model="embed-v2",
-        index_version="catalog-v2",
-    )
-    wrong_profile = BuildProfile(
-        parser_version="parser-v1",
-        chunker_version="chunker-v1",
-        embedding_model="embed-v1",
-        index_version="catalog-v1",
-    )
-    reservation = _reserve(
-        catalog_env,
-        "version-one",
-        profile=expected_profile,
-    )
-
-    assert (
-        catalog_env.catalog.claim_index_job(
-            worker_id="old-profile-worker",
-            lease_seconds=30,
-            build_fingerprint=wrong_profile.fingerprint,
-        )
-        is None
-    )
-    claimed = catalog_env.catalog.claim_index_job(
-        worker_id="matching-profile-worker",
-        lease_seconds=30,
-        build_fingerprint=expected_profile.fingerprint,
-    )
-
-    assert claimed is not None
-    assert claimed.job.id == reservation.job.id
-    assert claimed.version.build_fingerprint == expected_profile.fingerprint
 
 
 def test_same_worker_repeated_claim_only_renews_lease(catalog_env):
@@ -304,21 +224,22 @@ def test_reclaimed_job_rejects_every_stale_execution_write(catalog_env):
     )
 
     with pytest.raises(AppError) as missing_execution:
-        catalog_env.catalog.update_job(
+        catalog_env.catalog.record_progress(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             current_step="parse",
             progress=10,
+            execution=None,
         )
     with pytest.raises(AppError) as update_error:
-        catalog_env.catalog.update_job(
+        catalog_env.catalog.record_progress(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             current_step="parse",
             progress=20,
             execution=stale_execution,
         )
-    with pytest.raises(AppError) as manifest_error:
+    with pytest.raises(AppError) as stage_error:
         _stage(catalog_env, reservation, execution=stale_execution)
     with pytest.raises(AppError) as failure_error:
         catalog_env.catalog.fail(
@@ -330,7 +251,7 @@ def test_reclaimed_job_rejects_every_stale_execution_write(catalog_env):
 
     assert missing_execution.value.code == ErrorCode.CONFLICT
     assert update_error.value.code == ErrorCode.CONFLICT
-    assert manifest_error.value.code == ErrorCode.CONFLICT
+    assert stage_error.value.code == ErrorCode.CONFLICT
     assert failure_error.value.code == ErrorCode.CONFLICT
     current = catalog_env.catalog.get_job(job_id=reservation.job.id)
     assert current.owner_worker_id == "index-worker-b"
@@ -386,11 +307,10 @@ def test_retry_wait_is_not_claimable_early_and_exhaustion_dead_letters(catalog_e
     assert second.job.attempts == 2
     assert exhausted.status == IndexJobStatus.DEAD_LETTER
     assert exhausted.owner_worker_id is None
-    visible = catalog_env.catalog.get_current(
+    visible = catalog_env.catalog.list_documents(
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
-        canonical_name="guide.pdf",
-    )
+    )[0]
     assert visible.current_version.id == current.version.id
     assert visible.pending_version is None
 
@@ -512,50 +432,26 @@ def test_worker_readiness_uses_process_heartbeat_even_when_queue_is_empty(catalo
     assert stale.ready is False
 
 
-def test_worker_readiness_requires_a_matching_build_capability(catalog_env):
+def test_worker_readiness_reports_backlog_and_latest_running_worker(catalog_env):
     clock = utcnow()
-    old_profile = BuildProfile(embedding_model="embed-v1")
-    new_profile = BuildProfile(embedding_model="embed-v2")
-    reservation = _reserve(catalog_env, "version-one", profile=old_profile)
-    catalog_env.catalog.record_worker_heartbeat(
-        worker_id="old-profile-worker",
-        worker_kind="indexing",
-        status="running",
-        metadata={"build_fingerprint": old_profile.fingerprint},
-        now=clock,
-    )
-
-    incompatible = catalog_env.catalog.worker_readiness(
-        expected_build_fingerprint=new_profile.fingerprint,
-        now=clock,
-    )
-    catalog_env.catalog.record_worker_heartbeat(
-        worker_id="new-profile-worker",
-        worker_kind="indexing",
-        status="running",
-        metadata={"build_fingerprint": new_profile.fingerprint},
-        now=clock,
-    )
-    matching = catalog_env.catalog.worker_readiness(
-        expected_build_fingerprint=new_profile.fingerprint,
-        now=clock,
-    )
-
-    assert incompatible.ready is False
-    assert incompatible.fresh_workers == 0
-    assert incompatible.incompatible_fresh_workers == 1
-    assert incompatible.oldest_ready_at is None
-
-    _stage(catalog_env, reservation)
-    staged = catalog_env.catalog.worker_readiness(
-        expected_build_fingerprint=new_profile.fingerprint,
-        now=clock,
-    )
-    assert staged.oldest_ready_at is not None
-    assert matching.ready is True
-    assert matching.fresh_workers == 1
-    assert matching.incompatible_fresh_workers == 1
-    assert matching.expected_build_fingerprint == new_profile.fingerprint
+    _reserve(catalog_env, "version-one")
+    for name, state, delay in (
+        ("worker-a", "running", 1),
+        ("worker-b", "running", 3),
+        ("worker-c", "draining", 4),
+    ):
+        catalog_env.catalog.record_worker_heartbeat(
+            worker_id=name,
+            worker_kind="indexing",
+            status=state,
+            now=clock + timedelta(seconds=delay),
+        )
+    state = catalog_env.catalog.worker_readiness(now=clock + timedelta(seconds=5))
+    assert state.ready
+    assert state.fresh_workers == 2
+    assert state.latest_heartbeat_at == clock + timedelta(seconds=3)
+    assert state.oldest_ready_at is not None
+    assert state.queue_counts["index_pending"] == 1
 
 
 def test_cleanup_readiness_only_reports_currently_claimable_backlog(catalog_env):
@@ -564,33 +460,29 @@ def test_cleanup_readiness_only_reports_currently_claimable_backlog(catalog_env)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
     with catalog_env.Session.begin() as db:
-        version = db.get(DocumentVersion, first.version.id)
         cleanup_job = (
             db.query(DocumentCleanupJob)
             .filter(DocumentCleanupJob.document_version_id == first.version.id)
             .one()
         )
-        due = version.cleanup_after
+        due = cleanup_job.next_retry_at
         cleanup_job.next_retry_at = due + timedelta(minutes=2)
 
-    before_grace = catalog_env.catalog.worker_readiness(now=due - timedelta(seconds=1))
     in_retry_wait = catalog_env.catalog.worker_readiness(now=due + timedelta(minutes=1))
     claimable = catalog_env.catalog.worker_readiness(
         now=due + timedelta(minutes=2, seconds=1)
     )
 
-    assert before_grace.oldest_ready_at is None
     assert in_retry_wait.oldest_ready_at is None
     assert claimable.oldest_ready_at is not None
 
 
-def test_staged_retry_preserves_exact_manifest_and_only_retries_publish(catalog_env):
+def test_staged_retry_preserves_verified_counts_and_only_retries_publish(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
-    _stage(catalog_env, reservation)
     first = catalog_env.catalog.claim_index_job(
-        worker_id="index-worker-a",
-        lease_seconds=30,
+        worker_id="index-worker-a", lease_seconds=30
     )
+    _stage(catalog_env, reservation, execution=_index_execution(first))
     retry_clock = utcnow()
     retry_at = retry_clock + timedelta(minutes=5)
 
@@ -613,12 +505,8 @@ def test_staged_retry_preserves_exact_manifest_and_only_retries_publish(catalog_
         is None
     )
     with catalog_env.Session() as db:
-        assert (
-            db.query(IndexManifest)
-            .filter(IndexManifest.document_version_id == reservation.version.id)
-            .count()
-            == 2
-        )
+        staged = db.get(DocumentVersion, reservation.version.id)
+        assert (staged.chunk_count, staged.parent_chunk_count) == (1, 1)
     assert (
         catalog_env.catalog.claim_index_job(
             worker_id="index-worker-b",
@@ -656,33 +544,6 @@ def test_staged_crash_gets_one_publish_only_recovery_after_attempt_budget(catalo
     assert recovery.job.execution_fence > first.job.execution_fence
 
 
-def test_staged_job_can_be_reclaimed_by_a_new_worker_profile(catalog_env):
-    old_profile = BuildProfile(
-        parser_version="parser-v1",
-        chunker_version="chunker-v1",
-        embedding_model="embed-v1",
-        index_version="catalog-v1",
-    )
-    new_profile = BuildProfile(
-        parser_version="parser-v2",
-        chunker_version="chunker-v2",
-        embedding_model="embed-v2",
-        index_version="catalog-v2",
-    )
-    reservation = _reserve(catalog_env, "version-one", profile=old_profile)
-    _stage(catalog_env, reservation)
-
-    claimed = catalog_env.catalog.claim_index_job(
-        worker_id="new-profile-worker",
-        lease_seconds=30,
-        build_fingerprint=new_profile.fingerprint,
-    )
-
-    assert claimed is not None
-    assert claimed.job.status == IndexJobStatus.STAGED
-    assert claimed.version.build_fingerprint == old_profile.fingerprint
-
-
 class _ExplodingLoader:
     def __init__(self) -> None:
         self.calls = 0
@@ -712,12 +573,13 @@ class _ExplodingParentStore:
 
 def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
-    _stage(catalog_env, reservation)
     first = catalog_env.catalog.claim_index_job(
-        worker_id="index-worker-a",
-        lease_seconds=30,
+        worker_id="index-worker-a", lease_seconds=30
     )
-    assert first.job.status == IndexJobStatus.STAGED
+    _stage(catalog_env, reservation, execution=_index_execution(first))
+    assert (
+        catalog_env.catalog.get_job(job_id=first.job.id).status == IndexJobStatus.STAGED
+    )
     stale_execution = _index_execution(first)
     _expire_index_lease(catalog_env, first.job.id)
     reclaimed = catalog_env.catalog.claim_index_job(
@@ -736,9 +598,6 @@ def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_e
         config=DocumentPublicationConfig(
             tenant_id="tenant-a",
             knowledge_base_name="default",
-            parser_version="parser-v1",
-            chunker_version="chunker-v1",
-            embedding_model="embed-v1",
             index_version="catalog-v1",
             vector_collection="documents_v2",
             upload_dir=catalog_env.upload_dir,
@@ -747,14 +606,14 @@ def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_e
     )
 
     with pytest.raises(AppError) as stale_publish:
-        publication.run(reservation.job.id, execution=stale_execution)
+        publication.run(first, execution=stale_execution)
 
     assert stale_publish.value.code in {
         ErrorCode.CONFLICT,
         ErrorCode.STORAGE_UNAVAILABLE,
     }
     outcome = publication.run(
-        reservation.job.id,
+        reclaimed,
         execution=_index_execution(reclaimed),
     )
 
@@ -762,100 +621,11 @@ def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_e
     assert outcome.version.id == reservation.version.id
     assert loader.calls == 0
     assert writer.write_calls == 0
-    current = catalog_env.catalog.get_current(
+    current = catalog_env.catalog.list_documents(
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
-        canonical_name="guide.pdf",
-    )
+    )[0]
     assert current.current_version.id == reservation.version.id
-
-
-def test_staged_publish_still_rejects_corrupted_recorded_profile(catalog_env):
-    reservation = _reserve(catalog_env, "version-one")
-    _stage(catalog_env, reservation)
-    with catalog_env.Session.begin() as db:
-        version = db.get(DocumentVersion, reservation.version.id)
-        version.parser_version = "corrupted-parser"
-    claimed = catalog_env.catalog.claim_index_job(
-        worker_id="new-profile-worker",
-        lease_seconds=30,
-        build_fingerprint=BuildProfile(embedding_model="embed-v2").fingerprint,
-    )
-    loader = _ExplodingLoader()
-    publication = DocumentPublication(
-        catalog=catalog_env.catalog,
-        loader=loader,
-        parent_store=_ExplodingParentStore(),
-        writer=_StagedWriter(),
-        config=DocumentPublicationConfig(
-            tenant_id="tenant-a",
-            knowledge_base_name="default",
-            parser_version="parser-v2",
-            chunker_version="chunker-v2",
-            embedding_model="embed-v2",
-            index_version="catalog-v2",
-            vector_collection="documents_v2",
-            upload_dir=catalog_env.upload_dir,
-            max_attempts=3,
-        ),
-    )
-
-    with pytest.raises(AppError) as corrupted:
-        publication.run(
-            reservation.job.id,
-            execution=_index_execution(claimed),
-        )
-
-    assert corrupted.value.retryable is False
-    assert corrupted.value.stage == "build_profile_integrity"
-    assert loader.calls == 0
-
-
-def test_publication_rejects_a_claimed_job_when_runtime_profile_drifted(catalog_env):
-    reserved_profile = BuildProfile(
-        parser_version="parser-v2",
-        chunker_version="chunker-v2",
-        embedding_model="embed-v2",
-        index_version="catalog-v2",
-    )
-    reservation = _reserve(
-        catalog_env,
-        "version-one",
-        profile=reserved_profile,
-    )
-    claimed = catalog_env.catalog.claim_index_job(
-        worker_id="stale-worker",
-        lease_seconds=30,
-    )
-    loader = _ExplodingLoader()
-    publication = DocumentPublication(
-        catalog=catalog_env.catalog,
-        loader=loader,
-        parent_store=_ExplodingParentStore(),
-        writer=_StagedWriter(),
-        config=DocumentPublicationConfig(
-            tenant_id="tenant-a",
-            knowledge_base_name="default",
-            parser_version="parser-v1",
-            chunker_version="chunker-v1",
-            embedding_model="embed-v1",
-            index_version="catalog-v1",
-            vector_collection="documents_v2",
-            upload_dir=catalog_env.upload_dir,
-            max_attempts=3,
-        ),
-    )
-
-    with pytest.raises(AppError) as mismatch:
-        publication.run(
-            reservation.job.id,
-            execution=_index_execution(claimed),
-        )
-
-    assert mismatch.value.code == ErrorCode.CONFLICT
-    assert mismatch.value.retryable is True
-    assert mismatch.value.stage == "worker_capability"
-    assert loader.calls == 0
 
 
 def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catalog_env):
@@ -863,7 +633,6 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
     _publish(catalog_env, first)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
-    _make_cleanup_due(catalog_env, first.version.id)
 
     claimed = catalog_env.catalog.claim_cleanup_job(
         worker_id="cleanup-worker-a",
@@ -897,22 +666,26 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
             execution=stale_execution,
         )
     assert stale_complete.value.code == ErrorCode.CONFLICT
+    with catalog_env.Session() as db:
+        assert db.query(DocumentVersion).count() == 2
 
-    completed = catalog_env.catalog.complete_cleanup_job(
+    catalog_env.catalog.complete_cleanup_job(
         job_id=reclaimed.job.id,
         execution=_cleanup_execution(reclaimed),
     )
 
-    assert completed.job.status == "completed"
-    assert completed.job.execution_fence == reclaimed.job.execution_fence
     with catalog_env.Session() as db:
-        version = db.get(DocumentVersion, first.version.id)
-        assert version.index_cleaned_at is not None
+        assert db.get(DocumentVersion, first.version.id) is None
+        assert db.get(DocumentCleanupJob, reclaimed.job.id) is None
+        assert db.get(IndexJob, first.job.id) is None
+        assert db.get(DocumentVersion, second.version.id) is not None
 
 
-def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):
+def test_other_worker_cannot_finalize_the_active_cleanup(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
+    build = catalog_env.catalog.claim_index_job(worker_id="builder", lease_seconds=30)
     catalog_env.catalog.fail(
+        execution=_index_execution(build),
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
         error_code="DOCUMENT_PARSE_FAILED",
@@ -923,8 +696,9 @@ def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):
     )
 
     with pytest.raises(AppError) as conflict:
-        catalog_env.catalog.record_cleanup(
-            document_version_id=reservation.version.id,
+        catalog_env.catalog.complete_cleanup_job(
+            job_id=claimed.job.id,
+            execution=CleanupJobExecution("other-worker", claimed.job.execution_fence),
         )
 
     assert conflict.value.code == ErrorCode.CONFLICT
@@ -932,7 +706,7 @@ def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):
         cleanup_job = db.get(DocumentCleanupJob, claimed.job.id)
         version = db.get(DocumentVersion, reservation.version.id)
         assert cleanup_job.status == "running"
-        assert version.index_cleaned_at is None
+        assert version is not None
 
 
 def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog_env):
@@ -942,7 +716,6 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-first",
     )
     with catalog_env.Session.begin() as db:
         old_cleanup = (
@@ -958,7 +731,6 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-second",
     )
 
     first_job = catalog_env.catalog.get_retirement_job(
@@ -972,12 +744,33 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
     assert first_job.id != second_job.id
     assert first_job.cleanup_version_ids == (first.version.id,)
     assert second_job.cleanup_version_ids == (second.version.id,)
+    repeated = catalog_env.catalog.retire(
+        tenant_id="tenant-a", canonical_name="guide.pdf"
+    )
+    assert repeated.cleanup_version_ids == second_job.cleanup_version_ids
     with pytest.raises(AppError) as hidden:
         catalog_env.catalog.get_retirement_job(
             job_id=second_job.id,
             tenant_id="tenant-b",
         )
     assert hidden.value.code == ErrorCode.NOT_FOUND
+
+
+def test_replaced_upload_can_be_cleaned_even_when_the_api_clock_is_ahead(
+    catalog_env, monkeypatch
+):
+    first = _reserve(catalog_env, "upload-a")
+    clock = utcnow()
+    monkeypatch.setattr(catalog_module, "_database_now", lambda _db: clock)
+    monkeypatch.setattr(catalog_module, "utcnow", lambda: clock + timedelta(hours=2))
+
+    _reserve(catalog_env, "upload-b")
+    cleanup = catalog_env.catalog.claim_cleanup_job(
+        worker_id="cleaner", lease_seconds=30
+    )
+
+    assert cleanup.version.id == first.version.id
+    assert cleanup.job.created_at == clock
 
 
 def test_atomic_retirement_scope_is_revoked_and_cleanup_is_immediately_claimable(
@@ -998,30 +791,33 @@ def test_atomic_retirement_scope_is_revoked_and_cleanup_is_immediately_claimable
         tenant_id="tenant-a",
         knowledge_base_id=catalog_env.knowledge_base.id,
         canonical_name="guide.pdf",
-        retirement_job_id="retire-immediate",
     )
 
-    assert current.version.id in {version.id for version in retirement.cleanup_versions}
+    assert current.version.id in retirement.cleanup_version_ids
     operation = catalog_env.catalog.get_retirement_job(
-        job_id="retire-immediate",
+        job_id=retirement.retirement_job_id,
         tenant_id="tenant-a",
     )
-    assert set(operation.cleanup_version_ids) == {
-        version.id for version in retirement.cleanup_versions
-    }
-    assert all(
-        version.cleanup_after == database_clock
-        for version in retirement.cleanup_versions
-    )
-    assert (
-        catalog_env.catalog.get_current(
-            tenant_id="tenant-a",
-            knowledge_base_id=catalog_env.knowledge_base.id,
-            canonical_name="guide.pdf",
+    assert operation.cleanup_version_ids == retirement.cleanup_version_ids
+    with catalog_env.Session() as db:
+        jobs = (
+            db.query(DocumentCleanupJob)
+            .filter(
+                DocumentCleanupJob.document_version_id.in_(
+                    operation.cleanup_version_ids
+                )
+            )
+            .all()
         )
-        is None
+        assert len(jobs) == len(operation.cleanup_version_ids)
+        assert all(job.next_retry_at == database_clock for job in jobs)
+    assert (
+        catalog_env.catalog.list_documents(
+            tenant_id="tenant-a", knowledge_base_id=catalog_env.knowledge_base.id
+        )
+        == []
     )
-    due = retirement.cleanup_versions[0].cleanup_after
+    due = database_clock
     claimed = catalog_env.catalog.claim_cleanup_job(
         worker_id="cleanup-worker-a",
         lease_seconds=30,
@@ -1036,7 +832,6 @@ def test_cleanup_retry_wait_and_attempt_exhaustion_are_durable(catalog_env):
     _publish(catalog_env, first)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
-    _make_cleanup_due(catalog_env, first.version.id)
     with catalog_env.Session.begin() as db:
         cleanup_job = (
             db.query(DocumentCleanupJob)
@@ -1088,8 +883,8 @@ def test_cleanup_retry_wait_and_attempt_exhaustion_are_durable(catalog_env):
     assert exhausted.owner_worker_id is None
     with catalog_env.Session() as db:
         version = db.get(DocumentVersion, first.version.id)
-        assert version.index_cleaned_at is None
-        assert version.cleanup_error_code == "VECTOR_STORE_UNAVAILABLE"
+        assert version is not None
+        assert exhausted.error_code == "VECTOR_STORE_UNAVAILABLE"
 
 
 def _worker_config() -> IndexingWorkerConfig:
@@ -1141,7 +936,6 @@ class _WorkerCatalog:
     ) -> None:
         self.index_build = index_build
         self.cleanup_build = cleanup_build
-        self.index_lease_assertions: list[dict] = []
         self.index_claims: list[dict] = []
         self.index_retries: list[dict] = []
         self.index_failures: list[dict] = []
@@ -1162,10 +956,6 @@ class _WorkerCatalog:
     def claim_cleanup_job(self, **_kwargs):
         build, self.cleanup_build = self.cleanup_build, None
         return build
-
-    def assert_index_lease(self, **kwargs):
-        self.index_lease_assertions.append(kwargs)
-        return True
 
     def heartbeat_index_job(self, **_kwargs):
         return None
@@ -1210,8 +1000,8 @@ class _WorkerPublication:
         self.index_calls: list[dict] = []
         self.cleanup_calls: list[dict] = []
 
-    def run(self, job_id: str, *, execution: IndexJobExecution):
-        self.index_calls.append({"job_id": job_id, "execution": execution})
+    def run(self, build: VersionBuild, *, execution: IndexJobExecution):
+        self.index_calls.append({"job_id": build.job.id, "execution": execution})
         if self.index_error is not None:
             raise self.index_error
         return None
@@ -1225,6 +1015,53 @@ class _WorkerPublication:
             for step in ("milvus", "parent_store", "object_store", "finalize"):
                 callback(step)
         return 1
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_stale_worker_stops_when_another_worker_has_released_the_records(cleanup):
+    def released(**kwargs):
+        raise AppError(ErrorCode.NOT_FOUND, "任务不存在", status_code=404)
+
+    catalog = _WorkerCatalog(
+        index_build=None if cleanup else _worker_index_build(),
+        cleanup_build=_worker_cleanup_build() if cleanup else None,
+    )
+    catalog.schedule_index_retry = released
+    catalog.schedule_cleanup_retry = released
+    error = RuntimeError("同步写入结束时任务已被清理")
+    worker = IndexingWorker(
+        catalog=catalog,
+        publication=_WorkerPublication(index_error=error, cleanup_error=error),
+        worker_id="stale-worker",
+        config=_worker_config(),
+    )
+
+    assert worker.run_once() is True
+    assert catalog.index_failures == []
+    assert catalog.cleanup_dead_letters == []
+
+
+def test_worker_alternates_index_and_cleanup_when_both_queues_have_work():
+    catalog = _WorkerCatalog(
+        index_build=_worker_index_build(), cleanup_build=_worker_cleanup_build()
+    )
+    publication = _WorkerPublication()
+    worker = IndexingWorker(
+        catalog=catalog,
+        publication=publication,
+        worker_id="worker",
+        config=_worker_config(),
+    )
+    assert worker.run_once()
+    catalog.index_build = _worker_index_build()
+    assert worker.run_once()
+    jobs = [h["metadata"] for h in catalog.worker_heartbeats if h["metadata"]]
+    assert jobs == [
+        {"current_job_id": "index-job-1", "current_job_kind": "index"},
+        {"current_job_id": "cleanup-job-1", "current_job_kind": "cleanup"},
+    ]
+    assert len(publication.index_calls) == len(publication.cleanup_calls) == 1
+    assert catalog.index_build is not None
 
 
 def test_worker_schedules_retry_for_retryable_index_failure():
@@ -1263,31 +1100,6 @@ def test_worker_schedules_retry_for_retryable_index_failure():
     assert "retry_at" not in catalog.index_retries[0]
     assert catalog.index_retries[0]["error_detail_redacted"] == ("stage=vector_store")
     assert catalog.index_failures == []
-
-
-def test_worker_advertises_and_claims_with_its_build_fingerprint():
-    profile = BuildProfile(
-        parser_version="parser-v2",
-        chunker_version="chunker-v2",
-        embedding_model="embed-v2",
-        index_version="catalog-v2",
-    )
-    catalog = _WorkerCatalog(index_build=_worker_index_build())
-    publication = _WorkerPublication()
-    publication.config = SimpleNamespace(build_profile=profile)
-    worker = IndexingWorker(
-        catalog=catalog,
-        publication=publication,
-        worker_id="index-worker-a",
-        config=_worker_config(),
-    )
-
-    assert worker.run_once() is True
-    assert catalog.index_claims[0]["build_fingerprint"] == profile.fingerprint
-    assert any(
-        heartbeat["metadata"].get("build_fingerprint") == profile.fingerprint
-        for heartbeat in catalog.worker_heartbeats
-    )
 
 
 def test_worker_marks_nonretryable_index_failure_failed():
@@ -1368,7 +1180,7 @@ def test_worker_finalizes_successful_cleanup_without_inline_catalog_finalize():
     cleanup_call = publication.cleanup_calls[0]
     assert cleanup_call["document"] == SimpleNamespace(id="document-1")
     assert cleanup_call["version"] == SimpleNamespace(id="version-1")
-    assert cleanup_call["finalize"] is False
+    assert "finalize" not in cleanup_call
     assert callable(cleanup_call["step_callback"])
     assert catalog.cleanup_completions == [
         {

@@ -6,7 +6,9 @@ export interface RetrievedChunk {
   filename: string;
   file_type?: string;
   page_number?: number;
+  score?: number;
   rrf_rank?: number;
+  candidate_rank?: number;
   rerank_score?: number | null;
   text?: string;
   chunk_id: string;
@@ -18,15 +20,12 @@ export interface RetrievedChunk {
   document_version_id: string;
   section_id: string;
   index_version: string;
-  content_hash: string;
   merged_from_children?: boolean;
   merged_child_count?: number;
 }
 
 export interface RetrievalTargetTrace {
   collection_name: string;
-  required: boolean;
-  mode: 'hybrid' | 'dense_fallback' | 'missing_optional';
   hit_count: number;
 }
 
@@ -58,16 +57,11 @@ export interface RagTraceFields {
   retrieval_pipeline?: string;
   retrieval_mode?: string;
   candidate_k?: number;
-  candidate_k_config_error?: string;
   candidate_k_source?: string;
   retrieval_candidate_multiplier?: number;
   recall_count?: number | null;
   deduplicated_recall_count?: number | null;
-  retrieval_index_id?: string;
   retrieval_target_count?: number;
-  retrieval_required_target_count?: number;
-  retrieval_optional_target_count?: number;
-  retrieval_optional_missing_count?: number;
   retrieval_target_results?: RetrievalTargetTrace[];
   post_merge_candidate_count?: number | null;
   candidate_count?: number | null;
@@ -100,7 +94,6 @@ export interface RagTraceFields {
   post_rerank_count?: number;
   post_threshold_count?: number;
   retrieval_empty?: boolean;
-  retrieval_degraded_code?: string;
   provider_error_code?: string;
   provider_error_stage?: string;
   coverage_gap_codes?: string[];
@@ -165,7 +158,6 @@ export interface Message {
   text: string;
   isUser: boolean;
   isThinking?: boolean;
-  thinkingStartedAt?: number;
   runActiveDurationMs?: number;
   runActiveStartedAt?: string | null;
   isHitlRequest?: boolean;

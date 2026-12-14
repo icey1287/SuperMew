@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from pydantic import Field
@@ -16,12 +23,15 @@ from backend.agent.factory import AgentRuntimeFactory
 from backend.agent.models import ModelRole
 from backend.agent.runtime import AgentRuntimeInput
 from backend.runs.request_context import RunRequestContext
-from backend.core.settings import AgentSettings, RunSettings
+from backend.rag.checkpoint_runner import ResumeAccessState
+from backend.core.settings import SkillSettings, AgentSettings, RunSettings
 from backend.core.errors import AppError, ErrorCode
 from backend.skills import SkillAccess, SkillPin, SkillRegistry
 from backend.tools.catalog import build_default_tool_registry
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
+from backend.tools.control import describe_skill, tool_search
 from backend.tools.registry import ToolDescriptor, ToolExposure, ToolRegistry
+from tests.support import stream_result
 
 
 class ScriptedChatModel(BaseChatModel):
@@ -74,6 +84,7 @@ class _QueuedModels:
 
 def _settings():
     return SimpleNamespace(
+        skills=SkillSettings(_env_file=None),
         agent=AgentSettings(_env_file=None),
         runs=RunSettings(_env_file=None, RUN_DEADLINE_SECONDS=30),
     )
@@ -145,13 +156,6 @@ def _descriptor(
     )
 
 
-def _control_placeholder(name: str):
-    def build(_request_context):
-        raise AssertionError(f"{name} must be replaced by its Run-owned Adapter")
-
-    return build
-
-
 def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -162,7 +166,7 @@ def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
             group="registry-control",
             output_schema=TOOL_RESULT_V1_SCHEMA,
         ),
-        _control_placeholder("describe_skill"),
+        lambda _: describe_skill,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(
@@ -173,7 +177,7 @@ def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
             group="registry-control",
             output_schema=TOOL_RESULT_V1_SCHEMA,
         ),
-        _control_placeholder("tool_search"),
+        lambda _: tool_search,
         exposure=ToolExposure.CONTROL,
     )
 
@@ -216,12 +220,16 @@ def test_factory_defaults_to_an_empty_tool_ceiling():
             {"AMAP_WEATHER_API", "AMAP_API_KEY"}
         ),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="factory-empty-default",
     )
     try:
-        runtime = factory.create(request_context)
+        runtime = factory.create(
+            request_context,
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
+        )
     finally:
         request_context.close()
 
@@ -317,7 +325,7 @@ def test_factory_authorizes_sql_only_with_configured_and_caller_secret():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset({"SQL_ASSISTANT_DSN"}),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="admin",
         thread_id="sql-enabled",
     )
@@ -329,6 +337,8 @@ def test_factory_authorizes_sql_only_with_configured_and_caller_secret():
             available_secrets=frozenset({"SQL_ASSISTANT_DSN"}),
             allowed_network_policies=frozenset({"none", "restricted", "private-data"}),
             routed_skill="sql-assistant",
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
 
         assert runtime.context.skill_session.active.name == "sql-assistant"
@@ -354,7 +364,7 @@ def test_factory_disabled_sql_cannot_be_enabled_by_a_forged_secret_name():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="admin",
         thread_id="sql-disabled",
     )
@@ -365,6 +375,8 @@ def test_factory_disabled_sql_cannot_be_enabled_by_a_forged_secret_name():
             allowed_tools=factory.tool_ceiling,
             available_secrets=frozenset({"SQL_ASSISTANT_DSN"}),
             allowed_network_policies=frozenset({"none", "restricted", "private-data"}),
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
     finally:
         request_context.close()
@@ -385,7 +397,7 @@ def test_factory_authorizes_web_only_with_configured_and_caller_runtime():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset({"WEB_RESEARCH_RUNTIME"}),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="web-enabled",
     )
@@ -397,6 +409,8 @@ def test_factory_authorizes_web_only_with_configured_and_caller_runtime():
             available_secrets=frozenset({"WEB_RESEARCH_RUNTIME"}),
             allowed_network_policies=frozenset({"none", "restricted"}),
             routed_skill="web-research",
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
 
         assert runtime.context.skill_session.active.name == "web-research"
@@ -422,7 +436,7 @@ def test_factory_disabled_web_cannot_be_enabled_by_a_forged_secret_name():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="web-disabled",
     )
@@ -433,6 +447,8 @@ def test_factory_disabled_web_cannot_be_enabled_by_a_forged_secret_name():
             allowed_tools=factory.tool_ceiling,
             available_secrets=frozenset({"WEB_RESEARCH_RUNTIME"}),
             allowed_network_policies=frozenset({"none", "restricted"}),
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
     finally:
         request_context.close()
@@ -459,7 +475,7 @@ def test_factory_excludes_secret_gated_weather_and_sets_explicit_allowed_tools()
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="factory-no-secrets",
     )
@@ -467,6 +483,8 @@ def test_factory_excludes_secret_gated_weather_and_sets_explicit_allowed_tools()
         runtime = factory.create(
             request_context,
             allowed_tools=factory.tool_ceiling,
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
     finally:
         request_context.close()
@@ -493,7 +511,7 @@ def test_trusted_router_can_activate_a_pinned_skill_before_graph_creation():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="router-skill",
     )
@@ -502,6 +520,8 @@ def test_trusted_router_can_activate_a_pinned_skill_before_graph_creation():
             request_context,
             routed_skill="knowledge-base",
             allowed_tools=factory.tool_ceiling,
+            tenant_id="default",
+            run_id="run_" + request_context.thread_id,
         )
     finally:
         request_context.close()
@@ -522,18 +542,23 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
         secret_names_provider=lambda _registry: frozenset(),
     )
 
-    unavailable_context = RunRequestContext.for_sync(
+    unavailable_context = RunRequestContext.create(
         user_id="alice",
         thread_id="missing-skill",
     )
     try:
         with pytest.raises(AppError) as unavailable:
-            factory.create(unavailable_context, routed_skill="missing")
+            factory.create(
+                unavailable_context,
+                routed_skill="missing",
+                tenant_id="default",
+                run_id="run_" + unavailable_context.thread_id,
+            )
     finally:
         unavailable_context.close()
     assert unavailable.value.code is ErrorCode.POLICY_DENIED
 
-    drift_context = RunRequestContext.for_sync(
+    drift_context = RunRequestContext.create(
         user_id="alice",
         thread_id="drifted-skill",
     )
@@ -543,10 +568,11 @@ def test_factory_maps_unavailable_and_drifted_skill_to_stable_errors():
                 drift_context,
                 pinned_skill=SkillPin(
                     name="knowledge-base",
-                    version="1.0.0",
-                    content_hash="0" * 64,
+                    version="1.0.1",
                 ),
                 pinned_skill_source="explicit_slash",
+                tenant_id="default",
+                run_id="run_" + drift_context.thread_id,
             )
     finally:
         drift_context.close()
@@ -592,7 +618,7 @@ def test_factory_read_only_validation_enforces_pin_and_current_tool_ceiling():
     assert denied.value.code is ErrorCode.POLICY_DENIED
 
 
-def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path):
+def test_factory_resume_validation_rechecks_role_secrets_and_skill_version(tmp_path):
     registry = build_default_tool_registry()
     skill_dir = tmp_path / "skills" / "secured-kb"
     skill_dir.mkdir(parents=True)
@@ -636,14 +662,15 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
 
     def state(**changes):
         values = {
+            "user_db_id": 1,
+            "username": "alice",
             "role": "analyst",
             "skill_name": activated.name,
             "skill_version": activated.version,
-            "skill_content_hash": activated.pin.content_hash,
             "skill_activation_source": "explicit_slash",
         }
         values.update(changes)
-        return SimpleNamespace(**values)
+        return ResumeAccessState(**values)
 
     factory.validate_resume_access(state())
 
@@ -658,19 +685,106 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
     assert revoked_role.value.code is ErrorCode.POLICY_DENIED
 
     with pytest.raises(AppError) as drifted:
-        factory.validate_resume_access(state(skill_content_hash="0" * 64))
+        factory.validate_resume_access(state(skill_version="9.9.9"))
     assert drifted.value.code is ErrorCode.RUN_STATE_CONFLICT
 
 
-async def test_slash_skill_activates_before_first_model_call_and_denies_forged_weather():
-    weather_calls: list[str] = []
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "explicit",
+        "history",
+        "note",
+        "edited",
+        "auto",
+        "empty",
+        "long",
+        "disabled",
+    ],
+)
+async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skill(
+    scenario,
+    monkeypatch,
+):
+    calls = []
 
-    @tool("get_current_weather")
-    def fake_weather(location: str, extensions: str = "base") -> str:
-        """A weather Adapter that must remain unreachable after Skill activation."""
+    def search(query, context):
+        calls.append((query, context))
+        return {
+            "docs": [
+                {"filename": "P2.html", "text": "150 分钟，65 W。"},
+                {"filename": "Mini.html", "text": "180 分钟，45 W。"},
+            ]
+        }
 
-        weather_calls.append(f"{location}:{extensions}")
-        return "unexpected weather"
+    monkeypatch.setattr("backend.rag.pipeline.run_rag_graph", search)
+    registry = build_default_tool_registry()
+    definitions = _load_project_skills(registry).definitions()
+    if scenario == "edited":
+        definitions = [
+            replace(skill, instructions="请先确认用户的意图。")
+            if skill.manifest.name == "knowledge-base"
+            else skill
+            for skill in definitions
+        ]
+    model = ScriptedChatModel(responses=[AIMessage(content="完成")])
+    factory = AgentRuntimeFactory(
+        settings=_settings(),
+        models=_FixedModels(model),
+        tools=registry,
+        skills=SkillRegistry.from_definitions(definitions, registry.names),
+    )
+    ctx = RunRequestContext.create(user_id="alice", thread_id="knowledge")
+    question = "比较两款投影仪各自的续航和充电功率。请引用原文。"
+    history = (
+        [HumanMessage(content="上一个问题"), AIMessage(content="上一轮")]
+        if scenario == "history"
+        else []
+    )
+    body = {"empty": "", "long": "长" * 17000}.get(scenario, question)
+    request = AgentRuntimeInput(
+        history=history,
+        user_text=body if scenario == "auto" else "/knowledge-base\n" + body,
+    )
+    try:
+        runtime = factory.create(
+            ctx,
+            allowed_tools=frozenset()
+            if scenario == "disabled"
+            else factory.tool_ceiling,
+            tenant_id="default",
+            run_id="run_knowledge",
+            persistent_note="保留之前的型号" if scenario == "note" else "",
+        )
+        result = await stream_result(runtime, request)
+    finally:
+        ctx.close()
+
+    assert model.response_index == 1
+    if scenario == "explicit":
+        assert calls == [(question, ctx)]
+        incoming = model.received_messages[0]
+        instructions = " ".join(
+            str(msg.content) for msg in incoming if isinstance(msg, SystemMessage)
+        )
+        assert "[n]" in instructions and "file" in instructions
+        evidence = next(msg.content for msg in incoming if isinstance(msg, ToolMessage))
+        assert "[1] P2.html" in evidence and "[2] Mini.html" in evidence
+        stages = [event["stage"] for event in result.runtime_trace]
+        assert (
+            stages.index("tool.started")
+            < stages.index("tool.completed")
+            < stages.index("model.completed")
+        )
+    else:
+        assert calls == []
+
+
+async def test_slash_skill_activates_before_first_model_call_and_denies_forged_weather(
+    monkeypatch,
+):
+    weather = Mock(return_value="unexpected weather")
+    monkeypatch.setattr("backend.tools.weather._query_weather", weather)
 
     model = ScriptedChatModel(
         responses=[
@@ -694,30 +808,35 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         models=_FixedModels(model),
         tools=registry,
         skills=_load_project_skills(registry),
-        secret_names_provider=lambda _registry: frozenset(),
+        secret_names_provider=lambda _registry: frozenset(
+            {"AMAP_WEATHER_API", "AMAP_API_KEY"}
+        ),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="slash-skill",
     )
     runtime = factory.create(
         request_context,
         allowed_tools=factory.tool_ceiling,
-        available_secrets=frozenset({"AMAP_WEATHER_API", "AMAP_API_KEY"}),
-        tool_overrides={"get_current_weather": fake_weather},
+        persistent_note="测试技能内的工具权限",
+        tenant_id="default",
+        run_id="run_" + request_context.thread_id,
     )
+    assert "get_current_weather" in runtime.context.tool_session.authorized_names
     try:
-        result = await runtime.ainvoke(
+        result = await stream_result(
+            runtime,
             AgentRuntimeInput(
                 history=[],
                 user_text="/knowledge-base\n请查询上传文档中的发布流程",
-            )
+            ),
         )
     finally:
         request_context.close()
 
     assert result.content == "weather denied safely"
-    assert weather_calls == []
+    weather.assert_not_called()
     assert runtime.context.skill_session.active.name == "knowledge-base"
     assert runtime.context.skill_session.active.source == "explicit_slash"
     assert "get_current_weather" not in runtime.context.visible_tool_names()
@@ -791,17 +910,19 @@ async def test_tool_search_remains_available_without_an_active_skill(
         skills=skills,
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="deferred-tool-search",
     )
     runtime = factory.create(
         request_context,
         allowed_tools=frozenset({"tool_search", "analysis_query"}),
+        tenant_id="default",
+        run_id="run_" + request_context.thread_id,
     )
     try:
-        result = await runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Count the orders")
+        result = await stream_result(
+            runtime, AgentRuntimeInput(history=[], user_text="Count the orders")
         )
     finally:
         request_context.close()
@@ -854,17 +975,20 @@ async def test_describe_skill_returns_only_activation_acknowledgement():
         skills=_load_project_skills(registry),
         secret_names_provider=lambda _registry: frozenset(),
     )
-    request_context = RunRequestContext.for_sync(
+    request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="describe-skill-ack",
     )
     runtime = factory.create(
         request_context,
         allowed_tools=factory.tool_ceiling,
+        tenant_id="default",
+        run_id="run_" + request_context.thread_id,
     )
     try:
-        result = await runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Use the knowledge-base skill")
+        result = await stream_result(
+            runtime,
+            AgentRuntimeInput(history=[], user_text="Use the knowledge-base skill"),
         )
     finally:
         request_context.close()
@@ -920,31 +1044,36 @@ async def test_runtime_skill_and_reveal_state_do_not_leak_between_runs(
         skills=skills,
         secret_names_provider=lambda _registry: frozenset(),
     )
-    first_request_context = RunRequestContext.for_sync(
+    first_request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="isolated-first",
     )
-    second_request_context = RunRequestContext.for_sync(
+    second_request_context = RunRequestContext.create(
         user_id="alice",
         thread_id="isolated-second",
     )
     first_runtime = factory.create(
         first_request_context,
         allowed_tools=factory.tool_ceiling,
+        tenant_id="default",
+        run_id="run_" + first_request_context.thread_id,
     )
     second_runtime = factory.create(
         second_request_context,
         allowed_tools=factory.tool_ceiling,
+        tenant_id="default",
+        run_id="run_" + second_request_context.thread_id,
     )
     try:
-        first_result = await first_runtime.ainvoke(
+        first_result = await stream_result(
+            first_runtime,
             AgentRuntimeInput(
                 history=[],
                 user_text="/analysis\nFind order totals",
-            )
+            ),
         )
-        second_result = await second_runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Say hello")
+        second_result = await stream_result(
+            second_runtime, AgentRuntimeInput(history=[], user_text="Say hello")
         )
     finally:
         first_request_context.close()

@@ -76,15 +76,10 @@ cache，但权限收紧、启动重建或 cache miss 都重新核验；模型不
 枚举查询角色在目标数据库中可读、但不属于展开后 allowlist 的业务 relation；发现额外读取
 权限即拒绝 readiness。新建表不会自动进入既有 snapshot，必须显式刷新并重新通过校验。
 
-结果只包含有界 columns/rows 与安全统计。Tool observability metadata 仅允许查询指纹、
-行列数、结果 bytes、估算成本、掩码列数、limit 状态和 catalog 计数等聚合字段。Registry
-再次丢弃 descriptor allowlist 外的 metadata。原始 DSN、SQL 字符串、参数值、返回值和内部
-异常不得进入日志、prompt、checkpoint 或 Run Event。
-
-每次 schema/query 调用都写审计；query 使用服务端生成的规范化指纹关联，不以原始 SQL
-作为审计键。审计中的 `query_fingerprint` 使用已抹除 literal 的 query shape；包含 literal
-的 statement fingerprint 只留在 SQL Module 内部，不能跨越审计 Seam。超时、取消、policy
-denied、成本拒绝与基础设施失败使用稳定错误码，不能伪装成“无数据”。
+查询只返回预算内的列、行和统计信息。审计通过 Run、工具名和调用 ID 关联每次执行。
+工具只允许上报行列数、结果大小、估算成本、掩码列数、行数限制和目录计数。原始 DSN、SQL、
+参数值、表中数据和内部异常不会写入审计。超时、取消、权限拒绝、成本超限和基础设施故障
+各自返回稳定的错误码。
 
 ## 结果
 
@@ -92,5 +87,4 @@ denied、成本拒绝与基础设施失败使用稳定错误码，不能伪装�
 预算、掩码、结果编码和审计会重新散落到多个调用方，说明该 Module 提供了真实 Depth。
 
 代价是当前只支持 PostgreSQL 和显式静态 allowlist；schema 变更需要同步配置并刷新 runtime。
-写操作不会复用本 Skill。未来若新增写入能力，必须建立独立 Skill、独立数据库角色、人工审批
-与更强 Sandbox，不得放宽本 ADR。
+此能力只接受只读查询。不得放宽本 ADR。

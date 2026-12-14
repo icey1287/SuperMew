@@ -7,9 +7,7 @@ to provide Locality for every network Adapter.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import ipaddress
-import json
 import math
 import re
 import socket
@@ -188,7 +186,7 @@ class SystemWebDnsResolver:
                     type=socket.SOCK_STREAM,
                     proto=socket.IPPROTO_TCP,
                 )
-                future.set_result(tuple(record[4][0] for record in records))
+                future.set_result(tuple(str(address[0]) for *_, address in records))
             except BaseException as exc:
                 if future.running():
                     future.set_exception(exc)
@@ -230,16 +228,6 @@ class _InvalidAddress(ValueError):
 
 class _UnsafeAddress(ValueError):
     pass
-
-
-def _canonical_json_fingerprint(payload: object) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _raise_if_cancelled(cancellation_probe: CancellationProbe | None) -> None:
@@ -517,17 +505,6 @@ class DnsPinSnapshot:
             raise ValueError("DNS pin contains an invalid or unsafe address") from exc
         object.__setattr__(self, "addresses", addresses)
 
-    @property
-    def fingerprint(self) -> str:
-        return _canonical_json_fingerprint(
-            {
-                "addresses": self.addresses,
-                "host": self.host,
-                "port": self.port,
-                "schema_version": 1,
-            }
-        )
-
     def contains(self, peer_ip: str) -> bool:
         try:
             candidate = _canonical_global_ip(peer_ip)
@@ -707,6 +684,7 @@ class WebUrlPolicy:
                 safe_details={"max_url_bytes": self.max_url_bytes},
             )
 
+        addresses: tuple[str, ...]
         if is_ip_literal:
             addresses = (host,)
         else:

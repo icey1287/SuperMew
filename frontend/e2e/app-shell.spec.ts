@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { RetrievedChunk } from '../src/types/chat';
 
 async function mockCapabilityCatalog(page: Page, role: 'user' | 'admin' = 'user') {
   const isAdmin = role === 'admin';
@@ -6,7 +7,6 @@ async function mockCapabilityCatalog(page: Page, role: 'user' | 'admin' = 'user'
     await route.fulfill({
       json: {
         schema_version: 1,
-        catalog_hash: 'a'.repeat(64),
         skills: [
           {
             name: 'knowledge-base',
@@ -47,19 +47,6 @@ async function mockCapabilityCatalog(page: Page, role: 'user' | 'admin' = 'user'
             network_policies: ['private-data'],
             resource_scopes: ['private-data-read'],
           },
-          {
-            name: 'sandbox',
-            version: '1.0.0',
-            description: 'Execute approved isolated code.',
-            activation: '/sandbox',
-            available: isAdmin,
-            availability_reason: isAdmin ? null : 'permission_required',
-            required_roles: ['admin'],
-            tool_names: ['sandbox_execute'],
-            approval_tools: ['sandbox_execute'],
-            network_policies: ['none'],
-            resource_scopes: ['code-execution'],
-          },
         ],
         tools: [],
       },
@@ -93,10 +80,24 @@ test('renders the unauthenticated application shell and registration mode', asyn
 
 test('projects a durable Run event stream into the chat UI', async ({ page }) => {
   const runId = 'run-e2e-1';
+  const chunk: RetrievedChunk = {
+    filename: 'arkr',
+    page_number: 1,
+    rrf_rank: 7,
+    candidate_rank: 2,
+    rerank_score: 0,
+    text: `明日方舟中文干员详情（优化版） Page 1。${'这是一段用于检查检索结果换行的中文正文。'.repeat(8)} ${'long_document_identifier_'.repeat(20)}`,
+    chunk_id: 'chunk-e2e-1',
+    document_id: 'document-e2e-1',
+    document_version_id: 'version-e2e-1',
+    section_id: 'section-e2e-1',
+    index_version: 'index-e2e-1',
+  };
   let createRequest: Record<string, unknown> | null = null;
   let createThreadRequest: Record<string, unknown> | null = null;
   let createdThreadId = '';
   let lastEventId = '';
+  let resumeEvents = '';
 
   await mockCapabilityCatalog(page);
 
@@ -138,24 +139,70 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
     const events = [
       ['run.created', { status: 'queued', user_message_id: 101, assistant_message_id: 102 }],
       ['run.started', {}],
-      ['message.completed', { content: '这是来自持久化 Run 的回答。', status: 'completed' }],
+      ['tool.started', { tool_name: 'search_knowledge_base', tool_call_id: 'search-1' }],
+      ['run.waiting_input', {}],
+      [
+        'hitl.required',
+        {
+          hitl_token: 'hitl_e2e',
+          checkpoint_id: 'checkpoint_1',
+          prompt: '请补充型号',
+          route: 'clarify',
+        },
+      ],
+      ['hitl.resumed', { answer: 'Mini，节能模式。' }],
+      ['run.started', {}],
+      [
+        'message.completed',
+        {
+          content: '这是来自持久化 Run 的回答。[6]',
+          status: 'completed',
+          rag_trace: {
+            initial_retrieved_chunks: [chunk],
+            rewrite_retrieved_chunks: [{ ...chunk, filename: '长文档名称'.repeat(30) }],
+            retrieved_chunks: Array.from({ length: 6 }, (_, index) => ({
+              ...chunk,
+              chunk_id: 'source-' + index,
+              filename: index === 5 ? '手册6.html' : '手册' + (index + 1) + '.pdf',
+              ...(index === 5 && { file_type: 'HTML', section_id: '续航与充电', page_number: 3 }),
+              text: '第' + (index + 1) + '份文件的原段落\n\n型号\t功率\nMini\t45 W',
+            })),
+            sub_agent_count: 2,
+            sub_traces: [
+              {
+                query: '参数',
+                route: 'answer',
+                evidence_confidence: 0.91,
+                retrieved_chunks: [chunk],
+              },
+              {
+                query: '价格',
+                route: 'answer',
+                retrieved_chunks: [
+                  { ...chunk, file_type: 'Excel', section_id: '最新价格', text: '价格表原文' },
+                ],
+              },
+            ],
+          },
+        },
+      ],
       ['run.completed', {}],
     ];
-    const body = events
-      .map(([type, data], index) => {
-        const event = {
-          schema_version: 1,
-          event_id: `evt_e2e_${index + 1}`,
-          sequence: index + 1,
-          run_id: runId,
-          thread_id: createdThreadId,
-          type,
-          timestamp: new Date(2026, 0, 1, 0, 0, index).toISOString(),
-          data,
-        };
-        return `id: ${index + 1}\ndata: ${JSON.stringify(event)}\n\n`;
-      })
-      .join('');
+    const frames = events.map(([type, data], index) => {
+      const event = {
+        schema_version: 1,
+        event_id: `evt_e2e_${index + 1}`,
+        sequence: index + 1,
+        run_id: runId,
+        thread_id: createdThreadId,
+        type,
+        timestamp: new Date(2026, 0, 1, 0, 0, index).toISOString(),
+        data,
+      };
+      return `id: ${index + 1}\ndata: ${JSON.stringify(event)}\n\n`;
+    });
+    const pause = events.findIndex(([type]) => type === 'hitl.required') + 1;
+    resumeEvents = frames.slice(pause).join('');
     await route.fulfill({
       status: 200,
       contentType: 'text/event-stream',
@@ -164,8 +211,22 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
         'X-Run-ID': runId,
         'X-Thread-Version': '1',
       },
-      body,
+      body: frames.slice(0, pause).join(''),
     });
+  });
+  await page.route('**/v1/runs/*/resume', async (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      hitl_token: 'hitl_e2e',
+      answer: 'Mini，节能模式。',
+      idempotency_key: expect.any(String),
+    });
+    await route.fulfill({
+      json: { run: { id: runId, thread_id: createdThreadId, status: 'running' } },
+    });
+  });
+  await page.route('**/v1/runs/*/stream', async (route) => {
+    expect(route.request().headers()['last-event-id']).toBe('5');
+    await route.fulfill({ contentType: 'text/event-stream', body: resumeEvents });
   });
 
   await page.goto('/');
@@ -178,6 +239,9 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   await input.fill('验证持久化运行');
   await page.getByRole('button', { name: '发送消息' }).click();
 
+  await expect(page.locator('.context-status')).toHaveText('等待补充');
+  await page.getByPlaceholder(/输入自定义补充/).fill('Mini，节能模式。');
+  await page.getByRole('button', { name: '发送消息' }).click();
   await expect(page.getByText('这是来自持久化 Run 的回答。')).toBeVisible();
   expect(createRequest).toMatchObject({
     message: '验证持久化运行',
@@ -189,6 +253,99 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   expect(createdThreadId).toBe('thread_e2e_1');
   expect(lastEventId).toBe('0');
   expect(await page.evaluate(() => Object.keys(localStorage))).toEqual(['supermew-theme']);
+
+  await expect(page.locator('.hitl-resume-note')).toContainText('Mini，节能模式。');
+  await expect(page.locator('.hitl-resume-note')).not.toContainText('正在继续');
+  await expect(page.locator('.knowledge-context')).not.toContainText('正在调用工具');
+  await expect(page.locator('.context-status')).toHaveText('已完成');
+  await expect(page.locator('.message-author')).toContainText('检索到 6 个片段');
+  await expect(page.locator('sup.cite-ref')).toHaveCount(1);
+  await expect(page.locator('.context-source-card')).toHaveCount(6);
+  await expect(page.locator('.context-source-card').first()).toContainText('第 1 页');
+  await expect(page.locator('.context-source-card').last()).toContainText('章节 续航与充电');
+  await expect(page.locator('.confidence-card')).toContainText('2 个子问题');
+  await page.locator('sup.cite-ref[data-chunk-index="6"]').click();
+  const focused = page.locator('.references-list .source-item.highlight-chunk');
+  await expect(focused.last()).toContainText('第6份文件的原段落');
+  await expect(focused.last().locator('.ref-index')).toHaveText('6');
+  await expect(focused.last()).toContainText('RRF #7');
+  await expect(focused.last()).toContainText('章节 续航与充电');
+  expect(await focused.last().locator('.source-excerpt').innerText()).toContain(
+    '原段落\n\n型号\t功率\nMini\t45 W'
+  );
+  const sources = page.locator('.context-source-card');
+  await sources.first().click();
+  await sources.last().evaluate((card) => card.scrollIntoView({ inline: 'center' }));
+  await sources.last().click();
+  await expect(page.locator('.sidebar')).toBeInViewport({ ratio: 1 });
+  expect(await focused.count()).toBe(1);
+  await expect(focused).toContainText('第6份文件的原段落');
+  await page.locator('.references-title').click();
+  await sources.last().click();
+  await expect(page.locator('.references-details[open] .source-item').last()).toContainText(
+    '手册6.html'
+  );
+  await page.locator('.reasoning-details > summary').click();
+  await page.locator('.sub-traces-title').click();
+  const branch = page.locator('.sub-trace-block').last();
+  await branch.locator('summary').click();
+  await expect(branch.locator('.source-excerpt')).toHaveText('价格表原文');
+  await expect(branch).toContainText('工作表 最新价格');
+  await page.locator('.sub-traces-title').click();
+  for (const width of [1180, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const traceCards = page.locator('.reasoning-content > .sources .source-item');
+    await expect(traceCards).toHaveCount(2);
+    for (const card of await traceCards.all()) {
+      await expect(card).toContainText('RRF名次：#7');
+      await expect(card).toContainText('合并后 #2');
+      await expect(card).toContainText('Rerank分数：0.0000');
+      const layout = await card.evaluate((element) => {
+        const title = element.querySelector('.source-title-line')!.getBoundingClientRect();
+        const meta = element.querySelector('.source-meta-line')!.getBoundingClientRect();
+        const excerpt = element.querySelector('.source-excerpt')!.getBoundingClientRect();
+        return {
+          cardWidth: element.clientWidth,
+          excerptWidth: excerpt.width,
+          titleBottom: title.bottom,
+          metaTop: meta.top,
+          metaBottom: meta.bottom,
+          excerptTop: excerpt.top,
+          overflows: element.scrollWidth > element.clientWidth,
+        };
+      });
+      expect(layout.excerptWidth).toBeGreaterThan(layout.cardWidth * 0.8);
+      expect(layout.metaTop).toBeGreaterThanOrEqual(layout.titleBottom);
+      expect(layout.excerptTop).toBeGreaterThanOrEqual(layout.metaBottom);
+      expect(layout.overflows).toBe(false);
+    }
+    const reference = page.locator('.references-list .source-item').first();
+    const index = await reference.locator('.ref-index').boundingBox();
+    const content = await reference.locator('.source-content').boundingBox();
+    expect(index).not.toBeNull();
+    expect(content).not.toBeNull();
+    expect(content!.x).toBeGreaterThanOrEqual(index!.x + index!.width);
+  }
+});
+
+test('keeps administrator navigation focused on documents, skills and tools', async ({ page }) => {
+  await mockCapabilityCatalog(page, 'admin');
+  await page.route('**/auth/refresh', async (route) => {
+    await route.fulfill({
+      json: { access_token: 'admin-token', username: 'admin', role: 'admin' },
+    });
+  });
+  await page.route('**/v1/threads', async (route) => {
+    await route.fulfill({ json: { threads: [] } });
+  });
+  await page.goto('/');
+  const nav = page.getByRole('navigation', { name: '主导航' });
+  await expect(nav.getByRole('button', { name: 'Skill 与 Tool 管理' })).toBeVisible();
+  await expect(nav.getByRole('button', { name: '知识库' })).toBeVisible();
+  await expect(nav.getByRole('button')).toHaveCount(5);
+  await nav.getByRole('button', { name: '能力中心' }).click();
+  await expect(page.getByRole('heading', { name: '知识库问答' })).toBeVisible();
+  await expect(page.locator('.capability-filter-row > span')).toHaveCount(0);
 });
 
 test('silently restores an HttpOnly refresh session without rendering the login panel', async ({

@@ -1,31 +1,28 @@
-from typing import Annotated, Literal, TypedDict, List, Optional
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from typing import Annotated, Literal, TypedDict
+import logging
 import operator
 import re
 import time
-from uuid import uuid4
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command, Send, interrupt
+from langchain_core.language_models.chat_models import BaseChatModel
+from langgraph.graph import END, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import Send
 from pydantic import BaseModel, Field
 
-from backend.core.errors import AppError, ErrorCode
+from backend.core.settings import MAX_SUBQUERIES, get_settings
+from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
-from backend.model_control import ModelCatalogSnapshot
 from backend.runs.request_context import RunRequestContext
-from backend.schemas.rag import HitlResumeState, normalize_rag_sub_trace
+from backend.schemas.rag import normalize_rag_sub_trace
 from backend.rag.utils import (
     RETRIEVAL_TOP_K,
     retrieve_documents,
     resolve_retrieval_snapshot,
-    rewrite_query_once,
-    dedupe_documents,
+    interleave_documents,
     retrieval_trace_fields,
-)
-from backend.rag.runtime_context import (
-    bind_rag_runtime_context,
-    get_rag_runtime_context,
-    register_rag_runtime_context,
 )
 from backend.rag.outcomes import outcome_for_status
 from backend.rag.evidence import (
@@ -33,7 +30,6 @@ from backend.rag.evidence import (
     grader_evidence_character_budget,
     grader_max_document_character_budget,
     pack_evidence,
-    rag_evidence_character_budget,
 )
 from backend.providers import (
     ProviderCallContext,
@@ -43,55 +39,9 @@ from backend.providers import (
     ProviderPolicy,
 )
 
+logger = logging.getLogger(__name__)
 _provider_executor = ProviderExecutor()
 _model_policy = ProviderPolicy(max_attempts=2)
-
-
-def _state_model_snapshot(state: dict | None) -> ModelCatalogSnapshot | None:
-    if not state:
-        return None
-    value = state.get("model_snapshot")
-    if not value:
-        return None
-    if isinstance(value, ModelCatalogSnapshot):
-        return value
-    return ModelCatalogSnapshot.model_validate(value)
-
-
-def _get_grader_model(state: dict | None = None):
-    return model_registry.get(
-        ModelRole.GRADER,
-        snapshot=_state_model_snapshot(state),
-    )
-
-
-def _get_complexity_model(state: dict | None = None):
-    """Fast Model 用于问题复杂度分类和子问题分解。"""
-    return model_registry.get(
-        ModelRole.FAST,
-        snapshot=_state_model_snapshot(state),
-    )
-
-
-def _model_call_settings(
-    state: dict,
-    role: ModelRole,
-    model,
-) -> tuple[str, float]:
-    snapshot = _state_model_snapshot(state)
-    if snapshot is not None:
-        spec = model_registry.describe(role, snapshot=snapshot)
-        return spec.name, spec.timeout_seconds
-    provider = str(
-        getattr(model, "model_name", None)
-        or getattr(model, "model", None)
-        or f"{role.value}-model"
-    )
-    timeout = getattr(model, "request_timeout", None)
-    try:
-        return provider, max(float(timeout), 0.1)
-    except (TypeError, ValueError):
-        return provider, 15.0
 
 
 EVIDENCE_GRADE_PROMPT = (
@@ -103,7 +53,7 @@ EVIDENCE_GRADE_PROMPT = (
     "- relevance: none 表示主题不相关；weak 表示主题接近但证据弱；strong 表示主题明确相关。\n"
     "- answerability: none 表示不能回答；partial 表示有部分线索但不足以给确定答案；"
     "sufficient 表示片段能直接或组合支撑答案。\n"
-    "- ambiguity: missing_slot 表示缺少角色名、版本、文件类型、模块名、产品线等关键条件；"
+    "- ambiguity: missing_slot 表示缺少确定问题所指对象或适用范围所必需的条件；"
     "multiple_candidates 表示多个候选方向都可能相关；none 表示无明显歧义。\n"
     "- route 只能选择：answer、rewrite、clarify、scope_select、no_knowledge。\n"
     "  answer: relevance=strong 且 answerability=sufficient。\n"
@@ -111,7 +61,10 @@ EVIDENCE_GRADE_PROMPT = (
     "  clarify: 缺少关键条件，需要用户补充。\n"
     "  scope_select: 多个候选方向都相关，需要用户选择。\n"
     "  no_knowledge: 无召回或主题不相关。\n"
-    "- 如果 route 是 clarify 或 scope_select，请给 hitl_prompt；如果能列出选项，请给 hitl_options。"
+    "- missing_slots、hitl_prompt 和 hitl_options 必须依据当前问题与检索片段生成，"
+    "不得预设业务领域、实体类别或必填字段；不要把单纯的证据不足当成用户缺少条件。\n"
+    "- 如果 route 是 clarify 或 scope_select，请给 hitl_prompt；"
+    "hitl_options 只能列出检索片段支持的候选项。"
 )
 
 
@@ -131,9 +84,9 @@ class EvidenceGrade(BaseModel):
         Field(description="下一步路由")
     )
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    missing_slots: List[str] = Field(default_factory=list)
+    missing_slots: list[str] = Field(default_factory=list)
     hitl_prompt: str = ""
-    hitl_options: List[str] = Field(default_factory=list)
+    hitl_options: list[str] = Field(default_factory=list)
     reason: str = ""
 
 
@@ -144,58 +97,52 @@ class ComplexityResult(BaseModel):
         description="问题复杂度：'simple' 为简单问题，'complex' 为复杂问题"
     )
     reason: str = Field(default="", description="分类理由")
-    sub_questions: List[str] = Field(
+    sub_questions: list[str] = Field(
         default_factory=list,
-        description="复杂问题对应的 2-4 个可独立检索子问题；简单问题留空",
-        max_length=4,
+        description="按问题拆分为可独立检索的子问题，简单问题留空",
+        max_length=MAX_SUBQUERIES,
     )
 
 
-class RAGState(TypedDict):
+class RAGUpdate(TypedDict, total=False):
+    """节点只返回本次写入的字段，各分支的检索结果由图合并。"""
+
+    query: str
+    docs: list[dict]
+    route: str | None
+    retrieval_status: str | None
+    retrieval_outcome: str | None
+    evidence_relevance: str | None
+    evidence_answerability: str | None
+    evidence_ambiguity: str | None
+    evidence_confidence: float | None
+    missing_slots: list[str]
+    hitl_prompt: str
+    hitl_options: list[str]
+    rewrite_count: int
+    rewrite_method: str | None
+    rewritten_query: str | None
+    step_back_question: str | None
+    hyde_document: str | None
+    rag_trace: dict | None
+    complexity: str | None
+    complexity_reason: str | None
+    sub_questions: list[str] | None
+    sub_results: Annotated[list[dict], operator.add]
+
+
+class RAGState(RAGUpdate):
     tenant_id: str
     original_question: str
     question: str
-    query: str
-    context: str
-    docs: List[dict]
-    route: Optional[str]
-    retrieval_status: Optional[str]
-    retrieval_outcome: Optional[str]
-    evidence_relevance: Optional[str]
-    evidence_answerability: Optional[str]
-    evidence_ambiguity: Optional[str]
-    evidence_confidence: Optional[float]
-    missing_slots: Optional[List[str]]
-    hitl_prompt: Optional[str]
-    hitl_options: Optional[List[str]]
-    hitl_answers: List[str]
-    hitl_answer: Optional[str]
-    rewrite_count: int
-    rewrite_method: Optional[str]
-    rewritten_query: Optional[str]
-    step_back_question: Optional[str]
-    hyde_document: Optional[str]
-    rag_trace: Optional[dict]
-    # 复杂度路由新增字段
-    complexity: Optional[str]
-    complexity_reason: Optional[str]
-    sub_questions: Optional[List[str]]
+    hitl_answers: list[str]
+    hitl_answer: str | None
     is_sub_agent: bool
-    sub_results: Annotated[List[dict], operator.add]
-    model_snapshot: dict
-    runtime_context_id: str
-    rag_step_group: Optional[str]
-    rag_step_group_label: Optional[str]
+    rag_step_group: str | None
+    rag_step_group_label: str | None
 
 
-def _format_docs(docs: List[dict]) -> str:
-    return pack_evidence(
-        docs,
-        maximum_characters=rag_evidence_character_budget(),
-    ).text
-
-
-def _pack_grader_docs(docs: List[dict]) -> EvidencePack:
+def _pack_grader_docs(docs: list[dict]) -> EvidencePack:
     return pack_evidence(
         docs,
         maximum_characters=grader_evidence_character_budget(),
@@ -203,104 +150,47 @@ def _pack_grader_docs(docs: List[dict]) -> EvidencePack:
     )
 
 
-def _copy_jsonable_doc(doc: dict) -> dict:
-    """Keep resume snapshots small and JSON-safe."""
-    allowed = {
-        "filename",
-        "page_number",
-        "text",
-        "score",
-        "rrf_rank",
-        "rerank_score",
-        "chunk_id",
-        "doc_id",
-    }
-    return {key: value for key, value in doc.items() if key in allowed}
-
-
-def _copy_jsonable_docs(docs: List[dict] | None) -> List[dict]:
-    return [_copy_jsonable_doc(doc) for doc in (docs or []) if isinstance(doc, dict)]
-
-
-def _is_hitl_result(result: dict | None) -> bool:
-    if not isinstance(result, dict):
-        return False
-    trace = result.get("rag_trace") or {}
-    status = result.get("retrieval_status") or trace.get("retrieval_status")
-    route = result.get("route") or trace.get("route")
-    return status in ("needs_clarification", "needs_scope_selection") or route in (
-        "clarify",
-        "scope_select",
-    )
-
-
-def _build_hitl_resume_state(
-    result: dict,
-    *,
-    checkpoint_thread_id: str | None = None,
-    checkpoint_id: str | None = None,
-    interrupt_id: str | None = None,
-) -> dict:
-    trace = result.get("rag_trace") or {}
-    return HitlResumeState(
-        question=result.get("question") or trace.get("query") or "",
-        route=result.get("route") or trace.get("route"),
-        retrieval_status=result.get("retrieval_status")
-        or trace.get("retrieval_status"),
-        rewrite_count=int(result.get("rewrite_count") or 0),
-        complexity=result.get("complexity") or trace.get("complexity"),
-        complexity_reason=result.get("complexity_reason")
-        or trace.get("complexity_reason"),
-        sub_questions=result.get("sub_questions") or trace.get("sub_questions") or [],
-        checkpoint_thread_id=checkpoint_thread_id,
-        checkpoint_id=checkpoint_id,
-        interrupt_id=interrupt_id,
-    ).model_dump(exclude_none=True)
-
-
-def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
-    if ctx is None:
-        return
-    ctx.emit_rag_step(
-        icon,
-        label,
-        detail,
-        group=state.get("rag_step_group"),
-        group_label=state.get("rag_step_group_label"),
-    )
-
-
-def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
-    if ctx is None:
-        return
-    rerank_code = meta.get("rerank_error_code")
-    if rerank_code:
-        ctx.emit_rag_warning(
-            code=str(rerank_code),
-            stage="rerank",
-            retryable=bool(meta.get("rerank_retryable")),
-            fallback_applied=bool(meta.get("rerank_fallback_applied")),
-            attempts=int(meta.get("rerank_attempts") or 0),
-        )
-    degraded_code = meta.get("retrieval_degraded_code")
-    if degraded_code:
-        ctx.emit_rag_warning(
-            code=str(degraded_code),
-            stage="vector_search",
-            retryable=False,
-            fallback_applied=True,
-        )
-
-
-def _provider_runtime(
+def _emit(
+    runtime: Runtime[RunRequestContext],
     state: RAGState,
-) -> tuple[float | None, Callable[[], bool] | None]:
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
-    if ctx is None:
-        return None, None
-    return ctx.provider_runtime()
+    icon: str,
+    label: str,
+    detail: str = "",
+) -> None:
+    step = {
+        "icon": icon,
+        "label": label,
+        "detail": detail,
+        **runtime.context.rag_step_timing(),
+    }
+    if group := state.get("rag_step_group"):
+        step["group"] = group
+    if group_label := state.get("rag_step_group_label"):
+        step["group_label"] = group_label
+    runtime.stream_writer({"type": "rag_step", "step": step})
+
+
+def _warn(
+    runtime: Runtime[RunRequestContext],
+    *,
+    code: str,
+    stage: str,
+    retryable: bool,
+    fallback_applied: bool,
+    attempts: int,
+) -> None:
+    runtime.stream_writer(
+        {
+            "type": "rag_warning",
+            "warning": {
+                "code": code,
+                "stage": stage,
+                "retryable": retryable,
+                "fallback_applied": fallback_applied,
+                "attempts": max(attempts, 0),
+            },
+        }
+    )
 
 
 def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> float:
@@ -312,29 +202,20 @@ def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> fl
     )
 
 
-def _required_tenant_id(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("tenant_id is required for RAG retrieval")
-    tenant_id = value.strip()
-    if not tenant_id:
-        raise ValueError("tenant_id is required for RAG retrieval")
-    return tenant_id
-
-
-def _retrieve_for_state(state: RAGState, query: str) -> dict:
-    deadline, cancellation = _provider_runtime(state)
-    tenant_id = _required_tenant_id(state.get("tenant_id"))
-    ctx = get_rag_runtime_context(state.get("runtime_context_id"))
-    retrieval_snapshot = None
-    if ctx is not None:
-        retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
-            lambda: resolve_retrieval_snapshot(
-                tenant_id=tenant_id,
-                deadline=deadline,
-                cancellation=cancellation,
-            )
+def _retrieve(
+    runtime: Runtime[RunRequestContext], query: str
+) -> tuple[list[dict], dict]:
+    ctx = runtime.context
+    deadline, cancellation = ctx.provider_runtime()
+    tenant_id = ctx.require_tenant_id()
+    retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
+        lambda: resolve_retrieval_snapshot(
+            tenant_id=tenant_id,
+            deadline=deadline,
+            cancellation=cancellation,
         )
-    return retrieve_documents(
+    )
+    retrieved = retrieve_documents(
         query,
         top_k=RETRIEVAL_TOP_K,
         tenant_id=tenant_id,
@@ -342,57 +223,54 @@ def _retrieve_for_state(state: RAGState, query: str) -> dict:
         deadline=deadline,
         cancellation=cancellation,
     )
+    meta = retrieved.get("meta", {})
+    if rerank_code := meta.get("rerank_error_code"):
+        _warn(
+            runtime,
+            code=str(rerank_code),
+            stage="rerank",
+            retryable=bool(meta.get("rerank_retryable")),
+            fallback_applied=bool(meta.get("rerank_fallback_applied")),
+            attempts=int(meta.get("rerank_attempts") or 0),
+        )
+    return retrieved.get("docs", []), meta
 
 
-def _invoke_structured_model(
-    state: RAGState,
-    *,
-    model,
-    schema,
-    messages: list[dict],
-    provider: str,
-    timeout_seconds: float,
-):
-    run_deadline, cancellation = _provider_runtime(state)
-    context = ProviderCallContext(
-        provider=provider,
-        operation=ProviderOperation.MODEL,
-        deadline=_provider_deadline(run_deadline, timeout_seconds),
-        cancellation=cancellation,
-    )
+def _invoke_structured_model[T: BaseModel](
+    ctx: RunRequestContext,
+    model: BaseChatModel,
+    schema: type[T],
+    prompt: str,
+) -> T:
+    settings = get_settings().models
+    run_deadline, cancellation = ctx.provider_runtime()
     return _provider_executor.call(
-        lambda: model.with_structured_output(schema).invoke(messages),
-        context=context,
+        lambda: model.with_structured_output(
+            schema, method=settings.structured_output_method
+        ).invoke([{"role": "user", "content": prompt}]),
+        context=ProviderCallContext(
+            provider="openai",
+            operation=ProviderOperation.MODEL,
+            deadline=_provider_deadline(run_deadline, settings.timeout_seconds),
+            cancellation=cancellation,
+        ),
         policy=_model_policy,
     )
 
 
 def _initial_state(
     question: str,
-    ctx: RunRequestContext | None = None,
     *,
-    tenant_id: str | None = None,
-    runtime_context_id: str | None = None,
-    model_snapshot: ModelCatalogSnapshot | dict | None = None,
+    tenant_id: str,
     is_sub_agent: bool = False,
-    rag_step_group: Optional[str] = None,
-    rag_step_group_label: Optional[str] = None,
-) -> dict:
-    if tenant_id is None and ctx is not None:
-        tenant_id = ctx.require_tenant_id()
-    tenant_id = _required_tenant_id(tenant_id)
-    if runtime_context_id is None and ctx is not None:
-        runtime_context_id = register_rag_runtime_context(ctx)
-    if model_snapshot is None and ctx is not None:
-        model_snapshot = ctx.model_snapshot_payload()
-    if isinstance(model_snapshot, ModelCatalogSnapshot):
-        model_snapshot = model_snapshot.model_dump(mode="json")
+    rag_step_group: str | None = None,
+    rag_step_group_label: str | None = None,
+) -> RAGState:
     return {
         "tenant_id": tenant_id,
         "original_question": question,
         "question": question,
         "query": question,
-        "context": "",
         "docs": [],
         "route": None,
         "retrieval_status": None,
@@ -417,79 +295,82 @@ def _initial_state(
         "sub_questions": None,
         "is_sub_agent": is_sub_agent,
         "sub_results": [],
-        "model_snapshot": dict(model_snapshot or {}),
-        "runtime_context_id": runtime_context_id or "",
         "rag_step_group": rag_step_group,
         "rag_step_group_label": rag_step_group_label,
     }
 
 
-def retrieve_initial(state: RAGState) -> RAGState:
+def retrieve_question(
+    state: RAGState, runtime: Runtime[RunRequestContext]
+) -> RAGUpdate:
+    """初次提问和补充问题共用召回流程，各轮原文保留在独立的 trace 字段中。"""
+    after_hitl = bool(state.get("hitl_answers"))
     query = state["question"]
-    _emit(state, "🔍", "正在检索知识库...", "初始检索")
-    retrieved = _retrieve_for_state(state, query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
+    if after_hitl:
+        _emit(
+            runtime,
+            state,
+            "🔎",
+            "使用 HITL 补充进行针对性检索",
+            "跳过复杂度判断与子问题分解",
+        )
+    else:
+        _emit(runtime, state, "🔍", "正在检索知识库...", "初始检索")
+    docs, meta = _retrieve(runtime, query)
     _emit(
+        runtime,
         state,
         "🧱",
-        "三级分块检索",
-        (
-            f"叶子层 L{retrieve_meta.get('leaf_retrieve_level', 3)} 召回，"
-            f"候选 {retrieve_meta.get('candidate_k', 0)}"
-        ),
+        "HITL 三级分块检索" if after_hitl else "三级分块检索",
+        f"叶子层 L{meta.get('leaf_retrieve_level', 3)} 召回，候选 {meta.get('candidate_k', 0)}",
     )
     _emit(
+        runtime,
         state,
         "🧩",
         "Auto-merging 合并",
         (
-            f"启用: {bool(retrieve_meta.get('auto_merge_enabled'))}，"
-            f"应用: {bool(retrieve_meta.get('auto_merge_applied'))}，"
-            f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
+            f"启用: {bool(meta.get('auto_merge_enabled'))}，"
+            f"应用: {bool(meta.get('auto_merge_applied'))}，"
+            f"替换片段: {meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
     _emit(
+        runtime,
         state,
         "✅",
-        f"检索完成，找到 {len(results)} 个片段",
-        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}",
+        f"{'HITL 针对性' if after_hitl else ''}检索完成，找到 {len(docs)} 个片段",
+        f"模式: {meta.get('retrieval_mode', 'hybrid')}",
     )
-    if not results:
-        _emit(state, "⚠️", "无可用片段，将进入证据评分短路判断")
-    rag_trace = {
+    if not docs and not after_hitl:
+        _emit(runtime, state, "⚠️", "无可用片段，将进入证据评分短路判断")
+
+    trace = {
+        **(state.get("rag_trace") or {}),
         "tool_used": True,
         "tool_name": "search_knowledge_base",
         "query": query,
-        "retrieved_chunks": results,
-        "initial_retrieved_chunks": results,
-        "retrieval_stage": "initial",
-        "complexity": state.get("complexity"),
-        "complexity_reason": state.get("complexity_reason"),
-        **retrieval_trace_fields(retrieve_meta),
+        "retrieved_chunks": docs,
+        **retrieval_trace_fields(meta),
     }
-    return {
-        "query": query,
-        "docs": results,
-        "context": context,
-        "rag_trace": rag_trace,
-    }
+    if after_hitl:
+        trace.update(
+            retrieval_stage="hitl_targeted_retrieval",
+            hitl_targeted_retrieved_chunks=docs,
+            hitl_resume_strategy="targeted_retrieval",
+        )
+    else:
+        trace.update(
+            retrieval_stage="initial",
+            initial_retrieved_chunks=docs,
+            complexity=state.get("complexity"),
+            complexity_reason=state.get("complexity_reason"),
+        )
+    return {"query": query, "docs": docs, "rag_trace": trace}
 
 
-def _route_after_initial(state: RAGState) -> Literal["grade_documents"]:
-    return "grade_documents"
-
-
-def _route_after_grade(
-    state: RAGState,
-) -> Literal["rewrite_question", "await_hitl", "end"]:
-    if state.get("route") == "rewrite":
-        return "rewrite_question"
-    if state.get("route") in ("clarify", "scope_select"):
-        return "await_hitl"
-    return "end"
+def _route_after_grade(state: RAGState) -> Literal["rewrite_question", "end"]:
+    return "rewrite_question" if state.get("route") == "rewrite" else "end"
 
 
 def _retrieval_status_for_route(route: str, grade: EvidenceGrade) -> str:
@@ -527,33 +408,6 @@ def _grade_for_no_docs() -> EvidenceGrade:
     )
 
 
-_SCOPE_SELECTION_HINTS = (
-    "版本",
-    "型号",
-    "方案",
-    "套餐",
-    "范围",
-    "选项",
-    "环境",
-    "区域",
-    "地区",
-    "version",
-    "model",
-    "plan",
-    "tier",
-    "scope",
-    "option",
-    "environment",
-    "region",
-)
-
-
-def _question_requests_scope_selection(state: RAGState) -> bool:
-    question = str(state.get("original_question") or state.get("question") or "")
-    normalized = question.casefold()
-    return any(hint in normalized for hint in _SCOPE_SELECTION_HINTS)
-
-
 def _resolve_route(grade: EvidenceGrade, state: RAGState) -> str:
     docs = state.get("docs") or []
     rewrite_count = int(state.get("rewrite_count") or 0)
@@ -563,22 +417,10 @@ def _resolve_route(grade: EvidenceGrade, state: RAGState) -> str:
     if not docs or grade.relevance == "none":
         return "no_knowledge"
 
-    selectable_options = tuple(
-        dict.fromkeys(option.strip() for option in grade.hitl_options if option.strip())
-    )
-    if grade.ambiguity == "multiple_candidates":
+    if grade.ambiguity == "multiple_candidates" or grade.route == "scope_select":
         return "scope_select"
     if grade.ambiguity == "missing_slot" or grade.missing_slots:
-        if len(selectable_options) >= 2 and _question_requests_scope_selection(state):
-            return "scope_select"
         return "clarify"
-
-    if grade.route == "scope_select" or (
-        grade.route == "clarify"
-        and len(selectable_options) >= 2
-        and _question_requests_scope_selection(state)
-    ):
-        return "scope_select"
 
     answer_is_supported = (
         grade.relevance == "strong" and grade.answerability == "sufficient"
@@ -611,7 +453,7 @@ def _resolve_route(grade: EvidenceGrade, state: RAGState) -> str:
     return "no_knowledge"
 
 
-def _grade_update(grade: EvidenceGrade, route: str) -> dict:
+def _grade_update(grade: EvidenceGrade, route: str) -> RAGUpdate:
     status = _retrieval_status_for_route(route, grade)
     hitl_prompt = (
         _default_hitl_prompt(route, grade)
@@ -625,7 +467,6 @@ def _grade_update(grade: EvidenceGrade, route: str) -> dict:
         "evidence_answerability": grade.answerability,
         "evidence_ambiguity": grade.ambiguity,
         "evidence_confidence": grade.confidence,
-        "evidence_reason": grade.reason,
         "missing_slots": grade.missing_slots,
         "hitl_prompt": hitl_prompt,
         "hitl_options": grade.hitl_options,
@@ -633,97 +474,228 @@ def _grade_update(grade: EvidenceGrade, route: str) -> dict:
     }
 
 
-def grade_documents_node(state: RAGState) -> RAGState:
-    _emit(state, "📊", "正在评估证据质量...")
+def _fast_evidence_grade(
+    runtime: Runtime[RunRequestContext],
+    state: RAGState,
+    grader: BaseChatModel,
+    evidence: EvidencePack,
+) -> EvidenceGrade | None:
+    """只提前接受高置信的完整答案。澄清、改写和拒答都由原评分器决定。"""
+    settings = get_settings().models
+    model = settings.system_one_model.strip()
+    if not model or state.get("hitl_answers") or state.get("rewrite_count"):
+        return None
+    question = state["question"]
+    if re.search(
+        r"它|这个|那个|这些|那些|\b(it|this|that|they|these|those)\b", question, re.I
+    ):
+        return None
+    client = getattr(grader, "root_client", None)
+    if client is None or str(client.base_url).rstrip("/") != settings.base_url.rstrip(
+        "/"
+    ):
+        return None
+
+    run_deadline, cancellation = runtime.context.provider_runtime()
+    deadline = _provider_deadline(run_deadline, min(1.0, settings.timeout_seconds))
+    context = ProviderCallContext(
+        provider=model,
+        operation=ProviderOperation.MODEL,
+        deadline=deadline,
+        cancellation=cancellation,
+    )
+    try:
+        confidence = _provider_executor.call(
+            lambda: evidence_confidence(
+                client,
+                model=model,
+                question=question,
+                evidence=evidence.text,
+                timeout=deadline - time.monotonic(),
+            ),
+            context=context,
+            policy=ProviderPolicy(max_attempts=1),
+        )
+    except ProviderError as exc:
+        logger.warning("System One 调用失败，交给 Grader，原因 %s", exc.code)
+        _warn(
+            runtime,
+            code=str(exc.code),
+            stage="system_one",
+            retryable=exc.retryable,
+            fallback_applied=True,
+            attempts=1,
+        )
+        return None
+
+    if confidence < 0.88:
+        return None
+    return EvidenceGrade(
+        relevance="strong",
+        answerability="sufficient",
+        route="answer",
+        confidence=confidence,
+        reason="System One 判断问题明确且证据充分",
+    )
+
+
+def grade_documents_node(
+    state: RAGState, runtime: Runtime[RunRequestContext]
+) -> RAGUpdate:
+    ctx = runtime.context
+    _emit(runtime, state, "📊", "正在评估证据质量...")
     docs = state.get("docs") or []
     grader_evidence = None
-    if not docs:
-        grade = _grade_for_no_docs()
-    else:
-        grader = _get_grader_model(state)
-        if not grader:
-            raise RuntimeError("Grader model is required for evidence grading")
-        grader_provider, grader_timeout = _model_call_settings(
-            state,
-            ModelRole.GRADER,
-            grader,
-        )
+    if docs:
+        grader = model_registry.get(ModelRole.GRADER)
         question = state["question"]
         grader_evidence = _pack_grader_docs(docs)
-        prompt = EVIDENCE_GRADE_PROMPT.format(
-            question=question,
-            context=grader_evidence.text,
-        )
-        grade = _invoke_structured_model(
-            state,
-            model=grader,
-            schema=EvidenceGrade,
-            messages=[{"role": "user", "content": prompt}],
-            provider=grader_provider,
-            timeout_seconds=grader_timeout,
-        )
+        grade = _fast_evidence_grade(runtime, state, grader, grader_evidence)
+        if grade is None:
+            prompt = EVIDENCE_GRADE_PROMPT.format(
+                question=question,
+                context=grader_evidence.text,
+            )
+            grade = _invoke_structured_model(ctx, grader, EvidenceGrade, prompt)
+        else:
+            _emit(runtime, state, "⚡", "System One 已确认问题明确且证据充分")
+    else:
+        grade = _grade_for_no_docs()
 
     route = _resolve_route(grade, state)
-    grade_update = _grade_update(grade, route)
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update(grade_update)
-    rag_trace.update(
-        {
-            "grader_evidence_characters": (
-                grader_evidence.characters if grader_evidence is not None else 0
-            ),
-            "grader_evidence_omitted_count": (
-                grader_evidence.omitted_count if grader_evidence is not None else 0
-            ),
-            "grader_evidence_truncated_count": (
-                grader_evidence.truncated_count if grader_evidence is not None else 0
-            ),
-        }
-    )
+    update = _grade_update(grade, route)
+    rag_trace = {
+        **(state.get("rag_trace") or {}),
+        **update,
+        "evidence_reason": grade.reason,
+        "grader_evidence_characters": (
+            grader_evidence.characters if grader_evidence is not None else 0
+        ),
+        "grader_evidence_omitted_count": (
+            grader_evidence.omitted_count if grader_evidence is not None else 0
+        ),
+        "grader_evidence_truncated_count": (
+            grader_evidence.truncated_count if grader_evidence is not None else 0
+        ),
+    }
 
     if route == "answer":
         if grade.answerability == "partial":
-            _emit(state, "🟡", "保留部分相关证据", f"置信度: {grade.confidence:.2f}")
+            _emit(
+                runtime,
+                state,
+                "🟡",
+                "保留部分相关证据",
+                f"置信度: {grade.confidence:.2f}",
+            )
         else:
             _emit(
-                state, "✅", "证据足够，返回检索片段", f"置信度: {grade.confidence:.2f}"
+                runtime,
+                state,
+                "✅",
+                "证据足够，返回检索片段",
+                f"置信度: {grade.confidence:.2f}",
             )
     elif route == "rewrite":
-        _emit(state, "⚠️", "证据不足，将改写查询一次", f"置信度: {grade.confidence:.2f}")
+        _emit(
+            runtime,
+            state,
+            "⚠️",
+            "证据不足，将改写查询一次",
+            f"置信度: {grade.confidence:.2f}",
+        )
     elif route in ("clarify", "scope_select"):
-        _emit(state, "❓", "需要用户补充信息", grade_update["hitl_prompt"])
+        _emit(runtime, state, "❓", "需要用户补充信息", update["hitl_prompt"])
     else:
-        _emit(state, "⛔", "知识库中未找到可用证据", grade.reason or "no_knowledge")
+        _emit(
+            runtime,
+            state,
+            "⛔",
+            "知识库中未找到可用证据",
+            grade.reason or "no_knowledge",
+        )
 
-    update = {
-        "route": route,
-        "retrieval_status": grade_update["retrieval_status"],
-        "retrieval_outcome": grade_update["retrieval_outcome"],
-        "evidence_relevance": grade.relevance,
-        "evidence_answerability": grade.answerability,
-        "evidence_ambiguity": grade.ambiguity,
-        "evidence_confidence": grade.confidence,
-        "missing_slots": grade.missing_slots,
-        "hitl_prompt": grade_update["hitl_prompt"],
-        "hitl_options": grade.hitl_options,
-        "rag_trace": rag_trace,
-    }
-
+    update["rag_trace"] = rag_trace
     if route in ("no_knowledge", "clarify", "scope_select"):
         if route in ("clarify", "scope_select") and docs:
             rag_trace["retrieved_chunks"] = []
-        update.update({"docs": [], "context": ""})
+        update["docs"] = []
 
     return update
 
 
-def rewrite_question_node(state: RAGState) -> RAGState:
+class RewritePlan(BaseModel):
+    method: Literal["step_back", "hyde"] = Field(
+        description="本轮唯一使用的查询重写方式"
+    )
+    step_back_question: str = Field(
+        default="",
+        max_length=300,
+        description="仅在 method=step_back 时填写的抽象退步问题",
+    )
+    hyde_document: str = Field(
+        default="",
+        max_length=1200,
+        description="仅在 method=hyde 时填写的假设性答案文档",
+    )
+
+
+REWRITE_PROMPT = (
+    "你是 RAG 查询重写规划器。初次检索已经找到相关信号，但证据不足。"
+    "请在 step_back 和 hyde 中只选择一种重写方式，并同时生成该方式需要的内容。\n\n"
+    "选择规则：\n"
+    "- step_back：原问题过于具体，包含实体名、型号、时间、条件或细节，"
+    "需要提升到更概括的概念、机制或原理后再检索。\n"
+    "- hyde：原问题模糊、概念性强、缺少知识库常用术语，"
+    "适合先生成一段可能的答案式文档，再用这段文档检索真实证据。\n\n"
+    "约束：\n"
+    "- method=step_back 时，只填写 step_back_question，hyde_document 必须留空。\n"
+    "- method=hyde 时，只填写 hyde_document，step_back_question 必须留空。\n"
+    "- HyDE 文档只能用于检索，不代表真实证据，不要编造引用或来源。\n\n"
+    "用户问题：{query}"
+)
+
+
+def rewrite_query_once(query: str, ctx: RunRequestContext) -> RAGUpdate:
+    model = model_registry.get(ModelRole.FAST)
+    result = _invoke_structured_model(
+        ctx, model, RewritePlan, REWRITE_PROMPT.format(query=query)
+    )
+    method = result.method
+    step_back_question = (result.step_back_question or "").strip()
+    hyde_document = (result.hyde_document or "").strip()
+
+    if method == "step_back":
+        if not step_back_question or hyde_document:
+            raise ValueError(
+                "Step-back rewrite plan must contain only step_back_question"
+            )
+        rewritten_query = f"{query}\n\n退步问题：{step_back_question}"
+    elif method == "hyde":
+        if not hyde_document or step_back_question:
+            raise ValueError("HyDE rewrite plan must contain only hyde_document")
+        rewritten_query = f"{query}\n\n假设性答案文档：{hyde_document}"
+    else:
+        raise ValueError(f"Unsupported rewrite method: {method}")
+
+    return {
+        "rewrite_method": method,
+        "rewritten_query": rewritten_query,
+        "step_back_question": step_back_question,
+        "hyde_document": hyde_document,
+    }
+
+
+def rewrite_question_node(
+    state: RAGState, runtime: Runtime[RunRequestContext]
+) -> RAGUpdate:
+    ctx = runtime.context
     question = state["question"]
-    _emit(state, "✏️", "正在重写查询...")
+    _emit(runtime, state, "✏️", "正在重写查询...")
 
     rewrite_count = int(state.get("rewrite_count") or 0)
     if rewrite_count >= 1:
-        rag_trace = state.get("rag_trace", {}) or {}
+        rag_trace = dict(state.get("rag_trace") or {})
         rag_trace.update(
             {
                 "retrieval_status": "no_knowledge",
@@ -731,61 +703,32 @@ def rewrite_question_node(state: RAGState) -> RAGState:
                 "evidence_reason": "rewrite_budget_exhausted",
             }
         )
-        _emit(state, "⛔", "改写预算已用完，停止检索")
+        _emit(runtime, state, "⛔", "改写预算已用完，停止检索")
         return {
             "route": "no_knowledge",
             "retrieval_status": "no_knowledge",
             "docs": [],
-            "context": "",
             "rag_trace": rag_trace,
         }
 
-    _emit(state, "🧠", "选择 Step-back / HyDE 重写方式")
-    deadline, cancellation = _provider_runtime(state)
-    rewrite = rewrite_query_once(
-        question,
-        deadline=deadline,
-        cancellation=cancellation,
-        model_snapshot=_state_model_snapshot(state),
+    _emit(runtime, state, "🧠", "选择 Step-back / HyDE 重写方式")
+    rewrite = rewrite_query_once(question, ctx)
+    method_label = "Step-back" if rewrite["rewrite_method"] == "step_back" else "HyDE"
+    _emit(
+        runtime, state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索"
     )
-    rewrite_method = (rewrite.get("rewrite_method") or "").strip()
-    step_back_question = (rewrite.get("step_back_question") or "").strip()
-    hyde_document = (rewrite.get("hyde_document") or "").strip()
-    rewritten_query = (rewrite.get("rewritten_query") or "").strip()
-    if rewrite_method not in ("step_back", "hyde") or not rewritten_query:
-        raise ValueError("Query rewriting returned an incomplete result")
-    if rewrite_method == "step_back" and (not step_back_question or hyde_document):
-        raise ValueError("Step-back rewriting returned an invalid result")
-    if rewrite_method == "hyde" and (not hyde_document or step_back_question):
-        raise ValueError("HyDE rewriting returned an invalid result")
 
-    method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
-    _emit(state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索")
-
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update(
-        {
-            "rewrite_method": rewrite_method,
-            "rewritten_query": rewritten_query,
-            "rewrite_count": rewrite_count + 1,
-        }
-    )
-    if step_back_question:
-        rag_trace["step_back_question"] = step_back_question
-    if hyde_document:
-        rag_trace["hyde_document"] = hyde_document
-
-    return {
-        "rewrite_method": rewrite_method,
-        "rewritten_query": rewritten_query,
-        "step_back_question": step_back_question,
-        "hyde_document": hyde_document,
-        "rewrite_count": rewrite_count + 1,
-        "rag_trace": rag_trace,
+    rewrite["rewrite_count"] = rewrite_count + 1
+    rewrite["rag_trace"] = {
+        **(state.get("rag_trace") or {}),
+        **{key: value for key, value in rewrite.items() if value},
     }
+    return rewrite
 
 
-def retrieve_rewritten(state: RAGState) -> RAGState:
+def retrieve_rewritten(
+    state: RAGState, runtime: Runtime[RunRequestContext]
+) -> RAGUpdate:
     rewrite_method = (state.get("rewrite_method") or "").strip()
     if rewrite_method not in ("step_back", "hyde"):
         raise ValueError("rewrite_method is required for rewritten retrieval")
@@ -793,13 +736,10 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
     if not rewritten_query:
         raise ValueError("rewritten_query is required for rewritten retrieval")
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
-    _emit(state, "🔄", f"使用 {method_label} 查询重新检索...")
-    retrieved = _retrieve_for_state(state, rewritten_query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
+    _emit(runtime, state, "🔄", f"使用 {method_label} 查询重新检索...")
+    results, retrieve_meta = _retrieve(runtime, rewritten_query)
     _emit(
+        runtime,
         state,
         "🧱",
         f"{method_label} 三级检索",
@@ -809,23 +749,15 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
             f"合并替换 {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
         ),
     )
-    _emit(state, "✅", f"重写检索完成，共 {len(results)} 个片段")
-    rag_trace = state.get("rag_trace", {}) or {}
-    rag_trace.update(
-        {
-            "rewrite_method": rewrite_method,
-            "rewritten_query": rewritten_query,
-            "retrieved_chunks": results,
-            "rewrite_retrieved_chunks": results,
-            "retrieval_stage": "rewritten",
-            **retrieval_trace_fields(retrieve_meta),
-        }
-    )
-    if state.get("step_back_question"):
-        rag_trace["step_back_question"] = state["step_back_question"]
-    if state.get("hyde_document"):
-        rag_trace["hyde_document"] = state["hyde_document"]
-    return {"docs": results, "context": context, "rag_trace": rag_trace}
+    _emit(runtime, state, "✅", f"重写检索完成，共 {len(results)} 个片段")
+    trace = {
+        **(state.get("rag_trace") or {}),
+        "retrieved_chunks": results,
+        "rewrite_retrieved_chunks": results,
+        "retrieval_stage": "rewritten",
+        **retrieval_trace_fields(retrieve_meta),
+    }
+    return {"docs": results, "rag_trace": trace}
 
 
 # ---------------------------------------------------------------------------
@@ -833,36 +765,13 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
 # ---------------------------------------------------------------------------
 
 COMPLEXITY_PROMPT = (
-    "你是一个问题复杂度规划器。请判断用户问题的复杂度。\n\n"
-    "【简单问题】：事实查询、定义查询、单一信息点查询、明确的二选一问题、"
-    "某个具体属性/参数/规格的查询。\n"
-    "【复杂问题】：需要跨文档综合、多角度分析、比较对比、多步骤推理、"
-    "需要综合多个信息源才能完整回答的问题。\n\n"
-    "用户问题：{question}\n\n"
-    "如果是复杂问题，请同时给出 2-4 个互不重叠、可独立检索的子问题；"
-    "如果是简单问题，sub_questions 留空。"
-)
-
-_SIMPLE_QUERY_MARKERS = (
-    "是什么",
-    "是谁",
-    "哪里",
-    "何时",
-    "多少",
-    "是否",
-    "哪个",
-    "哪种",
-    "属性",
-    "参数",
-    "规格",
-    "定义",
-    "含义",
-    "what is",
-    "who is",
-    "where is",
-    "when is",
-    "how many",
-    "which",
+    "请规划知识库检索，尽量用少量查询覆盖用户明确提出的条件。\n"
+    "simple：一次检索能找到相关证据。若比较对象只有数量或泛称，没有可独立检索的名称，"
+    "保留原问题整体检索，交给证据评分器判断是否需要澄清。sub_questions 留空。\n"
+    "complex：需要分别检索多个对象或不同主题。给出 {count} 个互不重叠的独立查询。"
+    "可在同一分支合并同一对象的相关属性，比较和总结交给最终回答。\n"
+    "保留原文中的名称、版本和限定条件。不要虚构对象、代号或用户没问的属性。"
+    "引用和排版要求不需要单独检索。\n\n用户问题：{question}"
 )
 
 _SIMPLE_INTERROGATIVE_MARKERS = (
@@ -919,23 +828,8 @@ _COMPLEX_QUERY_MARKERS = (
     "complex",
 )
 
-_QUERY_DIMENSION_MARKERS = (
-    "属性",
-    "武器",
-    "定位",
-    "技能",
-    "机制",
-    "参数",
-    "规格",
-    "性能",
-    "价格",
-    "优点",
-    "缺点",
-    "作用",
-)
 
-
-def _simple_question_fast_path_reason(question: str) -> Optional[str]:
+def _simple_question_fast_path_reason(question: str) -> str | None:
     """Return a reason only when a local rule can confidently classify a simple query."""
     normalized = re.sub(r"\s+", " ", (question or "").strip()).lower()
     if not normalized or len(normalized) > 48:
@@ -944,101 +838,96 @@ def _simple_question_fast_path_reason(question: str) -> Optional[str]:
         return None
     if sum(normalized.count(marker) for marker in _SIMPLE_INTERROGATIVE_MARKERS) > 1:
         return None
-    if "、" in normalized:
+    if any(mark in normalized for mark in ("、", ",", "，", ";", "；")):
         return None
     if re.search(r"[\u4e00-\u9fff]", normalized) and normalized.count(" ") >= 3:
         return None
-    if sum(marker in normalized for marker in _QUERY_DIMENSION_MARKERS) >= 2:
-        return None
     if sum(normalized.count(mark) for mark in ("?", "？", ";", "；")) > 1:
         return None
-    if any(marker in normalized for marker in _SIMPLE_QUERY_MARKERS):
+    if any(marker in normalized for marker in _SIMPLE_INTERROGATIVE_MARKERS):
         return "obvious_simple_fast_path:single_fact_marker"
-    if len(normalized.rstrip("?？。.!！")) <= 18:
-        return "obvious_simple_fast_path:short_single_intent"
+    # Short keyword queries can contain any number of domain-specific fields.
+    # Leave their meaning to the planner instead of maintaining a field vocabulary.
     return None
 
 
-def classify_complexity(state: RAGState) -> RAGState:
+def classify_complexity(
+    state: RAGState, runtime: Runtime[RunRequestContext]
+) -> RAGUpdate:
     """使用 FAST_MODEL 判断问题复杂度。"""
+    ctx = runtime.context
     question = state["question"]
-    _emit(state, "🧭", "正在分析问题复杂度...")
+    _emit(runtime, state, "🧭", "正在分析问题复杂度...")
 
-    fast_path_reason = _simple_question_fast_path_reason(question)
+    limit = get_settings().rag.max_subqueries
+    fast_path_reason = (
+        "single_query_budget"
+        if limit == 1
+        else _simple_question_fast_path_reason(question)
+    )
     if fast_path_reason:
-        _emit(state, "⚡", "快速判断为简单问题 → 走标准 RAG 流程")
-        return {"complexity": "simple", "complexity_reason": fast_path_reason}
+        _emit(runtime, state, "⚡", "直接检索原问题")
+        return {
+            "complexity": "simple",
+            "complexity_reason": fast_path_reason,
+            "sub_questions": [],
+        }
 
-    model = _get_complexity_model(state)
-    if not model:
-        raise RuntimeError("Fast model is required for complexity planning")
-    fast_provider, fast_timeout = _model_call_settings(
-        state,
-        ModelRole.FAST,
-        model,
+    model = model_registry.get(ModelRole.FAST)
+    count = f"2-{limit}" if limit > 2 else str(limit)
+    prompt = COMPLEXITY_PROMPT.format(question=question, count=count)
+    result = _invoke_structured_model(ctx, model, ComplexityResult, prompt)
+    reason = result.reason.strip()
+    sub_questions = list(
+        dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())
     )
-
-    prompt = COMPLEXITY_PROMPT.format(question=question)
-    result = _invoke_structured_model(
-        state,
-        model=model,
-        schema=ComplexityResult,
-        messages=[{"role": "user", "content": prompt}],
-        provider=fast_provider,
-        timeout_seconds=fast_timeout,
-    )
-    complexity = (result.complexity or "simple").strip().lower()
-    reason = (result.reason or "").strip()
-    sub_questions = [
-        item.strip() for item in (result.sub_questions or []) if item and item.strip()
-    ][:4]
-    if complexity not in ("simple", "complex"):
-        raise ValueError(f"Unsupported complexity result: {complexity}")
-    if complexity == "complex" and not sub_questions:
+    if result.complexity == "complex" and not sub_questions:
         raise ValueError("Complexity planner returned no sub-questions")
+    if result.complexity == "simple" or len(sub_questions) == 1:
+        if result.complexity == "complex":
+            reason = "拆题后只有一个独立查询，保留原问题的全部条件"
+        _emit(runtime, state, "✅", "直接检索原问题", reason[:60])
+        return {
+            "complexity": "simple",
+            "complexity_reason": reason,
+            "sub_questions": [],
+        }
 
-    if complexity == "simple":
-        _emit(state, "✅", "简单问题 → 走标准 RAG 流程", f"理由: {reason[:60]}")
-    else:
-        _emit(state, "🔀", "复杂问题 → 将分解为子问题并行检索", f"理由: {reason[:60]}")
+    if len(sub_questions) > limit:
+        # 模型可能忽略数量限制。把余下条件交给最后一个分支，避免遗漏。
+        sub_questions[limit - 1 :] = ["\n".join(sub_questions[limit - 1 :])]
 
+    _emit(
+        runtime,
+        state,
+        "🔀",
+        "复杂问题 → 将分解为子问题并行检索",
+        f"理由: {reason[:60]}",
+    )
+    for i, sub_question in enumerate(sub_questions, 1):
+        _emit(
+            runtime, state, "📌", f"子问题 {i}", f"{sub_question[:80]} 已加入并行检索"
+        )
     return {
-        "complexity": complexity,
+        "complexity": "complex",
         "complexity_reason": reason,
-        "sub_questions": sub_questions if complexity == "complex" else [],
+        "sub_questions": sub_questions,
     }
 
 
-def prepare_sub_questions(state: RAGState) -> RAGState:
-    """Emit the sub-questions produced by the complexity planner."""
-    planned_sub_questions = [
-        item.strip()
-        for item in (state.get("sub_questions") or [])
-        if item and item.strip()
-    ]
-    for i, sq in enumerate(planned_sub_questions, 1):
-        _emit(state, "📌", f"子问题 {i}", f"{sq[:80]} 已加入并行检索")
-    return {"sub_questions": planned_sub_questions}
-
-
-def _route_after_complexity(state: RAGState):
-    """简单问题直接检索，复杂问题并行检索规划出的子问题。"""
-    if state.get("complexity") == "complex":
-        return "prepare_sub_questions"
-    return "retrieve_initial"
-
-
-def _fanout_sub_questions(state: RAGState):
-    """将规划出的子问题通过 Send API 并行分发到 rag_sub_agent。"""
+def _route_after_complexity(
+    state: RAGState,
+) -> Literal["retrieve_initial"] | list[Send]:
+    """简单问题直接检索，复杂问题使用同一次规划产生的子问题。"""
+    if state.get("complexity") != "complex":
+        return "retrieve_initial"
     sub_qs = state.get("sub_questions") or []
     return [
         Send(
             "rag_sub_agent",
             _initial_state(
                 sq,
-                tenant_id=state.get("tenant_id"),
-                runtime_context_id=state.get("runtime_context_id"),
-                model_snapshot=state.get("model_snapshot"),
+                tenant_id=state["tenant_id"],
                 is_sub_agent=True,
                 rag_step_group=f"子问题 {i}",
                 rag_step_group_label=sq,
@@ -1048,36 +937,31 @@ def _fanout_sub_questions(state: RAGState):
     ]
 
 
-def synthesis(state: RAGState) -> RAGState:
+def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGUpdate:
     """合并所有子 Agent 检索到的文档，去重排序后输出最终上下文。"""
     sub_results = state.get("sub_results", [])
-    _emit(state, "🔬", f"正在合成 {len(sub_results)} 个子问题的检索结果...")
+    _emit(runtime, state, "🔬", f"正在合成 {len(sub_results)} 个子问题的检索结果...")
 
-    all_docs: List[dict] = []
     provider_failures = [
         result["provider_error"]
         for result in sub_results
         if isinstance(result.get("provider_error"), dict)
     ]
-    for result in sub_results:
-        status = result.get("retrieval_status")
-        if status not in ("answerable", "partial"):
-            continue
-        docs = result.get("docs", [])
-        all_docs.extend(docs)
-
-    deduped = dedupe_documents(all_docs)
-    for idx, item in enumerate(deduped, 1):
-        item["rrf_rank"] = idx
+    # 最终引用号由列表位置决定，保留各分支在召回、合并阶段的原始名次。
+    branches = [
+        result.get("docs") or []
+        for result in sub_results
+        if result.get("retrieval_status") in ("answerable", "partial")
+    ]
+    deduped, merged_count = interleave_documents(branches)
 
     if provider_failures and len(provider_failures) == len(sub_results):
         raise ProviderError.from_snapshot(provider_failures[0])
 
-    context = _format_docs(deduped)
     if deduped:
-        _emit(state, "✅", f"合成完成，共 {len(deduped)} 个去重片段")
+        _emit(runtime, state, "✅", f"合成完成，共 {len(deduped)} 个去重片段")
     else:
-        _emit(state, "⛔", "所有子问题都没有可用证据")
+        _emit(runtime, state, "⛔", "所有子问题都没有可用证据")
 
     # 合并所有子 Agent 的 rag_trace
     sub_traces = []
@@ -1122,7 +1006,7 @@ def synthesis(state: RAGState) -> RAGState:
     ]
     hitl_route = None
     hitl_prompt = ""
-    hitl_options: List[str] = []
+    hitl_options: list[str] = []
     if not has_docs and hitl_traces:
         scope_trace = next(
             (
@@ -1137,11 +1021,9 @@ def synthesis(state: RAGState) -> RAGState:
         hitl_route = (
             "scope_select" if retrieval_status == "needs_scope_selection" else "clarify"
         )
-        prompts = [
-            trace.get("hitl_prompt")
-            for trace in hitl_traces
-            if trace.get("hitl_prompt")
-        ]
+        prompts = (
+            prompt for trace in hitl_traces if (prompt := trace.get("hitl_prompt"))
+        )
         hitl_prompt = "；".join(dict.fromkeys(prompts))
         for trace in hitl_traces:
             for option in trace.get("hitl_options") or []:
@@ -1170,7 +1052,7 @@ def synthesis(state: RAGState) -> RAGState:
         "complexity_reason": state.get("complexity_reason", ""),
         "sub_questions": state.get("sub_questions", []),
         "sub_agent_count": len(sub_results),
-        "synthesis_merged_count": len(all_docs),
+        "synthesis_merged_count": merged_count,
         "sub_traces": sub_traces,
         "retrieval_status": retrieval_status,
         "retrieval_outcome": outcome_for_status(retrieval_status).value,
@@ -1188,7 +1070,6 @@ def synthesis(state: RAGState) -> RAGState:
 
     return {
         "docs": deduped,
-        "context": context,
         "route": route,
         "retrieval_status": retrieval_status,
         "retrieval_outcome": outcome_for_status(retrieval_status).value,
@@ -1198,13 +1079,13 @@ def synthesis(state: RAGState) -> RAGState:
     }
 
 
-def rag_sub_agent(state: RAGState) -> RAGState:
+def rag_sub_agent(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGUpdate:
     """Run the only reachable sub-agent path directly: retrieve → grade."""
-    question = state.get("question", "")
-    result = dict(state)
+    question = state["question"]
+    result = state.copy()
     try:
-        result.update(retrieve_initial(result))
-        result.update(grade_documents_node(result))
+        result.update(retrieve_question(result, runtime))
+        result.update(grade_documents_node(result, runtime))
     except ProviderError as exc:
         snapshot = exc.to_snapshot()
         return {
@@ -1242,42 +1123,19 @@ def rag_sub_agent(state: RAGState) -> RAGState:
     }
 
 
-def await_hitl_node(state: RAGState) -> RAGState:
-    """Native LangGraph interrupt; resume continues from this exact node."""
-    answer = interrupt(
-        {
-            "prompt": state.get("hitl_prompt") or "请补充一个关键信息后继续。",
-            "options": state.get("hitl_options") or [],
-            "route": state.get("route"),
-            "retrieval_status": state.get("retrieval_status"),
-            "original_question": state.get("original_question")
-            or state.get("question"),
-        }
-    )
-    return resume_rag_state(state, answer)
-
-
-def checkpointless_hitl_node(_state: RAGState) -> RAGState:
-    """Stop the durable Run graph at HITL without creating graph checkpoints."""
-    return {}
-
-
-def resume_rag_state(state: dict, user_answer: str) -> dict:
-    """Resume a durable HITL state without relying on a LangGraph saver."""
+async def resume_rag_state(
+    state: dict,
+    user_answer: str,
+    ctx: RunRequestContext,
+    *,
+    on_progress: Callable[[dict], Awaitable[None]],
+) -> dict:
+    """断点已经过租户校验。只补充用户回答，沿用同一张图的检索、评分和改写。"""
     resumed = dict(state)
-    clean_answer = str(user_answer or "").strip()
-    answers = [*(resumed.get("hitl_answers") or [])]
-    if clean_answer:
-        answers.append(clean_answer)
-    original_question = (
-        resumed.get("original_question") or resumed.get("question") or ""
-    )
+    clean_answer = user_answer.strip()
+    answers = [*state["hitl_answers"], clean_answer]
     clarification = "\n".join(f"- {item}" for item in answers)
-    refined_question = (
-        f"{original_question}\n\n用户澄清：\n{clarification}"
-        if clarification
-        else original_question
-    )
+    refined_question = f"{state['original_question']}\n\n用户澄清：\n{clarification}"
     rag_trace = dict(resumed.get("rag_trace") or {})
     rag_trace.update(
         {
@@ -1297,50 +1155,47 @@ def resume_rag_state(state: dict, user_answer: str) -> dict:
             "rag_trace": rag_trace,
         }
     )
-    resumed.update(_retrieve_resume_query(resumed))
-    if resumed.get("route") == "rewrite":
-        resumed.update(rewrite_question_node(resumed))
-        resumed.update(retrieve_rewritten(resumed))
-        resumed.update(grade_documents_node(resumed))
-    return resumed
+    # 续跑由 Run 直接驱动，没有外层 Agent 消费子图事件。
+    result = None
+    stream = _rag_graph.astream(
+        resumed,
+        context=ctx,
+        stream_mode=["custom", "values"],
+        version="v2",
+    )
+    async with aclosing(stream):
+        async for part in stream:
+            if part["type"] == "custom":
+                await on_progress(part["data"])
+            elif part["type"] == "values":
+                result = part["data"]
+    if result is None:
+        raise RuntimeError("Resumed RAG graph did not produce a final state")
+    return result
 
 
-# ---------------------------------------------------------------------------
-# 主 RAG 图
-# ---------------------------------------------------------------------------
+def _entry(state: RAGState) -> Literal["retrieve_initial", "classify_complexity"]:
+    return "retrieve_initial" if state.get("hitl_answers") else "classify_complexity"
 
 
-def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
-    graph = StateGraph(RAGState)
-
-    # 节点注册
+def _build_rag_graph() -> CompiledStateGraph[
+    RAGState, RunRequestContext, RAGState, RAGState
+]:
+    graph = StateGraph(RAGState, context_schema=RunRequestContext)
     graph.add_node("classify_complexity", classify_complexity)
-    graph.add_node("prepare_sub_questions", prepare_sub_questions)
-    graph.add_node("retrieve_initial", retrieve_initial)
+    graph.add_node("retrieve_initial", retrieve_question)
     graph.add_node("grade_documents", grade_documents_node)
     graph.add_node("rewrite_question", rewrite_question_node)
     graph.add_node("retrieve_rewritten", retrieve_rewritten)
     graph.add_node("rag_sub_agent", rag_sub_agent)
     graph.add_node("synthesis", synthesis)
-    graph.add_node(
-        "await_hitl",
-        await_hitl_node if interrupt_on_hitl else checkpointless_hitl_node,
-    )
+    graph.set_conditional_entry_point(_entry)
 
-    # 入口：复杂度分类
-    graph.set_entry_point("classify_complexity")
-
-    # 简单问题直接检索；复杂问题使用规划器一次产出的子问题。
     graph.add_conditional_edges(
         "classify_complexity",
         _route_after_complexity,
-        {
-            "retrieve_initial": "retrieve_initial",
-            "prepare_sub_questions": "prepare_sub_questions",
-        },
+        ["retrieve_initial", "rag_sub_agent"],
     )
-
-    graph.add_conditional_edges("prepare_sub_questions", _fanout_sub_questions)
 
     # 简单问题路径
     graph.add_edge("retrieve_initial", "grade_documents")
@@ -1349,178 +1204,25 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
         _route_after_grade,
         {
             "rewrite_question": "rewrite_question",
-            "await_hitl": "await_hitl",
             "end": END,
         },
     )
     graph.add_edge("rewrite_question", "retrieve_rewritten")
     graph.add_edge("retrieve_rewritten", "grade_documents")
-    if interrupt_on_hitl:
-        graph.add_conditional_edges(
-            "await_hitl",
-            _route_after_grade,
-            {
-                "rewrite_question": "rewrite_question",
-                "await_hitl": "await_hitl",
-                "end": END,
-            },
-        )
-    else:
-        graph.add_edge("await_hitl", END)
-
     # 并行子 Agent → 合成
     graph.add_edge("rag_sub_agent", "synthesis")
     graph.add_edge("synthesis", END)
 
-    return graph.compile(checkpointer=checkpointer)
+    return graph.compile()
 
 
-rag_graph = build_rag_graph()
-checkpointless_rag_graph = build_rag_graph(interrupt_on_hitl=False)
-_ephemeral_checkpointers: dict[str, InMemorySaver] = {}
-
-
-def _retrieve_resume_query(state: dict) -> dict:
-    _emit(state, "🔎", "使用 HITL 补充进行针对性检索", "跳过复杂度判断与子问题分解")
-    query = state["question"]
-    retrieved = _retrieve_for_state(state, query)
-    results = retrieved.get("docs", [])
-    retrieve_meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, retrieve_meta)
-    context = _format_docs(results)
-    _emit(
-        state,
-        "🧱",
-        "HITL 三级分块检索",
-        (
-            f"叶子层 L{retrieve_meta.get('leaf_retrieve_level', 3)} 召回，"
-            f"候选 {retrieve_meta.get('candidate_k', 0)}"
-        ),
-    )
-    _emit(
-        state,
-        "🧩",
-        "Auto-merging 合并",
-        (
-            f"启用: {bool(retrieve_meta.get('auto_merge_enabled'))}，"
-            f"应用: {bool(retrieve_meta.get('auto_merge_applied'))}，"
-            f"替换片段: {retrieve_meta.get('auto_merge_replaced_chunks', 0)}"
-        ),
-    )
-    _emit(
-        state,
-        "✅",
-        f"HITL 针对性检索完成，找到 {len(results)} 个片段",
-        f"模式: {retrieve_meta.get('retrieval_mode', 'hybrid')}",
-    )
-    rag_trace = state.get("rag_trace") or {}
-    rag_trace.update(
-        {
-            "tool_used": True,
-            "tool_name": "search_knowledge_base",
-            "query": query,
-            "retrieved_chunks": results,
-            "hitl_targeted_retrieved_chunks": results,
-            "hitl_resumed": True,
-            "hitl_resume_strategy": "targeted_retrieval",
-            "retrieval_stage": "hitl_targeted_retrieval",
-            **retrieval_trace_fields(retrieve_meta),
-        }
-    )
-    state.update(
-        {
-            "query": query,
-            "docs": results,
-            "context": context,
-            "rag_trace": rag_trace,
-        }
-    )
-    state.update(grade_documents_node(state))
-    return state
-
-
-def resume_rag_from_hitl(
-    resume_state: dict,
-    user_answer: str,
-    ctx: RunRequestContext,
-) -> dict:
-    checkpoint_thread_id = resume_state.get("checkpoint_thread_id")
-    if not checkpoint_thread_id or checkpoint_thread_id not in _ephemeral_checkpointers:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 不存在或已失效",
-            status_code=409,
-            stage="hitl_resume",
-        )
-    saver = _ephemeral_checkpointers[checkpoint_thread_id]
-    graph = build_rag_graph(checkpointer=saver)
-    config = {"configurable": {"thread_id": checkpoint_thread_id}}
-    snapshot = graph.get_state(config)
-    try:
-        checkpoint_tenant_id = _required_tenant_id(snapshot.values.get("tenant_id"))
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 缺少 tenant 上下文",
-            status_code=409,
-            stage="hitl_resume",
-        ) from exc
-    try:
-        request_tenant_id = ctx.require_tenant_id()
-    except ValueError as exc:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL 恢复缺少 tenant 上下文",
-            status_code=409,
-            stage="hitl_resume",
-        ) from exc
-    if checkpoint_tenant_id != request_tenant_id:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint tenant 不匹配",
-            status_code=409,
-            stage="hitl_resume",
-        )
-    runtime_context_id = snapshot.values.get("runtime_context_id")
-    with bind_rag_runtime_context(ctx, runtime_context_id):
-        result = graph.invoke(Command(resume=user_answer), config=config)
-    interrupts = list(result.pop("__interrupt__", []) or [])
-    if interrupts:
-        snapshot = graph.get_state(config)
-        result["hitl_resume_state"] = _build_hitl_resume_state(
-            result,
-            checkpoint_thread_id=checkpoint_thread_id,
-            checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
-            interrupt_id=interrupts[0].id,
-        )
-    else:
-        _ephemeral_checkpointers.pop(checkpoint_thread_id, None)
-    return result
+_rag_graph = _build_rag_graph()
 
 
 def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
-    checkpoint_thread_id = f"rag_{uuid4().hex}"
-    saver = InMemorySaver()
-    graph = build_rag_graph(checkpointer=saver)
-    config = {"configurable": {"thread_id": checkpoint_thread_id}}
-    with bind_rag_runtime_context(ctx) as runtime_context_id:
-        result = graph.invoke(
-            _initial_state(
-                question,
-                tenant_id=ctx.require_tenant_id(),
-                runtime_context_id=runtime_context_id,
-                model_snapshot=ctx.model_catalog_snapshot(),
-            ),
-            config=config,
-        )
-    interrupts = list(result.pop("__interrupt__", []) or [])
-    if interrupts:
-        snapshot = graph.get_state(config)
-        _ephemeral_checkpointers[checkpoint_thread_id] = saver
-        result["hitl_resume_state"] = _build_hitl_resume_state(
-            result,
-            checkpoint_thread_id=checkpoint_thread_id,
-            checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
-            interrupt_id=interrupts[0].id,
-        )
-    return result
+    """首次检索作为 Agent 子图执行，进度由外层图的 custom 事件转发。"""
+    return _rag_graph.invoke(
+        _initial_state(question, tenant_id=ctx.require_tenant_id()),
+        context=ctx,
+        config={"max_concurrency": get_settings().rag.max_concurrent_subqueries},
+    )

@@ -2,7 +2,7 @@ import unittest
 
 from pydantic import ValidationError
 
-from backend.schemas.rag import HitlResumeState, RagTrace, normalize_rag_trace
+from backend.schemas.rag import RagTrace, normalize_rag_trace
 
 
 class RagTraceSchemaTests(unittest.TestCase):
@@ -33,45 +33,25 @@ class RagTraceSchemaTests(unittest.TestCase):
         self.assertNotIn("unsupported_field", trace)
         self.assertEqual([{"query": "sub", "route": "answer"}], trace["sub_traces"])
 
-    def test_resume_state_rejects_unknown_fields(self):
-        with self.assertRaises(ValidationError):
-            HitlResumeState.model_validate(
-                {
-                    "question": "问题",
-                    "route": "clarify",
-                    "retrieval_status": "needs_clarification",
-                    "unsupported_field": True,
-                }
-            )
-
     def test_retrieval_target_trace_survives_normalization_without_unknown_data(self):
         trace = normalize_rag_trace(
             {
-                "retrieval_index_id": "a" * 64,
                 "retrieval_target_count": 2,
-                "retrieval_required_target_count": 1,
-                "retrieval_optional_target_count": 1,
-                "retrieval_optional_missing_count": 1,
                 "deduplicated_recall_count": 3,
                 "retrieval_target_results": [
                     {
                         "collection_name": "embeddings_collection_catalog_v1",
-                        "required": True,
-                        "mode": "hybrid",
                         "hit_count": 3,
                         "raw_filter": "must-not-persist",
                     },
                     {
                         "collection_name": "archive_catalog_v1",
-                        "required": False,
-                        "mode": "missing_optional",
                         "hit_count": 0,
                     },
                 ],
             }
         )
 
-        self.assertEqual("a" * 64, trace["retrieval_index_id"])
         self.assertEqual(3, trace["deduplicated_recall_count"])
         self.assertNotIn("raw_filter", trace["retrieval_target_results"][0])
         self.assertEqual(0, trace["retrieval_target_results"][1]["hit_count"])
@@ -107,7 +87,6 @@ class RagTraceSchemaTests(unittest.TestCase):
                         "document_version_id": "version-v2",
                         "section_id": "page:3",
                         "index_version": "catalog-v1",
-                        "content_hash": "b" * 64,
                         "merged_from_children": False,
                         "private_metadata": "must-not-persist",
                     }
@@ -118,9 +97,15 @@ class RagTraceSchemaTests(unittest.TestCase):
         chunk = trace["retrieved_chunks"][0]
         self.assertEqual("doc-1", chunk["document_id"])
         self.assertEqual("version-v2", chunk["document_version_id"])
-        self.assertEqual("b" * 64, chunk["content_hash"])
         self.assertEqual(3, chunk["chunk_level"])
         self.assertNotIn("private_metadata", chunk)
+
+    def test_missing_filename_or_invalid_chunk_cannot_be_silently_dropped(self):
+        for invalid in (None, 0, {"text": "evidence"}, {"filename": ""}):
+            with self.subTest(chunk=invalid), self.assertRaises(ValidationError):
+                normalize_rag_trace(
+                    {"sub_traces": [{"initial_retrieved_chunks": [invalid]}]}
+                )
 
     def test_retrieved_chunk_requires_complete_document_version_identity(self):
         with self.assertRaises(ValidationError):
@@ -131,7 +116,6 @@ class RagTraceSchemaTests(unittest.TestCase):
                             "filename": "guide.pdf",
                             "chunk_id": "version::chunk",
                             "document_version_id": "version-v2",
-                            "content_hash": "",
                         }
                     ]
                 }

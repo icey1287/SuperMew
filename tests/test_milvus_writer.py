@@ -1,60 +1,24 @@
-import importlib.util
-import sys
-import types
+import time
 import unittest
-from pathlib import Path
-from unittest.mock import patch
+from contextlib import contextmanager
 
+from backend.core.errors import AppError, ErrorCode
+from backend.providers.core import ProviderCallContext, ProviderError, ProviderOperation
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_milvus_writer_module():
-    fake_indexing = types.ModuleType("backend.indexing")
-    fake_indexing.__path__ = []
-
-    fake_embedding = types.ModuleType("backend.indexing.embedding")
-
-    class EmbeddingService:
-        pass
-
-    fake_embedding.EmbeddingService = EmbeddingService
-    fake_embedding.embedding_service = None
-
-    fake_client = types.ModuleType("backend.indexing.milvus_client")
-
-    class MilvusStore:
-        pass
-
-    fake_client.MilvusStore = MilvusStore
-    fake_client.get_milvus_store = lambda: None
-
-    with patch.dict(
-        sys.modules,
-        {
-            "backend.indexing": fake_indexing,
-            "backend.indexing.embedding": fake_embedding,
-            "backend.indexing.milvus_client": fake_client,
-        },
-    ):
-        path = REPO_ROOT / "backend" / "indexing" / "milvus_writer.py"
-        spec = importlib.util.spec_from_file_location("milvus_writer_under_test", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+from backend.indexing import milvus_writer as module
 
 
 class FakeEmbeddingService:
     def __init__(self, events):
         self.events = events
 
-    def get_embeddings(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         self.events.append(("embed", list(texts)))
         return [[float(idx)] for idx, _ in enumerate(texts, start=1)]
 
 
 class ShortEmbeddingService:
-    def get_embeddings(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         return [[1.0]] * max(len(texts) - 1, 0)
 
 
@@ -73,9 +37,6 @@ class VersionedStore:
         if name not in self.registry:
             VersionedStore(self.events, name, self.registry)
         return self.registry[name]
-
-    def init_collection(self, dense_dim):
-        self.events.append(("base_init", self.collection_name, dense_dim))
 
     def init_versioned_collection(self, dense_dim):
         self.events.append(("versioned_init", self.collection_name, dense_dim))
@@ -111,7 +72,7 @@ class FailSecondEmbeddingOnce:
     def __init__(self):
         self.calls = 0
 
-    def get_embeddings(self, texts):
+    def embed_documents(self, texts, *, deadline=None, scope=None):
         self.calls += 1
         if self.calls == 2:
             raise RuntimeError("synthetic embedding failure")
@@ -131,15 +92,172 @@ def versioned_document(index, *, version="version-1", document="doc-1"):
         "section_id": "section-1",
         "acl_tags": ["team:legal", "team:legal", ""],
         "index_version": "index-v2",
-        "content_hash": f"{index + 1:064x}",
         "chunk_level": 3,
         "chunk_idx": index,
     }
 
 
 class MilvusWriterTests(unittest.TestCase):
-    def test_versioned_write_defaults_to_isolated_catalog_collection_and_receipt(self):
-        module = load_milvus_writer_module()
+    def test_local_length_sorting_keeps_vectors_paired_with_their_original_rows(self):
+        store = VersionedStore([])
+        batches = []
+
+        class IdentifyText:
+            def embed_documents(self, texts, **kwargs):
+                batches.append(list(texts))
+                return [[float(len(text))] for text in texts]
+
+        texts = ["中文标题很长", "一", "一二三", "一二", "一", "一二三四五", "七"]
+        documents = [
+            dict(versioned_document(i), text=text) for i, text in enumerate(texts)
+        ]
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 2}
+        )
+        writer = module.MilvusWriter(IdentifyText(), store, embedding_settings=settings)
+        receipt = writer.write_versioned_documents(documents, batch_size=5)
+
+        self.assertEqual(
+            batches,
+            [["一", "一"], ["一二", "一二三"], ["中文标题很长"], ["七", "一二三四五"]],
+        )
+        rows = store.registry[receipt.collection_name].records
+        self.assertEqual([row["text"] for row in rows], texts)
+        self.assertEqual([row["chunk_id"] for row in rows], list(receipt.chunk_ids))
+        self.assertEqual(
+            [row["dense_embedding"][0] for row in rows], list(map(len, texts))
+        )
+
+    def test_default_write_batch_confirms_progress_before_50_leaves(self):
+        store = VersionedStore([])
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 4}
+        )
+        writer = module.MilvusWriter(
+            FakeEmbeddingService([]), store, embedding_settings=settings
+        )
+        progress = []
+        writer.write_versioned_documents(
+            [versioned_document(i) for i in range(38)],
+            progress_callback=lambda encoded, written, *_: progress.append(
+                (encoded, written)
+            ),
+        )
+        self.assertIn((4, 0), progress)
+        self.assertIn((32, 32), progress)
+        self.assertEqual((38, 38), progress[-1])
+
+    def test_slow_encoding_shrinks_only_the_unwritten_slice_and_keeps_order(self):
+        store = VersionedStore([])
+        calls = []
+        started = time.monotonic()
+
+        class SlowBatch:
+            def embed_documents(self, texts, *, deadline=None, scope=None):
+                assert scope.tenant_id == "tenant-1"
+                calls.append((texts, deadline))
+                if len(calls) == 2:
+                    raise ProviderError.deadline_exceeded(
+                        ProviderCallContext("local", ProviderOperation.EMBEDDING)
+                    )
+                return [[float(text.split()[-1])] for text in texts]
+
+        settings = module.provider_runtime.settings.embedding.model_copy(
+            update={"document_batch_size": 4, "document_timeout_seconds": 120}
+        )
+        writer = module.MilvusWriter(SlowBatch(), store, embedding_settings=settings)
+        progress = []
+        receipt = writer.write_versioned_documents(
+            [versioned_document(i) for i in range(15)],
+            batch_size=10,
+            progress_callback=lambda encoded, written, retry_size=None: progress.append(
+                (encoded, written, retry_size)
+            ),
+        )
+        self.assertEqual(
+            [
+                (4, 0, None),
+                (4, 0, 2),
+                (6, 0, None),
+                (8, 0, None),
+                (10, 0, None),
+                (10, 10, None),
+                (12, 10, None),
+                (14, 10, None),
+                (15, 10, None),
+                (15, 15, None),
+            ],
+            progress,
+        )
+
+        self.assertEqual([4, 4, 2, 2, 2, 2, 2, 1], [len(batch) for batch, _ in calls])
+        self.assertTrue(all(end >= started + 120 for _, end in calls))
+        self.assertEqual(2, receipt.batch_count)
+        rows = store.registry[receipt.collection_name].records
+        self.assertEqual([row["chunk_id"] for row in rows], list(receipt.chunk_ids))
+        self.assertEqual([row["dense_embedding"][0] for row in rows], list(range(15)))
+
+    def test_one_slow_leaf_becomes_a_retryable_index_error_without_inserting(self):
+        store = VersionedStore([])
+
+        class SlowLeaf:
+            def embed_documents(self, texts, *, deadline=None, scope=None):
+                raise ProviderError.deadline_exceeded(
+                    ProviderCallContext("local", ProviderOperation.EMBEDDING)
+                )
+
+        writer = module.MilvusWriter(SlowLeaf(), store)
+        with self.assertRaises(AppError) as caught:
+            writer.write_versioned_documents([versioned_document(0)])
+        self.assertEqual(ErrorCode.EMBEDDING_TIMEOUT, caught.exception.code)
+        self.assertEqual("embedding", caught.exception.stage)
+        self.assertTrue(caught.exception.retryable)
+        self.assertFalse(any(event[0] == "versioned_insert" for event in store.events))
+
+    def test_only_storage_mutations_hold_the_write_lock(self):
+        events = []
+
+        @contextmanager
+        def guard():
+            events.append(("enter",))
+            try:
+                yield
+            finally:
+                events.append(("leave",))
+
+        writer = module.MilvusWriter(
+            FakeEmbeddingService(events), VersionedStore(events)
+        )
+        writer.write_versioned_documents(
+            [versioned_document(0), versioned_document(1)],
+            batch_size=1,
+            write_guard=guard,
+            progress_callback=lambda *_: events.append(("progress",)),
+        )
+        steps = [event[0] for event in events]
+        self.assertEqual(
+            ["versioned_init", "enter", "delete_version", "leave"]
+            + ["embed", "progress", "enter", "versioned_insert", "leave", "progress"]
+            * 2,
+            steps,
+        )
+
+    def test_lost_lease_during_encoding_does_not_allow_an_insert(self):
+        events = []
+        store = VersionedStore(events)
+
+        @contextmanager
+        def guard():
+            if any(event[0] == "embed" for event in events):
+                raise RuntimeError("lease lost")
+            yield
+
+        writer = module.MilvusWriter(FakeEmbeddingService(events), store)
+        with self.assertRaisesRegex(RuntimeError, "lease lost"):
+            writer.write_versioned_documents([versioned_document(0)], write_guard=guard)
+        self.assertFalse(any(event[0] == "versioned_insert" for event in events))
+
+    def test_versioned_write_uses_configured_collection_and_returns_receipt(self):
         events = []
         base_store = VersionedStore(events)
         writer = module.MilvusWriter(
@@ -152,7 +270,8 @@ class MilvusWriterTests(unittest.TestCase):
             batch_size=2,
         )
 
-        self.assertEqual("documents_catalog_v1", receipt.collection_name)
+        self.assertEqual(base_store.collection_name, receipt.collection_name)
+        self.assertIn(("versioned_init", "documents", 384), events)
         self.assertEqual("tenant-1", receipt.tenant_id)
         self.assertEqual("kb-1", receipt.knowledge_base_id)
         self.assertEqual("doc-1", receipt.document_id)
@@ -174,16 +293,14 @@ class MilvusWriterTests(unittest.TestCase):
         ]
         self.assertEqual(2, len(versioned_inserts))
         self.assertTrue(
-            all(event[1] == "documents_catalog_v1" for event in versioned_inserts)
+            all(event[1] == base_store.collection_name for event in versioned_inserts)
         )
         first_payload = versioned_inserts[0][2][0]
+        self.assertNotIn("file_path", first_payload)
         self.assertEqual(["team:legal"], first_payload["acl_tags"])
         self.assertEqual("version-1", first_payload["document_version_id"])
         self.assertEqual("index-v2", first_payload["index_version"])
-        self.assertNotIn(
-            "documents",
-            [event[1] for event in versioned_inserts],
-        )
+        self.assertFalse(any(event[0] == "with_collection" for event in events))
         cleanup_index = next(
             index for index, event in enumerate(events) if event[0] == "delete_version"
         )
@@ -195,7 +312,6 @@ class MilvusWriterTests(unittest.TestCase):
         self.assertLess(cleanup_index, insert_index)
 
     def test_versioned_write_rejects_mixed_scope_and_duplicate_ids(self):
-        module = load_milvus_writer_module()
         events = []
         writer = module.MilvusWriter(
             embedding_service=FakeEmbeddingService(events),
@@ -212,7 +328,6 @@ class MilvusWriterTests(unittest.TestCase):
         self.assertFalse(any(event[0] == "versioned_init" for event in events))
 
     def test_versioned_write_rejects_embedding_and_insert_count_mismatches(self):
-        module = load_milvus_writer_module()
         events = []
         writer = module.MilvusWriter(
             embedding_service=ShortEmbeddingService(),
@@ -225,8 +340,7 @@ class MilvusWriterTests(unittest.TestCase):
 
         events = []
         store = VersionedStore(events)
-        candidate = store.with_collection("documents_catalog_v1")
-        candidate.insert_responses = [{"insert_count": 1}]
+        store.insert_responses = [{"insert_count": 1}]
         writer = module.MilvusWriter(
             embedding_service=FakeEmbeddingService(events),
             milvus_manager=store,
@@ -236,15 +350,39 @@ class MilvusWriterTests(unittest.TestCase):
                 [versioned_document(0), versioned_document(1)]
             )
 
+    def test_versioned_write_rejects_missing_or_invalid_insert_counts(self):
+        for response in (
+            {},
+            {"upsert_count": 2},
+            {"insert_count": None},
+            {"insert_count": True},
+            {"insert_count": -1},
+            {"insert_count": "2"},
+        ):
+            with self.subTest(response=response):
+                events = []
+                store = VersionedStore(events)
+                store.insert_responses = [response]
+                writer = module.MilvusWriter(
+                    embedding_service=FakeEmbeddingService(events),
+                    milvus_manager=store,
+                )
+                with self.assertRaisesRegex(RuntimeError, "invalid insert count"):
+                    writer.write_versioned_documents(
+                        [versioned_document(0), versioned_document(1)]
+                    )
+
     def test_receipt_verify_and_delete_use_the_receipt_collection_and_scope(self):
-        module = load_milvus_writer_module()
         events = []
         store = VersionedStore(events)
         writer = module.MilvusWriter(
             embedding_service=FakeEmbeddingService(events),
             milvus_manager=store,
         )
-        receipt = writer.write_versioned_documents([versioned_document(0)])
+        receipt = writer.write_versioned_documents(
+            [versioned_document(0)], collection_name="archive"
+        )
+        self.assertEqual("archive", receipt.collection_name)
         candidate = store.registry[receipt.collection_name]
 
         self.assertIs(candidate.verify_result, writer.verify_receipt(receipt))
@@ -256,7 +394,6 @@ class MilvusWriterTests(unittest.TestCase):
         self.assertEqual("version-1", delete_event[2]["document_version_id"])
 
     def test_partial_failure_retry_replaces_same_scope_without_duplicate_auto_ids(self):
-        module = load_milvus_writer_module()
         events = []
         store = VersionedStore(events)
         embedding = FailSecondEmbeddingOnce()
@@ -288,7 +425,6 @@ class MilvusWriterTests(unittest.TestCase):
         )
 
     def test_scope_can_cleanup_partial_candidate_when_no_receipt_exists(self):
-        module = load_milvus_writer_module()
         events = []
         store = VersionedStore(events)
         writer = module.MilvusWriter(

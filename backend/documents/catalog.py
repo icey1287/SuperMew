@@ -1,20 +1,19 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-import re
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Callable
 from uuid import uuid4
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import joinedload, Query, Session
+from sqlalchemy.orm.query import RowReturningQuery
 
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
@@ -23,23 +22,19 @@ from backend.db.models import (
     DocumentRetirementJob,
     DocumentVersion,
     IndexJob,
-    IndexManifest,
     KnowledgeBase,
     WorkerHeartbeat,
     utcnow,
 )
 from backend.infra.database import SessionLocal
+from backend.security.uploads import StoredUpload
 
 
 SessionFactory = Callable[[], Session]
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_VERSION_REPLACEMENT_CLEANUP_GRACE = timedelta(hours=1)
 
 
 class DocumentVersionStatus(StrEnum):
-    UPLOADED = "uploaded"
-    PARSING = "parsing"
-    INDEXING = "indexing"
+    BUILDING = "building"
     STAGED = "staged"
     READY = "ready"
     FAILED = "failed"
@@ -47,9 +42,7 @@ class DocumentVersionStatus(StrEnum):
 
 
 _ACTIVE_VERSION_STATUSES = {
-    DocumentVersionStatus.UPLOADED,
-    DocumentVersionStatus.PARSING,
-    DocumentVersionStatus.INDEXING,
+    DocumentVersionStatus.BUILDING,
     DocumentVersionStatus.STAGED,
     DocumentVersionStatus.READY,
 }
@@ -70,7 +63,6 @@ class CleanupJobStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     RETRY_WAIT = "retry_wait"
-    COMPLETED = "completed"
     DEAD_LETTER = "dead_letter"
 
 
@@ -81,72 +73,6 @@ class WorkerStatus(StrEnum):
     STOPPED = "stopped"
 
 
-_JOB_TRANSITIONS: dict[str, set[str]] = {
-    IndexJobStatus.PENDING: {
-        IndexJobStatus.PENDING,
-        IndexJobStatus.RUNNING,
-        IndexJobStatus.RETRY_WAIT,
-        IndexJobStatus.FAILED,
-        IndexJobStatus.CANCELLED,
-    },
-    IndexJobStatus.RUNNING: {
-        IndexJobStatus.RUNNING,
-        IndexJobStatus.RETRY_WAIT,
-        IndexJobStatus.STAGED,
-        IndexJobStatus.FAILED,
-        IndexJobStatus.CANCELLED,
-        IndexJobStatus.DEAD_LETTER,
-    },
-    IndexJobStatus.RETRY_WAIT: {
-        IndexJobStatus.RETRY_WAIT,
-        IndexJobStatus.PENDING,
-        IndexJobStatus.RUNNING,
-        IndexJobStatus.FAILED,
-        IndexJobStatus.CANCELLED,
-        IndexJobStatus.DEAD_LETTER,
-    },
-    IndexJobStatus.STAGED: {
-        IndexJobStatus.STAGED,
-        IndexJobStatus.COMPLETED,
-        IndexJobStatus.FAILED,
-        IndexJobStatus.CANCELLED,
-    },
-    IndexJobStatus.COMPLETED: {IndexJobStatus.COMPLETED},
-    IndexJobStatus.FAILED: {IndexJobStatus.FAILED},
-    IndexJobStatus.CANCELLED: {IndexJobStatus.CANCELLED},
-    IndexJobStatus.DEAD_LETTER: {IndexJobStatus.DEAD_LETTER},
-}
-
-
-@dataclass(frozen=True)
-class BuildProfile:
-    parser_version: str = "v1"
-    chunker_version: str = "v1"
-    embedding_model: str = ""
-    index_version: str = "v1"
-
-    @property
-    def fingerprint(self) -> str:
-        return _payload_hash(
-            {
-                "schema_version": 1,
-                "parser_version": self.parser_version,
-                "chunker_version": self.chunker_version,
-                "embedding_model": self.embedding_model,
-                "index_version": self.index_version,
-            }
-        )
-
-
-@dataclass(frozen=True)
-class ManifestEntry:
-    chunk_id: str
-    content_hash: str
-    store_kind: str = "vector"
-    section_id: str = ""
-    chunk_level: int = 0
-
-
 @dataclass(frozen=True)
 class KnowledgeBaseRecord:
     id: str
@@ -154,33 +80,21 @@ class KnowledgeBaseRecord:
     name: str
     owner_id: int
     status: str
-    catalog_revision: int
 
 
 @dataclass(frozen=True)
 class DocumentVersionRecord:
     id: str
     document_id: str
-    version_number: int
-    content_sha256: str
-    build_fingerprint: str
     source_object_key: str
     media_type: str
     size_bytes: int
-    parser_version: str
-    chunker_version: str
-    embedding_model: str
     index_version: str
     vector_collection: str
     status: str
     chunk_count: int
     parent_chunk_count: int
-    error_code: str | None
     published_at: datetime | None
-    superseded_at: datetime | None
-    cleanup_after: datetime | None
-    index_cleaned_at: datetime | None
-    cleanup_error_code: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -189,7 +103,7 @@ class DocumentVersionRecord:
 class IndexJobRecord:
     id: str
     document_id: str
-    document_version_id: str
+    document_version_id: str | None
     canonical_name: str
     tenant_id: str
     status: str
@@ -221,11 +135,8 @@ class DocumentRecord:
     owner_id: int
     status: str
     publication_fence: int
-    version_counter: int
-    catalog_revision: int
     current_version: DocumentVersionRecord | None
     pending_version: DocumentVersionRecord | None
-    pending_job: IndexJobRecord | None
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -237,7 +148,6 @@ class UploadReservation:
     version: DocumentVersionRecord
     job: IndexJobRecord
     created: bool
-    requeued: bool
     already_current: bool
     publication_fence: int
     expected_current_version_id: str | None
@@ -298,28 +208,19 @@ class WorkerReadiness:
     latest_heartbeat_at: datetime | None
     queue_counts: dict[str, int]
     oldest_ready_at: datetime | None
-    incompatible_fresh_workers: int
-    expected_build_fingerprint: str | None
 
 
 @dataclass(frozen=True)
 class PublicationResult:
     document: DocumentRecord
     version: DocumentVersionRecord
-    previous_version: DocumentVersionRecord | None
     published: bool
 
 
 @dataclass(frozen=True)
 class RetirementResult:
-    document_id: str | None
-    tenant_id: str
-    knowledge_base_id: str | None
-    canonical_name: str
-    found: bool
-    already_deleted: bool
-    cleanup_versions: tuple[DocumentVersionRecord, ...]
-    retirement_job_id: str | None = None
+    retirement_job_id: str
+    cleanup_version_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -329,37 +230,11 @@ class RetirementJobRecord:
     tenant_id: str
     canonical_name: str
     publication_fence: int
+    cleanup_completed: int
     cleanup_version_ids: tuple[str, ...]
-    error_code: str | None
+    cleanup_jobs: tuple[CleanupJobRecord, ...]
     created_at: datetime
     updated_at: datetime
-
-
-@dataclass(frozen=True)
-class CleanupCandidate:
-    tenant_id: str
-    knowledge_base_id: str
-    document_id: str
-    canonical_name: str
-    version: DocumentVersionRecord
-
-
-@dataclass(frozen=True)
-class RetrievalCatalogSnapshot:
-    tenant_id: str
-    knowledge_base_id: str | None
-    documents: tuple[DocumentRecord, ...]
-    index_id: str
-
-
-def _payload_hash(payload: Mapping) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _new_id(prefix: str) -> str:
@@ -372,17 +247,6 @@ def _required_text(value: str, field: str, maximum: int) -> str:
         raise AppError(
             ErrorCode.INVALID_REQUEST,
             f"{field} 必须为 1-{maximum} 个字符",
-            status_code=400,
-        )
-    return normalized
-
-
-def _content_hash(value: str) -> str:
-    normalized = str(value or "").strip().lower()
-    if not _SHA256_RE.fullmatch(normalized):
-        raise AppError(
-            ErrorCode.INVALID_REQUEST,
-            "content_sha256 必须是 64 位十六进制摘要",
             status_code=400,
         )
     return normalized
@@ -405,6 +269,68 @@ def _lease_clock(db: Session, override: datetime | None) -> datetime:
     return _utc_naive(override) if override is not None else _database_now(db)
 
 
+def _lease_available(
+    job: type[IndexJob] | type[DocumentCleanupJob], clock: datetime
+) -> ColumnElement[bool]:
+    return or_(
+        job.owner_worker_id.is_(None),
+        job.lease_expires_at.is_(None),
+        job.lease_expires_at <= clock,
+    )
+
+
+def _index_ready(clock: datetime) -> ColumnElement[bool]:
+    return and_(
+        _lease_available(IndexJob, clock),
+        or_(
+            IndexJob.status.in_((IndexJobStatus.PENDING, IndexJobStatus.RUNNING)),
+            and_(
+                IndexJob.status == IndexJobStatus.RETRY_WAIT,
+                IndexJob.next_retry_at <= clock,
+            ),
+            and_(
+                IndexJob.status == IndexJobStatus.STAGED,
+                or_(IndexJob.next_retry_at.is_(None), IndexJob.next_retry_at <= clock),
+            ),
+        ),
+    )
+
+
+def _cleanup_ready(clock: datetime) -> ColumnElement[bool]:
+    job = DocumentCleanupJob
+    return or_(
+        and_(
+            job.owner_worker_id.is_(None),
+            or_(
+                and_(
+                    job.status == CleanupJobStatus.PENDING,
+                    or_(job.next_retry_at.is_(None), job.next_retry_at <= clock),
+                ),
+                and_(
+                    job.status == CleanupJobStatus.RETRY_WAIT,
+                    job.next_retry_at <= clock,
+                ),
+            ),
+        ),
+        and_(job.status == CleanupJobStatus.RUNNING, _lease_available(job, clock)),
+    )
+
+
+def _start_attempt(
+    job: IndexJob | DocumentCleanupJob, worker: str, clock: datetime, lease_seconds: int
+) -> None:
+    job.owner_worker_id = worker
+    job.execution_fence += 1
+    job.attempts += 1
+    job.started_at = job.started_at or clock
+    job.heartbeat_at = clock
+    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
+    job.next_retry_at = None
+    job.error_code = None
+    job.error_detail_redacted = None
+    job.updated_at = clock
+
+
 class DocumentCatalog:
     """文档目录、候选构建与原子发布的唯一持久化 Interface。"""
 
@@ -419,7 +345,6 @@ class DocumentCatalog:
             name=row.name,
             owner_id=row.owner_id,
             status=row.status,
-            catalog_revision=row.catalog_revision,
         )
 
     @staticmethod
@@ -427,26 +352,15 @@ class DocumentCatalog:
         return DocumentVersionRecord(
             id=row.id,
             document_id=row.document_id,
-            version_number=row.version_number,
-            content_sha256=row.content_sha256,
-            build_fingerprint=row.build_fingerprint,
             source_object_key=row.source_object_key,
             media_type=row.media_type,
             size_bytes=row.size_bytes,
-            parser_version=row.parser_version,
-            chunker_version=row.chunker_version,
-            embedding_model=row.embedding_model,
             index_version=row.index_version,
             vector_collection=row.vector_collection,
             status=row.status,
             chunk_count=row.chunk_count,
             parent_chunk_count=row.parent_chunk_count,
-            error_code=row.error_code,
             published_at=row.published_at,
-            superseded_at=row.superseded_at,
-            cleanup_after=row.cleanup_after,
-            index_cleaned_at=row.index_cleaned_at,
-            cleanup_error_code=row.cleanup_error_code,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -506,41 +420,36 @@ class DocumentCatalog:
         )
 
     @staticmethod
-    def _retirement_job_record(row: DocumentRetirementJob) -> RetirementJobRecord:
+    def _retirement_job_record(
+        row: DocumentRetirementJob, jobs: dict[tuple[str, str], CleanupJobRecord]
+    ) -> RetirementJobRecord:
         return RetirementJobRecord(
             id=row.id,
             document_id=row.document_id,
             tenant_id=row.tenant_id,
             canonical_name=row.canonical_name,
             publication_fence=row.publication_fence,
-            cleanup_version_ids=tuple(row.cleanup_version_ids_json or ()),
-            error_code=row.error_code,
+            cleanup_completed=row.cleanup_completed,
+            cleanup_version_ids=tuple(row.cleanup_version_ids_json),
+            cleanup_jobs=tuple(
+                jobs[row.document_id, version_id]
+                for version_id in row.cleanup_version_ids_json
+                if (row.document_id, version_id) in jobs
+            ),
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
 
     @staticmethod
-    def _bump_revision(knowledge_base: KnowledgeBase, now: datetime) -> None:
-        knowledge_base.catalog_revision += 1
-        knowledge_base.updated_at = now
-
-    @staticmethod
     def _assert_index_execution(
         job: IndexJob,
-        execution: IndexJobExecution | None,
+        execution: IndexJobExecution,
         *,
         now: datetime,
     ) -> None:
-        if execution is None:
-            if job.owner_worker_id is None:
-                return
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "索引任务已由 worker 领取，写入必须携带 execution fence",
-                status_code=409,
-            )
         if (
-            job.owner_worker_id != execution.worker_id
+            execution is None
+            or job.owner_worker_id != execution.worker_id
             or job.execution_fence != execution.execution_fence
             or job.lease_expires_at is None
             or _utc_naive(job.lease_expires_at) <= now
@@ -587,14 +496,7 @@ class DocumentCatalog:
             .first()
         )
         if job is not None:
-            if job.status in {
-                CleanupJobStatus.PENDING,
-                CleanupJobStatus.RETRY_WAIT,
-            } and (job.next_retry_at is None or next_retry_at < job.next_retry_at):
-                job.next_retry_at = next_retry_at
-                job.updated_at = utcnow()
             return job
-        created_at = utcnow()
         job = DocumentCleanupJob(
             id=_new_id("cleanup"),
             document_version_id=version.id,
@@ -605,64 +507,11 @@ class DocumentCatalog:
             execution_fence=0,
             next_retry_at=next_retry_at,
             step_state_json={},
-            created_at=created_at,
-            updated_at=created_at,
+            created_at=next_retry_at,
+            updated_at=next_retry_at,
         )
         db.add(job)
         return job
-
-    @staticmethod
-    def _upsert_retirement_job(
-        db: Session,
-        *,
-        retirement_job_id: str | None,
-        document: Document,
-        cleanup_versions: Iterable[DocumentVersion],
-        publication_fence: int,
-        now: datetime,
-        error_code: str | None = None,
-    ) -> str | None:
-        if retirement_job_id is None:
-            return None
-        job_id = _required_text(retirement_job_id, "retirement_job_id", 64)
-        cleanup_ids = {version.id for version in cleanup_versions}
-        row = (
-            db.query(DocumentRetirementJob)
-            .filter(DocumentRetirementJob.id == job_id)
-            .with_for_update()
-            .first()
-        )
-        if row is None:
-            row = DocumentRetirementJob(
-                id=job_id,
-                document_id=document.id,
-                tenant_id=document.tenant_id,
-                canonical_name=document.canonical_name,
-                publication_fence=publication_fence,
-                cleanup_version_ids_json=sorted(cleanup_ids),
-                error_code=error_code,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(row)
-            return job_id
-        if (
-            row.document_id != document.id
-            or row.tenant_id != document.tenant_id
-            or row.canonical_name != document.canonical_name
-        ):
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "retirement job identity 与文档不一致",
-                status_code=409,
-            )
-        row.publication_fence = max(row.publication_fence, publication_fence)
-        row.cleanup_version_ids_json = sorted(
-            set(row.cleanup_version_ids_json or ()) | cleanup_ids
-        )
-        row.error_code = error_code
-        row.updated_at = now
-        return job_id
 
     @staticmethod
     def _knowledge_base(
@@ -695,7 +544,7 @@ class DocumentCatalog:
         tenant_id: str,
         canonical_name: str,
         knowledge_base_id: str | None,
-    ):
+    ) -> Query[Document]:
         query = db.query(Document).filter(
             Document.tenant_id == tenant_id,
             Document.canonical_name == canonical_name,
@@ -739,9 +588,7 @@ class DocumentCatalog:
     ) -> DocumentVersion | None:
         if not version_id:
             return None
-        version = (
-            db.query(DocumentVersion).filter(DocumentVersion.id == version_id).first()
-        )
+        version = db.get(DocumentVersion, version_id)
         if not version or version.document_id != document.id:
             raise AppError(
                 ErrorCode.CONFLICT,
@@ -758,101 +605,49 @@ class DocumentCatalog:
             .first()
         )
 
-    def _document_records(
-        self,
-        db: Session,
-        documents: Iterable[Document],
-    ) -> list[DocumentRecord]:
-        rows = list(documents)
-        if not rows:
-            return []
-        version_ids = {
-            pointer
-            for row in rows
-            for pointer in (row.current_version_id, row.pending_version_id)
-            if pointer
-        }
-        versions = (
-            db.query(DocumentVersion).filter(DocumentVersion.id.in_(version_ids)).all()
-            if version_ids
-            else []
-        )
-        version_map = {row.id: row for row in versions}
-        pending_ids = {row.pending_version_id for row in rows if row.pending_version_id}
-        jobs = (
-            db.query(IndexJob)
-            .filter(IndexJob.document_version_id.in_(pending_ids))
-            .all()
-            if pending_ids
-            else []
-        )
-        job_map = {row.document_version_id: row for row in jobs}
-        knowledge_base_ids = {row.knowledge_base_id for row in rows}
-        revisions = {
-            row.id: row.catalog_revision
-            for row in db.query(KnowledgeBase)
-            .filter(KnowledgeBase.id.in_(knowledge_base_ids))
-            .all()
-        }
-        records: list[DocumentRecord] = []
-        for document in rows:
-            current = version_map.get(document.current_version_id)
-            pending = version_map.get(document.pending_version_id)
-            for pointer in (current, pending):
-                if pointer and pointer.document_id != document.id:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "文档版本指针不属于当前文档",
-                        status_code=409,
-                    )
-            pending_job = job_map.get(document.pending_version_id)
-            records.append(
-                DocumentRecord(
-                    id=document.id,
-                    tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
-                    canonical_name=document.canonical_name,
-                    owner_id=document.owner_id,
-                    status=document.status,
-                    publication_fence=document.publication_fence,
-                    version_counter=document.version_counter,
-                    catalog_revision=revisions.get(document.knowledge_base_id, 0),
-                    current_version=(
-                        self._version_record(current) if current else None
-                    ),
-                    pending_version=(
-                        self._version_record(pending) if pending else None
-                    ),
-                    pending_job=(
-                        self._job_record(pending_job, document=document)
-                        if pending_job
-                        else None
-                    ),
-                    deleted_at=document.deleted_at,
-                    created_at=document.created_at,
-                    updated_at=document.updated_at,
+    def _document_record(self, document: Document) -> DocumentRecord:
+        current, pending = document.current_version, document.pending_version
+        for version in (current, pending):
+            if version and version.document_id != document.id:
+                raise AppError(
+                    ErrorCode.CONFLICT, "文档版本指针不属于当前文档", status_code=409
                 )
-            )
-        return records
+        return DocumentRecord(
+            id=document.id,
+            tenant_id=document.tenant_id,
+            knowledge_base_id=document.knowledge_base_id,
+            canonical_name=document.canonical_name,
+            owner_id=document.owner_id,
+            status=document.status,
+            publication_fence=document.publication_fence,
+            current_version=self._version_record(current) if current else None,
+            pending_version=self._version_record(pending) if pending else None,
+            deleted_at=document.deleted_at,
+            created_at=document.created_at,
+            updated_at=document.updated_at,
+        )
 
     @staticmethod
+    def _index_jobs(
+        db: Session,
+    ) -> RowReturningQuery[tuple[IndexJob, DocumentVersion, Document]]:
+        return (
+            db.query(IndexJob, DocumentVersion, Document)
+            .join(DocumentVersion, DocumentVersion.id == IndexJob.document_version_id)
+            .join(Document, Document.id == DocumentVersion.document_id)
+            .filter(IndexJob.document_id == Document.id)
+        )
+
+    @classmethod
     def _job_graph(
+        cls,
         db: Session,
         *,
         job_id: str,
         tenant_id: str | None,
         lock: bool,
-    ) -> tuple[IndexJob, DocumentVersion, Document, KnowledgeBase]:
-        query = (
-            db.query(IndexJob, DocumentVersion, Document, KnowledgeBase)
-            .join(
-                DocumentVersion,
-                DocumentVersion.id == IndexJob.document_version_id,
-            )
-            .join(Document, Document.id == DocumentVersion.document_id)
-            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(IndexJob.id == job_id)
-        )
+    ) -> tuple[IndexJob, DocumentVersion, Document]:
+        query = cls._index_jobs(db).filter(IndexJob.id == job_id)
         if tenant_id is not None:
             query = query.filter(Document.tenant_id == tenant_id)
         if lock:
@@ -899,7 +694,6 @@ class DocumentCatalog:
                         name=normalized_name,
                         owner_id=owner_id,
                         status="active",
-                        catalog_revision=0,
                     )
                     db.add(row)
                     db.flush()
@@ -918,74 +712,43 @@ class DocumentCatalog:
                 db.close()
         raise AssertionError("unreachable")
 
-    def find_knowledge_base(
-        self,
-        *,
-        tenant_id: str,
-        name: str,
-    ) -> KnowledgeBaseRecord | None:
-        tenant = _required_text(tenant_id, "tenant_id", 64)
-        normalized_name = _required_text(name, "name", 160)
-        db = self._session_factory()
-        try:
-            row = (
-                db.query(KnowledgeBase)
-                .filter(
-                    KnowledgeBase.tenant_id == tenant,
-                    KnowledgeBase.name == normalized_name,
-                    KnowledgeBase.status == "active",
-                )
-                .first()
-            )
-            return self._knowledge_base_record(row) if row else None
-        finally:
-            db.close()
+    @staticmethod
+    def _discard_failure_report(db: Session, document_id: str) -> None:
+        db.query(IndexJob).filter(
+            IndexJob.document_id == document_id,
+            IndexJob.document_version_id.is_(None),
+        ).delete(synchronize_session=False)
 
     def reserve_upload(
         self,
         *,
         tenant_id: str,
         knowledge_base_id: str,
-        canonical_name: str,
         owner_id: int,
-        content_sha256: str,
-        source_object_key: str,
-        media_type: str,
-        size_bytes: int,
-        processing_profile: BuildProfile,
-        vector_collection: str = "",
+        upload: StoredUpload,
+        index_version: str,
+        vector_collection: str,
         max_attempts: int = 3,
     ) -> UploadReservation:
         tenant = _required_text(tenant_id, "tenant_id", 64)
         knowledge_base_key = _required_text(knowledge_base_id, "knowledge_base_id", 64)
-        name = _required_text(canonical_name, "canonical_name", 255)
-        digest = _content_hash(content_sha256)
-        source_key = _required_text(source_object_key, "source_object_key", 512)
-        media = str(media_type or "").strip()[:160]
+        name = _required_text(upload.original_name, "canonical_name", 255)
+        source_key = _required_text(upload.object_key, "source_object_key", 512)
+        media = str(upload.media_type or "").strip()[:160]
+        size_bytes = upload.size_bytes
         if size_bytes < 0 or max_attempts < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
                 "size_bytes 和 max_attempts 必须为有效正数",
                 status_code=400,
             )
-        profile = BuildProfile(
-            parser_version=_required_text(
-                processing_profile.parser_version, "parser_version", 64
-            ),
-            chunker_version=_required_text(
-                processing_profile.chunker_version, "chunker_version", 64
-            ),
-            embedding_model=str(processing_profile.embedding_model or "").strip()[:160],
-            index_version=_required_text(
-                processing_profile.index_version, "index_version", 64
-            ),
-        )
-        collection = str(vector_collection or "").strip()[:160]
+        index_version = _required_text(index_version, "index_version", 64)
+        collection = _required_text(vector_collection, "vector_collection", 160)
         for attempt in range(2):
             db = self._session_factory()
             try:
                 with db.begin():
-                    knowledge_base = self._knowledge_base(
+                    self._knowledge_base(
                         db,
                         tenant_id=tenant,
                         knowledge_base_id=knowledge_base_key,
@@ -998,7 +761,7 @@ class DocumentCatalog:
                         knowledge_base_id=knowledge_base_key,
                         lock=True,
                     )
-                    now = utcnow()
+                    now = _database_now(db)
                     if document and document.owner_id != owner_id:
                         raise AppError(
                             ErrorCode.PERMISSION_DENIED,
@@ -1014,147 +777,77 @@ class DocumentCatalog:
                             owner_id=owner_id,
                             status="pending",
                             publication_fence=0,
-                            version_counter=0,
                         )
                         db.add(document)
                         db.flush()
-                    matching_versions = (
-                        db.query(DocumentVersion)
-                        .filter(
-                            DocumentVersion.document_id == document.id,
-                            DocumentVersion.content_sha256 == digest,
-                            DocumentVersion.build_fingerprint == profile.fingerprint,
-                        )
-                        .order_by(DocumentVersion.version_number.desc())
-                        .all()
-                    )
-                    matching_by_id = {row.id: row for row in matching_versions}
-                    current_match = matching_by_id.get(document.current_version_id)
-                    if current_match is not None:
-                        if current_match.status != DocumentVersionStatus.READY:
-                            raise AppError(
-                                ErrorCode.CONFLICT,
-                                "current_version 身份匹配但未处于 ready 状态",
-                                status_code=409,
-                            )
-                        job = self._job_for_version(db, current_match.id)
-                        if job is None:
-                            job = IndexJob(
-                                id=_new_id("idxjob"),
-                                document_version_id=current_match.id,
-                                status=IndexJobStatus.COMPLETED,
-                                current_step="published",
-                                progress=100,
-                                max_attempts=max_attempts,
-                                publication_fence=document.publication_fence,
-                                expected_current_version_id=current_match.id,
-                                finished_at=current_match.published_at or now,
-                                step_state_json={"reused_current": True},
-                            )
-                            db.add(job)
-                            db.flush()
-                        elif job.status != IndexJobStatus.COMPLETED:
-                            raise AppError(
-                                ErrorCode.CONFLICT,
-                                "current_version 对应索引任务未完成",
-                                status_code=409,
-                            )
-                        record = self._document_records(db, [document])[0]
-                        return UploadReservation(
-                            document=record,
-                            version=self._version_record(current_match),
-                            job=self._job_record(job, document=document),
-                            created=False,
-                            requeued=False,
-                            already_current=True,
-                            publication_fence=document.publication_fence,
-                            expected_current_version_id=current_match.id,
-                        )
-                    pending_match = matching_by_id.get(document.pending_version_id)
-                    pending_job = (
-                        self._job_for_version(db, pending_match.id)
-                        if pending_match is not None
-                        else None
-                    )
-                    if (
-                        pending_match is not None
-                        and pending_match.status in _ACTIVE_VERSION_STATUSES
-                        and pending_job is not None
-                        and pending_job.publication_fence == document.publication_fence
-                        and pending_job.status
-                        not in {
-                            IndexJobStatus.FAILED,
-                            IndexJobStatus.CANCELLED,
-                            IndexJobStatus.DEAD_LETTER,
-                        }
-                    ):
-                        record = self._document_records(db, [document])[0]
-                        return UploadReservation(
-                            document=record,
-                            version=self._version_record(pending_match),
-                            job=self._job_record(pending_job, document=document),
-                            created=False,
-                            requeued=False,
-                            already_current=False,
-                            publication_fence=document.publication_fence,
-                            expected_current_version_id=pending_job.expected_current_version_id,
-                        )
-
-                    pointer_ids = {
-                        value
-                        for value in (
-                            document.current_version_id,
-                            document.pending_version_id,
-                        )
-                        if value is not None
-                    }
-                    orphaned_active = [
-                        row
-                        for row in matching_versions
-                        if row.status in _ACTIVE_VERSION_STATUSES
-                        and row.id not in pointer_ids
-                    ]
-                    if orphaned_active:
-                        raise AppError(
-                            ErrorCode.CONFLICT,
-                            "存在未被 current/pending 指针持有的活跃同身份版本",
-                            status_code=409,
-                        )
-
+                    else:
+                        self._discard_failure_report(db, document.id)
+                    # 文档行锁覆盖去重和替换，只比较当前文件与正在处理的临时文件。
                     old_pending = self._version_by_pointer(
                         db, document, document.pending_version_id
                     )
+                    published = self._version_by_pointer(
+                        db, document, document.current_version_id
+                    )
+                    for match in (old_pending, published):
+                        if (
+                            match is None
+                            or match.status not in _ACTIVE_VERSION_STATUSES
+                            or match.size_bytes != size_bytes
+                            or match.index_version != index_version
+                            or match.vector_collection != collection
+                            or not upload.matches_object(match.source_object_key)
+                        ):
+                            continue
+                        current = document.current_version_id == match.id
+                        job = self._job_for_version(db, match.id)
+                        if job is None or (
+                            current
+                            and (
+                                match.status != DocumentVersionStatus.READY
+                                or job.status != IndexJobStatus.COMPLETED
+                            )
+                        ):
+                            raise AppError(
+                                ErrorCode.CONFLICT,
+                                "文档与入库任务状态不一致",
+                                status_code=409,
+                            )
+                        if not current:
+                            self._assert_candidate(
+                                document,
+                                job,
+                                match,
+                                publication_fence=document.publication_fence,
+                            )
+                        return UploadReservation(
+                            document=self._document_record(document),
+                            version=self._version_record(match),
+                            job=self._job_record(job, document=document),
+                            created=False,
+                            already_current=current,
+                            publication_fence=document.publication_fence,
+                            expected_current_version_id=document.current_version_id,
+                        )
+
                     if old_pending:
                         self._supersede_version(
                             db,
                             old_pending,
                             now=now,
-                            cleanup_after=now,
                             cancel_job=True,
                         )
-                        # The active-identity partial unique index must observe the
-                        # terminal transition before a same-identity replacement is
-                        # inserted. A terminal version ID is immutable thereafter so
-                        # a stale cleanup snapshot can never delete a later build.
                         db.flush()
 
-                    requeued = bool(matching_versions)
-                    document.version_counter += 1
                     candidate = DocumentVersion(
                         id=_new_id("docver"),
                         document_id=document.id,
-                        version_number=document.version_counter,
-                        content_sha256=digest,
-                        build_fingerprint=profile.fingerprint,
                         source_object_key=source_key,
                         media_type=media,
                         size_bytes=size_bytes,
-                        parser_version=profile.parser_version,
-                        chunker_version=profile.chunker_version,
-                        embedding_model=profile.embedding_model,
-                        index_version=profile.index_version,
+                        index_version=index_version,
                         vector_collection=collection,
-                        status=DocumentVersionStatus.UPLOADED,
+                        status=DocumentVersionStatus.BUILDING,
                         chunk_count=0,
                         parent_chunk_count=0,
                     )
@@ -1170,6 +863,7 @@ class DocumentCatalog:
                     document.updated_at = now
                     job = IndexJob(
                         id=_new_id("idxjob"),
+                        document_id=document.id,
                         document_version_id=candidate.id,
                         max_attempts=max_attempts,
                     )
@@ -1187,21 +881,17 @@ class DocumentCatalog:
                     job.error_detail_redacted = None
                     job.finished_at = None
                     job.step_state_json = {
-                        "build_fingerprint": profile.fingerprint,
-                        "message": "文件已保存，候选版本等待持久化 worker 构建",
-                        "active_step": "upload",
+                        "message": "文件已保存，等待入库",
                         "active_step_percent": 100,
                     }
                     job.updated_at = now
-                    self._bump_revision(knowledge_base, now)
                     db.flush()
-                    record = self._document_records(db, [document])[0]
+                    record = self._document_record(document)
                     return UploadReservation(
                         document=record,
                         version=self._version_record(candidate),
                         job=self._job_record(job, document=document),
                         created=True,
-                        requeued=requeued,
                         already_current=False,
                         publication_fence=document.publication_fence,
                         expected_current_version_id=document.current_version_id,
@@ -1226,12 +916,9 @@ class DocumentCatalog:
         version: DocumentVersion,
         *,
         now: datetime,
-        cleanup_after: datetime,
         cancel_job: bool,
     ) -> None:
         version.status = DocumentVersionStatus.SUPERSEDED
-        version.superseded_at = now
-        version.cleanup_after = cleanup_after
         version.updated_at = now
         cleanup_attempts = 3
         if cancel_job:
@@ -1243,7 +930,6 @@ class DocumentCatalog:
                 IndexJobStatus.DEAD_LETTER,
             }:
                 job.status = IndexJobStatus.CANCELLED
-                job.current_step = "superseded"
                 job.finished_at = now
                 job.owner_worker_id = None
                 job.lease_expires_at = None
@@ -1253,140 +939,35 @@ class DocumentCatalog:
         DocumentCatalog._ensure_cleanup_job(
             db,
             version,
-            next_retry_at=cleanup_after,
+            next_retry_at=now,
             max_attempts=cleanup_attempts,
         )
 
-    @staticmethod
-    def _manifest_entry(value: ManifestEntry | Mapping) -> ManifestEntry:
-        entry = (
-            value if isinstance(value, ManifestEntry) else ManifestEntry(**dict(value))
-        )
-        chunk_id = _required_text(entry.chunk_id, "chunk_id", 512)
-        content_hash = _content_hash(entry.content_hash)
-        store_kind = _required_text(entry.store_kind, "store_kind", 32)
-        if store_kind not in {"vector", "parent"}:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "store_kind 仅支持 vector 或 parent",
-                status_code=400,
-            )
-        section_id = str(entry.section_id or "").strip()[:256]
-        if entry.chunk_level < 0:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "chunk_level 不能为负数",
-                status_code=400,
-            )
-        return ManifestEntry(
-            chunk_id=chunk_id,
-            content_hash=content_hash,
-            store_kind=store_kind,
-            section_id=section_id,
-            chunk_level=int(entry.chunk_level),
-        )
-
-    def record_manifest(
+    def mark_staged(
         self,
         *,
         job_id: str,
         publication_fence: int,
-        entries: Iterable[ManifestEntry | Mapping],
-        vector_chunk_count: int | None = None,
-        parent_chunk_count: int | None = None,
-        execution: IndexJobExecution | None = None,
-    ) -> VersionBuild:
-        normalized: dict[tuple[str, str], ManifestEntry] = {}
-        for value in entries:
-            entry = self._manifest_entry(value)
-            key = (entry.store_kind, entry.chunk_id)
-            if key in normalized:
-                raise AppError(
-                    ErrorCode.INVALID_REQUEST,
-                    "manifest 中存在重复的 (store_kind, chunk_id)",
-                    status_code=400,
-                )
-            normalized[key] = entry
-        inferred_vectors = sum(
-            1 for entry in normalized.values() if entry.store_kind == "vector"
-        )
-        inferred_parents = sum(
-            1 for entry in normalized.values() if entry.store_kind == "parent"
-        )
-        vector_count = (
-            inferred_vectors if vector_chunk_count is None else vector_chunk_count
-        )
-        parent_count = (
-            inferred_parents if parent_chunk_count is None else parent_chunk_count
-        )
-        if vector_count < 1 or parent_count < 0:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "已验证的向量 chunk 数必须大于 0",
-                status_code=400,
+        vector_chunk_count: int,
+        parent_chunk_count: int,
+        execution: IndexJobExecution,
+    ) -> None:
+        """两处存储均已核对实际分块，接手任务时可从发布步骤继续。"""
+        if vector_chunk_count < 1 or parent_chunk_count < 0:
+            raise AppError(ErrorCode.INVALID_REQUEST, "分块数量无效", status_code=400)
+        with self._session_factory() as db, db.begin():
+            job, version, _, now = self._lock_owned_job(
+                db, job_id, execution, publication_fence=publication_fence
             )
-        if vector_count != inferred_vectors or parent_count != inferred_parents:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "显式 chunk count 必须与 exact manifest 完全一致",
-                status_code=400,
-            )
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                now = _database_now(db)
-                self._assert_index_execution(job, execution, now=now)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=publication_fence,
-                )
-                db.query(IndexManifest).filter(
-                    IndexManifest.document_version_id == version.id
-                ).delete(synchronize_session=False)
-                db.add_all(
-                    [
-                        IndexManifest(
-                            document_version_id=version.id,
-                            chunk_id=entry.chunk_id,
-                            store_kind=entry.store_kind,
-                            section_id=entry.section_id,
-                            chunk_level=entry.chunk_level,
-                            content_hash=entry.content_hash,
-                            indexed_at=now,
-                        )
-                        for entry in normalized.values()
-                    ]
-                )
-                version.status = DocumentVersionStatus.STAGED
-                version.chunk_count = int(vector_count)
-                version.parent_chunk_count = int(parent_count)
-                version.error_code = None
-                version.error_detail_redacted = None
-                version.updated_at = now
-                job.status = IndexJobStatus.STAGED
-                job.current_step = "verified"
-                job.progress = 95
-                job.step_state_json = {
-                    **(job.step_state_json or {}),
-                    "manifest_entry_count": len(normalized),
-                    "vector_chunk_count": vector_count,
-                    "parent_chunk_count": parent_count,
-                }
-                job.updated_at = now
-                self._bump_revision(knowledge_base, now)
-                db.flush()
-                return VersionBuild(
-                    job=self._job_record(job, document=document),
-                    document=self._document_records(db, [document])[0],
-                    version=self._version_record(version),
-                )
-        finally:
-            db.close()
+            version.status = DocumentVersionStatus.STAGED
+            version.chunk_count = vector_chunk_count
+            version.parent_chunk_count = parent_chunk_count
+            version.updated_at = now
+            job.status = IndexJobStatus.STAGED
+            job.current_step = "publish"
+            job.progress = 95
+            job.step_state_json = {**job.step_state_json, "active_step_percent": 0}
+            job.updated_at = now
 
     @staticmethod
     def _assert_candidate(
@@ -1431,12 +1012,12 @@ class DocumentCatalog:
         job_id: str,
         publication_fence: int,
         expected_current_version_id: str | None,
-        execution: IndexJobExecution | None = None,
+        execution: IndexJobExecution,
     ) -> PublicationResult:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
+                job, version, document = self._job_graph(
                     db, job_id=job_id, tenant_id=None, lock=True
                 )
                 if (
@@ -1445,9 +1026,8 @@ class DocumentCatalog:
                     and job.status == IndexJobStatus.COMPLETED
                 ):
                     return PublicationResult(
-                        document=self._document_records(db, [document])[0],
+                        document=self._document_record(document),
                         version=self._version_record(version),
-                        previous_version=None,
                         published=False,
                     )
                 now = _database_now(db)
@@ -1464,36 +1044,13 @@ class DocumentCatalog:
                         "预期 current_version 与任务预留不一致",
                         status_code=409,
                     )
-                if version.status != DocumentVersionStatus.STAGED:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "候选版本尚未完成索引验证",
-                        status_code=409,
-                    )
-                vector_manifest_count = (
-                    db.query(IndexManifest)
-                    .filter(
-                        IndexManifest.document_version_id == version.id,
-                        IndexManifest.store_kind == "vector",
-                    )
-                    .count()
-                )
-                parent_manifest_count = (
-                    db.query(IndexManifest)
-                    .filter(
-                        IndexManifest.document_version_id == version.id,
-                        IndexManifest.store_kind == "parent",
-                    )
-                    .count()
-                )
                 if (
-                    vector_manifest_count < 1
-                    or vector_manifest_count != version.chunk_count
-                    or parent_manifest_count != version.parent_chunk_count
+                    version.status != DocumentVersionStatus.STAGED
+                    or job.status != IndexJobStatus.STAGED
                 ):
                     raise AppError(
                         ErrorCode.CONFLICT,
-                        "候选版本 exact manifest 计数不一致",
+                        "候选版本尚未完成索引验证",
                         status_code=409,
                     )
                 current_predicate = (
@@ -1533,230 +1090,81 @@ class DocumentCatalog:
                         db,
                         previous,
                         now=now,
-                        cleanup_after=(now + _VERSION_REPLACEMENT_CLEANUP_GRACE),
                         cancel_job=False,
                     )
                 version.status = DocumentVersionStatus.READY
                 version.published_at = now
-                version.superseded_at = None
-                version.cleanup_after = None
-                version.index_cleaned_at = None
-                version.cleanup_error_code = None
                 version.updated_at = now
                 job.status = IndexJobStatus.COMPLETED
-                job.current_step = "published"
+                job.expected_current_version_id = None
+                job.current_step = "publish"
                 job.progress = 100
                 job.owner_worker_id = None
                 job.lease_expires_at = None
                 job.next_retry_at = None
                 job.finished_at = now
                 job.updated_at = now
-                self._bump_revision(knowledge_base, now)
                 db.flush()
                 db.expire(document)
                 return PublicationResult(
-                    document=self._document_records(db, [document])[0],
+                    document=self._document_record(document),
                     version=self._version_record(version),
-                    previous_version=(
-                        self._version_record(previous) if previous else None
-                    ),
                     published=True,
                 )
         finally:
             db.close()
 
-    def _dead_letter_locked(
+    def _finish_failure(
         self,
         db: Session,
         *,
         job: IndexJob,
         version: DocumentVersion,
         document: Document,
-        knowledge_base: KnowledgeBase,
-        publication_fence: int,
+        status: IndexJobStatus,
         error_code: str,
         error_detail_redacted: str | None,
         now: datetime,
     ) -> IndexJobRecord:
-        if publication_fence != job.publication_fence:
+        """在持有任务锁且已确认归属后，只撤销本次上传，保留当前文件。"""
+        result = db.execute(
+            update(Document)
+            .where(
+                Document.id == document.id,
+                Document.pending_version_id == version.id,
+                Document.publication_fence == job.publication_fence,
+            )
+            .values(
+                pending_version_id=None,
+                status="ready" if document.current_version_id else "failed",
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
             raise AppError(
                 ErrorCode.CONFLICT,
-                "索引任务 publication fence 已失效",
+                "本次上传已被替换，不能改写文档状态",
                 status_code=409,
             )
-        if job.status == IndexJobStatus.DEAD_LETTER:
-            return self._job_record(job, document=document)
-        if job.status in {
-            IndexJobStatus.COMPLETED,
-            IndexJobStatus.FAILED,
-            IndexJobStatus.CANCELLED,
-        }:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                f"终态任务 {job.status} 不能改写为 dead_letter",
-                status_code=409,
-            )
-        job.status = IndexJobStatus.DEAD_LETTER
-        job.current_step = "dead_letter"
+        db.expire(document)
+        job.status = status
         job.error_code = error_code
         job.error_detail_redacted = error_detail_redacted
-        job.step_state_json = {
-            **(job.step_state_json or {}),
-            "last_error_code": error_code,
-        }
         job.owner_worker_id = None
         job.lease_expires_at = None
         job.next_retry_at = None
+        job.expected_current_version_id = None
         job.finished_at = now
         job.updated_at = now
-        active_candidate = (
-            document.pending_version_id == version.id
-            and document.publication_fence == publication_fence
-        )
-        if active_candidate:
-            version.status = DocumentVersionStatus.FAILED
-            version.error_code = error_code
-            version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = now
-            version.index_cleaned_at = None
-            version.cleanup_error_code = None
-            version.updated_at = now
-            result = db.execute(
-                update(Document)
-                .where(
-                    Document.id == document.id,
-                    Document.pending_version_id == version.id,
-                    Document.publication_fence == publication_fence,
-                )
-                .values(
-                    pending_version_id=None,
-                    status=("ready" if document.current_version_id else "failed"),
-                    updated_at=now,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            if result.rowcount != 1:
-                raise AppError(
-                    ErrorCode.CONFLICT,
-                    "dead-letter 清除 pending_version CAS 冲突",
-                    status_code=409,
-                    retryable=True,
-                )
-            db.expire(document)
-        elif version.status != DocumentVersionStatus.SUPERSEDED:
-            version.status = DocumentVersionStatus.FAILED
-            version.error_code = error_code
-            version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = now
-            version.index_cleaned_at = None
-            version.cleanup_error_code = None
-            version.updated_at = now
+        version.status = DocumentVersionStatus.FAILED
+        version.updated_at = now
         self._ensure_cleanup_job(
             db,
             version,
             next_retry_at=now,
             max_attempts=job.max_attempts,
         )
-        self._bump_revision(knowledge_base, now)
-        db.flush()
-        return self._job_record(job, document=document)
-
-    def _fail_locked(
-        self,
-        db: Session,
-        *,
-        job: IndexJob,
-        version: DocumentVersion,
-        document: Document,
-        knowledge_base: KnowledgeBase,
-        publication_fence: int,
-        error_code: str,
-        error_detail_redacted: str | None,
-        step_state_patch: Mapping | None = None,
-        execution: IndexJobExecution | None = None,
-        now: datetime | None = None,
-    ) -> IndexJobRecord:
-        if publication_fence != job.publication_fence:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "索引任务 fencing token 已失效",
-                status_code=409,
-            )
-        clock = _lease_clock(db, now)
-        if job.status == IndexJobStatus.FAILED and execution is None:
-            return self._job_record(job, document=document)
-        self._assert_index_execution(job, execution, now=clock)
-        if job.status in {
-            IndexJobStatus.COMPLETED,
-            IndexJobStatus.CANCELLED,
-            IndexJobStatus.DEAD_LETTER,
-        }:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                f"终态任务 {job.status} 不能改写为 failed",
-                status_code=409,
-            )
-        job.status = IndexJobStatus.FAILED
-        job.current_step = "failed"
-        job.error_code = error_code
-        job.error_detail_redacted = error_detail_redacted
-        job.step_state_json = {
-            **(job.step_state_json or {}),
-            **dict(step_state_patch or {}),
-        }
-        job.owner_worker_id = None
-        job.lease_expires_at = None
-        job.finished_at = clock
-        job.updated_at = clock
-        active_candidate = (
-            document.pending_version_id == version.id
-            and document.publication_fence == publication_fence
-        )
-        if active_candidate:
-            version.status = DocumentVersionStatus.FAILED
-            version.error_code = error_code
-            version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = clock
-            version.index_cleaned_at = None
-            version.cleanup_error_code = None
-            version.updated_at = clock
-            result = db.execute(
-                update(Document)
-                .where(
-                    Document.id == document.id,
-                    Document.pending_version_id == version.id,
-                    Document.publication_fence == publication_fence,
-                )
-                .values(
-                    pending_version_id=None,
-                    status=("ready" if document.current_version_id else "failed"),
-                    updated_at=clock,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            if result.rowcount != 1:
-                raise AppError(
-                    ErrorCode.CONFLICT,
-                    "失败状态 CAS 冲突",
-                    status_code=409,
-                    retryable=True,
-                )
-            db.expire(document)
-        elif version.status != DocumentVersionStatus.SUPERSEDED:
-            version.status = DocumentVersionStatus.FAILED
-            version.error_code = error_code
-            version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = clock
-            version.index_cleaned_at = None
-            version.cleanup_error_code = None
-            version.updated_at = clock
-        self._ensure_cleanup_job(
-            db,
-            version,
-            next_retry_at=clock,
-            max_attempts=job.max_attempts,
-        )
-        self._bump_revision(knowledge_base, clock)
         db.flush()
         return self._job_record(job, document=document)
 
@@ -1767,214 +1175,59 @@ class DocumentCatalog:
         publication_fence: int,
         error_code: str,
         error_detail_redacted: str | None = None,
-        execution: IndexJobExecution | None = None,
+        execution: IndexJobExecution,
     ) -> IndexJobRecord:
         code = _required_text(error_code, "error_code", 64)
         detail = str(error_detail_redacted or "")[:2000] or None
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                return self._fail_locked(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                    knowledge_base=knowledge_base,
-                    publication_fence=publication_fence,
-                    error_code=code,
-                    error_detail_redacted=detail,
-                    execution=execution,
-                )
-        finally:
-            db.close()
+        with self._session_factory() as db, db.begin():
+            job, version, document = self._job_graph(
+                db, job_id=job_id, tenant_id=None, lock=True
+            )
+            now = _database_now(db)
+            self._assert_index_execution(job, execution, now=now)
+            self._assert_candidate(
+                document, job, version, publication_fence=publication_fence
+            )
+            return self._finish_failure(
+                db,
+                job=job,
+                version=version,
+                document=document,
+                status=IndexJobStatus.FAILED,
+                error_code=code,
+                error_detail_redacted=detail,
+                now=now,
+            )
 
-    def update_job(
+    def record_progress(
         self,
         *,
         job_id: str,
         publication_fence: int,
-        status: str | IndexJobStatus | None = None,
-        current_step: str | None = None,
-        progress: int | None = None,
+        execution: IndexJobExecution,
+        current_step: str,
+        progress: int,
         step_state_patch: Mapping | None = None,
-        increment_attempts: bool = False,
-        execution: IndexJobExecution | None = None,
-    ) -> IndexJobRecord:
-        target_status = str(status) if status is not None else None
-        if target_status is not None and target_status not in _JOB_TRANSITIONS:
+    ) -> None:
+        if not 0 <= progress <= 100:
             raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "未知索引任务状态",
-                status_code=400,
+                ErrorCode.INVALID_REQUEST, "progress 必须位于 0-100", status_code=400
             )
-        if progress is not None and not 0 <= progress <= 100:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "progress 必须位于 0-100",
-                status_code=400,
+        step = _required_text(current_step, "current_step", 64)
+        with self._session_factory() as db, db.begin():
+            job, _, _, now = self._lock_owned_job(
+                db, job_id, execution, publication_fence=publication_fence
             )
-        step = (
-            _required_text(current_step, "current_step", 64)
-            if current_step is not None
-            else None
-        )
-        patch = dict(step_state_patch or {})
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
+            if job.status != IndexJobStatus.RUNNING or progress < job.progress:
+                raise AppError(
+                    ErrorCode.CONFLICT,
+                    "只有执行中的任务可以上报进度，且进度不能倒退",
+                    status_code=409,
                 )
-                if publication_fence != job.publication_fence:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "索引任务 fencing token 已失效",
-                        status_code=409,
-                    )
-                clock = _database_now(db)
-                self._assert_index_execution(job, execution, now=clock)
-                next_status = target_status or job.status
-                if next_status not in _JOB_TRANSITIONS.get(job.status, set()):
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        f"索引任务不能从 {job.status} 转换到 {next_status}",
-                        status_code=409,
-                    )
-                if next_status == IndexJobStatus.FAILED:
-                    code = _required_text(
-                        str(patch.pop("error_code", "INDEX_BUILD_FAILED")),
-                        "error_code",
-                        64,
-                    )
-                    detail = str(patch.pop("error_detail_redacted", ""))[:2000] or None
-                    return self._fail_locked(
-                        db,
-                        job=job,
-                        version=version,
-                        document=document,
-                        knowledge_base=knowledge_base,
-                        publication_fence=publication_fence,
-                        error_code=code,
-                        error_detail_redacted=detail,
-                        step_state_patch=patch,
-                        execution=execution,
-                        now=clock,
-                    )
-                if next_status == IndexJobStatus.COMPLETED and not (
-                    document.current_version_id == version.id
-                    and version.status == DocumentVersionStatus.READY
-                ):
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "只有已原子发布的版本才能完成任务",
-                        status_code=409,
-                    )
-                if next_status == IndexJobStatus.STAGED and (
-                    version.status != DocumentVersionStatus.STAGED
-                ):
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "必须先记录 exact manifest 才能进入 staged",
-                        status_code=409,
-                    )
-                if next_status != IndexJobStatus.COMPLETED:
-                    self._assert_candidate(
-                        document,
-                        job,
-                        version,
-                        publication_fence=publication_fence,
-                    )
-                if progress is not None and progress < job.progress:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "progress 不能倒退",
-                        status_code=409,
-                    )
-                now = clock
-                job.status = next_status
-                if step is not None:
-                    job.current_step = step
-                if progress is not None:
-                    job.progress = progress
-                if increment_attempts:
-                    job.attempts += 1
-                job.step_state_json = {**(job.step_state_json or {}), **patch}
-                job.updated_at = now
-                if next_status == IndexJobStatus.RUNNING:
-                    version.status = (
-                        DocumentVersionStatus.PARSING
-                        if job.current_step in {"parse", "parsing"}
-                        else DocumentVersionStatus.INDEXING
-                    )
-                    version.updated_at = now
-                elif next_status in {
-                    IndexJobStatus.CANCELLED,
-                    IndexJobStatus.DEAD_LETTER,
-                }:
-                    if next_status == IndexJobStatus.CANCELLED:
-                        self._supersede_version(
-                            db,
-                            version,
-                            now=now,
-                            cleanup_after=now,
-                            cancel_job=False,
-                        )
-                    else:
-                        version.status = DocumentVersionStatus.FAILED
-                        version.error_code = _required_text(
-                            str(patch.get("error_code", "INDEX_DEAD_LETTER")),
-                            "error_code",
-                            64,
-                        )
-                        version.error_detail_redacted = (
-                            str(patch.get("error_detail_redacted", ""))[:2000] or None
-                        )
-                        version.cleanup_after = now
-                        version.index_cleaned_at = None
-                        version.cleanup_error_code = None
-                        version.updated_at = now
-                    result = db.execute(
-                        update(Document)
-                        .where(
-                            Document.id == document.id,
-                            Document.pending_version_id == version.id,
-                            Document.publication_fence == publication_fence,
-                        )
-                        .values(
-                            pending_version_id=None,
-                            status=(
-                                "ready" if document.current_version_id else "failed"
-                            ),
-                            updated_at=now,
-                        )
-                        .execution_options(synchronize_session=False)
-                    )
-                    if result.rowcount != 1:
-                        raise AppError(
-                            ErrorCode.CONFLICT,
-                            "终态任务清除 pending_version CAS 冲突",
-                            status_code=409,
-                            retryable=True,
-                        )
-                    if next_status == IndexJobStatus.DEAD_LETTER:
-                        self._ensure_cleanup_job(
-                            db,
-                            version,
-                            next_retry_at=now,
-                            max_attempts=job.max_attempts,
-                        )
-                    job.finished_at = now
-                    job.owner_worker_id = None
-                    job.lease_expires_at = None
-                    db.expire(document)
-                self._bump_revision(knowledge_base, now)
-                db.flush()
-                return self._job_record(job, document=document)
-        finally:
-            db.close()
+            job.current_step = step
+            job.progress = progress
+            job.step_state_json = {**job.step_state_json, **(step_state_patch or {})}
+            job.updated_at = now
 
     def get_job(
         self,
@@ -1982,17 +1235,19 @@ class DocumentCatalog:
         job_id: str,
         tenant_id: str | None = None,
     ) -> IndexJobRecord:
-        db = self._session_factory()
-        try:
-            job, _version, document, _knowledge_base = self._job_graph(
-                db,
-                job_id=job_id,
-                tenant_id=tenant_id,
-                lock=False,
+        with self._session_factory() as db:
+            query = (
+                db.query(IndexJob, Document)
+                .join(Document, Document.id == IndexJob.document_id)
+                .filter(IndexJob.id == job_id)
             )
+            if tenant_id is not None:
+                query = query.filter(Document.tenant_id == tenant_id)
+            row = query.one_or_none()
+            if row is None:
+                raise AppError(ErrorCode.NOT_FOUND, "索引任务不存在", status_code=404)
+            job, document = row
             return self._job_record(job, document=document)
-        finally:
-            db.close()
 
     def list_jobs(
         self,
@@ -2011,11 +1266,7 @@ class DocumentCatalog:
         try:
             rows = (
                 db.query(IndexJob, Document)
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == IndexJob.document_version_id,
-                )
-                .join(Document, Document.id == DocumentVersion.document_id)
+                .join(Document, Document.id == IndexJob.document_id)
                 .filter(Document.tenant_id == tenant_id)
                 .order_by(IndexJob.created_at.desc(), IndexJob.id.asc())
                 .offset(offset)
@@ -2028,7 +1279,6 @@ class DocumentCatalog:
 
     def _version_build(
         self,
-        db: Session,
         *,
         job: IndexJob,
         version: DocumentVersion,
@@ -2036,7 +1286,7 @@ class DocumentCatalog:
     ) -> VersionBuild:
         return VersionBuild(
             job=self._job_record(job, document=document),
-            document=self._document_records(db, [document])[0],
+            document=self._document_record(document),
             version=self._version_record(version),
         )
 
@@ -2045,13 +1295,9 @@ class DocumentCatalog:
         *,
         worker_id: str,
         lease_seconds: int,
-        build_fingerprint: str | None = None,
         now: datetime | None = None,
     ) -> VersionBuild | None:
         worker = _required_text(worker_id, "worker_id", 128)
-        capability = (
-            _content_hash(build_fingerprint) if build_fingerprint is not None else None
-        )
         if lease_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -2062,25 +1308,7 @@ class DocumentCatalog:
         try:
             with db.begin():
                 clock = _lease_clock(db, now)
-                graph = (
-                    db.query(IndexJob, DocumentVersion, Document, KnowledgeBase)
-                    .join(
-                        DocumentVersion,
-                        DocumentVersion.id == IndexJob.document_version_id,
-                    )
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(
-                        KnowledgeBase,
-                        KnowledgeBase.id == Document.knowledge_base_id,
-                    )
-                )
-                if capability is not None:
-                    graph = graph.filter(
-                        or_(
-                            IndexJob.status == IndexJobStatus.STAGED,
-                            DocumentVersion.build_fingerprint == capability,
-                        )
-                    )
+                graph = self._index_jobs(db)
                 owned = (
                     graph.filter(
                         IndexJob.owner_worker_id == worker,
@@ -2095,58 +1323,18 @@ class DocumentCatalog:
                     .first()
                 )
                 if owned is not None:
-                    job, version, document, _knowledge_base = owned
+                    job, version, document = owned
                     job.heartbeat_at = clock
                     job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                     job.updated_at = clock
                     db.flush()
                     return self._version_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
                     )
 
-                ready = or_(
-                    and_(
-                        IndexJob.status == IndexJobStatus.PENDING,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RETRY_WAIT,
-                        IndexJob.next_retry_at.is_not(None),
-                        IndexJob.next_retry_at <= clock,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.STAGED,
-                        or_(
-                            IndexJob.next_retry_at.is_(None),
-                            IndexJob.next_retry_at <= clock,
-                        ),
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RUNNING,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                )
+                ready = _index_ready(clock)
                 priority = case(
                     (IndexJob.status == IndexJobStatus.STAGED, 0),
                     (IndexJob.status == IndexJobStatus.PENDING, 1),
@@ -2164,7 +1352,7 @@ class DocumentCatalog:
                     )
                     if row is None:
                         return None
-                    job, version, document, knowledge_base = row
+                    job, version, document = row
                     candidate_owned = (
                         document.deleted_at is None
                         and document.pending_version_id == version.id
@@ -2173,7 +1361,6 @@ class DocumentCatalog:
                     )
                     if not candidate_owned:
                         job.status = IndexJobStatus.CANCELLED
-                        job.current_step = "superseded"
                         job.owner_worker_id = None
                         job.lease_expires_at = None
                         job.finished_at = clock
@@ -2186,7 +1373,6 @@ class DocumentCatalog:
                                 db,
                                 version,
                                 now=clock,
-                                cleanup_after=clock,
                                 cancel_job=False,
                             )
                         db.flush()
@@ -2197,46 +1383,23 @@ class DocumentCatalog:
                         and job.next_retry_at is None
                     )
                     if job.attempts >= job.max_attempts and not staged_crash_recovery:
-                        self._dead_letter_locked(
+                        self._finish_failure(
                             db,
                             job=job,
                             version=version,
                             document=document,
-                            knowledge_base=knowledge_base,
-                            publication_fence=job.publication_fence,
+                            status=IndexJobStatus.DEAD_LETTER,
                             error_code="INDEX_ATTEMPTS_EXHAUSTED",
                             error_detail_redacted=None,
                             now=clock,
                         )
                         db.flush()
                         continue
-                    preserve_staged = job.status == IndexJobStatus.STAGED
-                    job.status = (
-                        IndexJobStatus.STAGED
-                        if preserve_staged
-                        else IndexJobStatus.RUNNING
-                    )
-                    job.owner_worker_id = worker
-                    job.execution_fence += 1
-                    job.attempts += 1
-                    job.started_at = job.started_at or clock
-                    job.heartbeat_at = clock
-                    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                    job.next_retry_at = None
-                    job.error_code = None
-                    job.error_detail_redacted = None
-                    job.updated_at = clock
-                    if not preserve_staged:
-                        version.status = (
-                            DocumentVersionStatus.PARSING
-                            if job.current_step
-                            in {"upload", "uploaded", "reserve", "parse", "parsing"}
-                            else DocumentVersionStatus.INDEXING
-                        )
-                        version.updated_at = clock
+                    if job.status != IndexJobStatus.STAGED:
+                        job.status = IndexJobStatus.RUNNING
+                    _start_attempt(job, worker, clock, lease_seconds)
                     db.flush()
                     return self._version_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
@@ -2244,35 +1407,46 @@ class DocumentCatalog:
         finally:
             db.close()
 
-    def assert_index_lease(
+    def _lock_owned_job(
         self,
-        *,
+        db: Session,
         job_id: str,
         execution: IndexJobExecution,
+        *,
+        publication_fence: int | None = None,
         now: datetime | None = None,
-    ) -> VersionBuild:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, _knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                clock = _lease_clock(db, now)
-                self._assert_index_execution(job, execution, now=clock)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=job.publication_fence,
-                )
-                return self._version_build(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                )
-        finally:
-            db.close()
+    ) -> tuple[IndexJob, DocumentVersion, Document, datetime]:
+        # 进度和续租只用这一行，随查询一起取得数据库时间。
+        row = (
+            self._index_jobs(db)
+            .add_columns(func.current_timestamp())
+            .filter(IndexJob.id == job_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if row is None:
+            raise AppError(ErrorCode.NOT_FOUND, "索引任务不存在", status_code=404)
+        job, version, document, db_time = row
+        clock = _utc_naive(now or db_time)
+        self._assert_index_execution(job, execution, now=clock)
+        self._assert_candidate(
+            document,
+            job,
+            version,
+            publication_fence=job.publication_fence
+            if publication_fence is None
+            else publication_fence,
+        )
+        return job, version, document, clock
+
+    @contextmanager
+    def index_write(
+        self, *, job_id: str, execution: IndexJobExecution
+    ) -> Iterator[None]:
+        """持有行锁直到本次写入返回，避免替换或清理抢在写入之前完成。"""
+        with self._session_factory() as db:
+            self._lock_owned_job(db, job_id, execution)
+            yield
 
     def heartbeat_index_job(
         self,
@@ -2288,27 +1462,15 @@ class DocumentCatalog:
                 "lease_seconds 必须大于 0",
                 status_code=400,
             )
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, _knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                clock = _lease_clock(db, now)
-                self._assert_index_execution(job, execution, now=clock)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=job.publication_fence,
-                )
-                job.heartbeat_at = clock
-                job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                job.updated_at = clock
-                db.flush()
-                return self._job_record(job, document=document)
-        finally:
-            db.close()
+        with self._session_factory() as db, db.begin():
+            job, _, document, clock = self._lock_owned_job(
+                db, job_id, execution, now=now
+            )
+            job.heartbeat_at = clock
+            job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
+            job.updated_at = clock
+            db.flush()
+            return self._job_record(job, document=document)
 
     def schedule_index_retry(
         self,
@@ -2332,7 +1494,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
+                job, version, document = self._job_graph(
                     db, job_id=job_id, tenant_id=None, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -2344,13 +1506,12 @@ class DocumentCatalog:
                     publication_fence=job.publication_fence,
                 )
                 if job.attempts >= job.max_attempts:
-                    return self._dead_letter_locked(
+                    return self._finish_failure(
                         db,
                         job=job,
                         version=version,
                         document=document,
-                        knowledge_base=knowledge_base,
-                        publication_fence=job.publication_fence,
+                        status=IndexJobStatus.DEAD_LETTER,
                         error_code=code,
                         error_detail_redacted=detail,
                         now=clock,
@@ -2359,53 +1520,15 @@ class DocumentCatalog:
                 job.status = (
                     IndexJobStatus.STAGED if staged else IndexJobStatus.RETRY_WAIT
                 )
-                job.current_step = "publish" if staged else job.current_step
                 job.next_retry_at = clock + timedelta(seconds=delay)
                 job.error_code = code
                 job.error_detail_redacted = detail
-                job.step_state_json = {
-                    **(job.step_state_json or {}),
-                    "last_error_code": code,
-                    "retry_scheduled_at": job.next_retry_at.isoformat(),
-                }
                 job.owner_worker_id = None
                 job.lease_expires_at = None
                 job.heartbeat_at = clock
                 job.updated_at = clock
                 db.flush()
                 return self._job_record(job, document=document)
-        finally:
-            db.close()
-
-    def dead_letter_index_job(
-        self,
-        *,
-        job_id: str,
-        execution: IndexJobExecution,
-        error_code: str,
-        error_detail_redacted: str | None = None,
-    ) -> IndexJobRecord:
-        code = _required_text(error_code, "error_code", 64)
-        detail = str(error_detail_redacted or "")[:2000] or None
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document, knowledge_base = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                clock = _database_now(db)
-                self._assert_index_execution(job, execution, now=clock)
-                return self._dead_letter_locked(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                    knowledge_base=knowledge_base,
-                    publication_fence=job.publication_fence,
-                    error_code=code,
-                    error_detail_redacted=detail,
-                    now=clock,
-                )
         finally:
             db.close()
 
@@ -2417,17 +1540,13 @@ class DocumentCatalog:
     ) -> VersionBuild:
         db = self._session_factory()
         try:
-            job, version, document, _knowledge_base = self._job_graph(
+            job, version, document = self._job_graph(
                 db,
                 job_id=job_id,
                 tenant_id=tenant_id,
                 lock=False,
             )
-            return VersionBuild(
-                job=self._job_record(job, document=document),
-                document=self._document_records(db, [document])[0],
-                version=self._version_record(version),
-            )
+            return self._version_build(job=job, document=document, version=version)
         finally:
             db.close()
 
@@ -2454,47 +1573,16 @@ class DocumentCatalog:
             if not include_deleted:
                 query = query.filter(Document.deleted_at.is_(None))
             rows = (
-                query.order_by(Document.updated_at.desc(), Document.id.asc())
+                query.options(
+                    joinedload(Document.current_version),
+                    joinedload(Document.pending_version),
+                )
+                .order_by(Document.updated_at.desc(), Document.id.asc())
                 .offset(offset)
                 .limit(limit)
                 .all()
             )
-            return self._document_records(db, rows)
-        finally:
-            db.close()
-
-    def get_current(
-        self,
-        *,
-        tenant_id: str,
-        canonical_name: str,
-        knowledge_base_id: str | None = None,
-    ) -> DocumentRecord | None:
-        db = self._session_factory()
-        try:
-            document = self._document(
-                db,
-                tenant_id=tenant_id,
-                canonical_name=canonical_name,
-                knowledge_base_id=knowledge_base_id,
-            )
-            if (
-                not document
-                or document.deleted_at is not None
-                or not document.current_version_id
-            ):
-                return None
-            record = self._document_records(db, [document])[0]
-            if (
-                not record.current_version
-                or record.current_version.status != DocumentVersionStatus.READY
-            ):
-                raise AppError(
-                    ErrorCode.CONFLICT,
-                    "current_version 尚未处于 ready 状态",
-                    status_code=409,
-                )
-            return record
+            return [self._document_record(row) for row in rows]
         finally:
             db.close()
 
@@ -2504,211 +1592,96 @@ class DocumentCatalog:
         tenant_id: str,
         canonical_name: str,
         knowledge_base_id: str | None = None,
-        retirement_job_id: str | None = None,
     ) -> RetirementResult:
         name = _required_text(canonical_name, "canonical_name", 255)
-        db = self._session_factory()
-        try:
-            with db.begin():
-                document = self._document(
-                    db,
-                    tenant_id=tenant_id,
-                    canonical_name=name,
-                    knowledge_base_id=knowledge_base_id,
-                    lock=True,
-                )
-                if not document:
-                    return RetirementResult(
-                        document_id=None,
-                        tenant_id=tenant_id,
-                        knowledge_base_id=knowledge_base_id,
-                        canonical_name=name,
-                        found=False,
-                        already_deleted=False,
-                        cleanup_versions=(),
-                    )
-                current = self._version_by_pointer(
-                    db, document, document.current_version_id
-                )
-                pending = self._version_by_pointer(
-                    db, document, document.pending_version_id
-                )
-                if document.deleted_at is not None:
-                    now = _database_now(db)
-                    cleanup_after = now
-                    cleanup_rows = (
-                        db.query(DocumentVersion)
-                        .filter(
-                            DocumentVersion.document_id == document.id,
-                            DocumentVersion.status.in_(
-                                {
-                                    DocumentVersionStatus.FAILED,
-                                    DocumentVersionStatus.SUPERSEDED,
-                                }
-                            ),
-                            DocumentVersion.index_cleaned_at.is_(None),
-                        )
-                        .order_by(DocumentVersion.version_number.asc())
-                        .all()
-                    )
-                    for cleanup_version in cleanup_rows:
-                        cleanup_job = (
-                            db.query(DocumentCleanupJob)
-                            .filter(
-                                DocumentCleanupJob.document_version_id
-                                == cleanup_version.id
-                            )
-                            .with_for_update()
-                            .first()
-                        )
-                        if cleanup_job is None:
-                            self._ensure_cleanup_job(
-                                db,
-                                cleanup_version,
-                                next_retry_at=cleanup_after,
-                            )
-                        elif cleanup_job.status == CleanupJobStatus.PENDING and (
-                            cleanup_job.next_retry_at is None
-                            or cleanup_after < cleanup_job.next_retry_at
-                        ):
-                            cleanup_job.next_retry_at = cleanup_after
-                            cleanup_job.updated_at = now
-                        if (
-                            cleanup_job is None
-                            or cleanup_job.status == CleanupJobStatus.PENDING
-                        ) and (
-                            cleanup_version.cleanup_after is None
-                            or cleanup_after < cleanup_version.cleanup_after
-                        ):
-                            cleanup_version.cleanup_after = cleanup_after
-                            cleanup_version.updated_at = now
-                    operation_id = self._upsert_retirement_job(
-                        db,
-                        retirement_job_id=retirement_job_id,
-                        document=document,
-                        cleanup_versions=cleanup_rows,
-                        publication_fence=document.publication_fence,
-                        now=now,
-                    )
-                    return RetirementResult(
+        with self._session_factory() as db, db.begin():
+            document = self._document(
+                db,
+                tenant_id=tenant_id,
+                canonical_name=name,
+                knowledge_base_id=knowledge_base_id,
+                lock=True,
+            )
+            if not document:
+                raise AppError(ErrorCode.NOT_FOUND, "文档不存在", status_code=404)
+            now = _database_now(db)
+            if document.deleted_at is None:
+                cleanup_ids = self._withdraw_document(db, document, now)
+            else:
+                # 重复删除只跟踪同一次撤销尚未完成的任务，不重新排队。
+                cleanup_ids = (
+                    db.query(DocumentRetirementJob.cleanup_version_ids_json)
+                    .filter_by(
                         document_id=document.id,
-                        tenant_id=document.tenant_id,
-                        knowledge_base_id=document.knowledge_base_id,
-                        canonical_name=name,
-                        found=True,
-                        already_deleted=True,
-                        cleanup_versions=tuple(
-                            self._version_record(row) for row in cleanup_rows
-                        ),
-                        retirement_job_id=operation_id,
+                        publication_fence=document.publication_fence,
                     )
-                knowledge_base = self._knowledge_base(
-                    db,
-                    tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
-                    lock=True,
+                    .limit(1)
+                    .one()[0]
                 )
-                now = _database_now(db)
-                cleanup_after = now
-                if current:
-                    self._supersede_version(
-                        db,
-                        current,
-                        now=now,
-                        cleanup_after=cleanup_after,
-                        cancel_job=False,
-                    )
-                if pending and (not current or pending.id != current.id):
-                    self._supersede_version(
-                        db,
-                        pending,
-                        now=now,
-                        cleanup_after=cleanup_after,
-                        cancel_job=True,
-                    )
-                old_current_id = document.current_version_id
-                old_pending_id = document.pending_version_id
-                old_fence = document.publication_fence
-                current_predicate = (
-                    Document.current_version_id.is_(None)
-                    if old_current_id is None
-                    else Document.current_version_id == old_current_id
-                )
-                pending_predicate = (
-                    Document.pending_version_id.is_(None)
-                    if old_pending_id is None
-                    else Document.pending_version_id == old_pending_id
-                )
-                result = db.execute(
-                    update(Document)
-                    .where(
-                        Document.id == document.id,
-                        Document.publication_fence == old_fence,
-                        current_predicate,
-                        pending_predicate,
-                    )
-                    .values(
-                        current_version_id=None,
-                        pending_version_id=None,
-                        publication_fence=old_fence + 1,
-                        status="deleted",
-                        deleted_at=now,
-                        updated_at=now,
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                if result.rowcount != 1:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "文档删除 CAS 冲突",
-                        status_code=409,
-                        retryable=True,
-                    )
-                self._bump_revision(knowledge_base, now)
-                cleanup_rows = tuple(
-                    {row.id: row for row in (current, pending) if row}.values()
-                )
-                operation_id = self._upsert_retirement_job(
-                    db,
-                    retirement_job_id=retirement_job_id,
-                    document=document,
-                    cleanup_versions=cleanup_rows,
-                    publication_fence=old_fence + 1,
-                    now=now,
-                )
-                db.flush()
-                return RetirementResult(
+            job_id = _new_id("retire")
+            db.add(
+                DocumentRetirementJob(
+                    id=job_id,
                     document_id=document.id,
                     tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
                     canonical_name=name,
-                    found=True,
-                    already_deleted=False,
-                    cleanup_versions=tuple(
-                        self._version_record(row) for row in cleanup_rows
-                    ),
-                    retirement_job_id=operation_id,
+                    publication_fence=document.publication_fence,
+                    cleanup_version_ids_json=cleanup_ids,
+                    created_at=now,
+                    updated_at=now,
                 )
-        finally:
-            db.close()
+            )
+            return RetirementResult(job_id, tuple(cleanup_ids))
+
+    def _withdraw_document(
+        self, db: Session, document: Document, now: datetime
+    ) -> list[str]:
+        self._knowledge_base(
+            db,
+            tenant_id=document.tenant_id,
+            knowledge_base_id=document.knowledge_base_id,
+            lock=True,
+        )
+        self._discard_failure_report(db, document.id)
+        ids = []
+        for version_id in (document.current_version_id, document.pending_version_id):
+            version = self._version_by_pointer(db, document, version_id)
+            if version:
+                self._supersede_version(
+                    db,
+                    version,
+                    now=now,
+                    cancel_job=version.id == document.pending_version_id,
+                )
+                ids.append(version.id)
+
+        # 目录行在事务开始时已加锁。撤销可见范围和提交清理必须一起生效。
+        document.current_version_id = None
+        document.pending_version_id = None
+        document.publication_fence += 1
+        document.status = "deleted"
+        document.deleted_at = now
+        document.updated_at = now
+        return ids
 
     @staticmethod
-    def _cleanup_graph(
+    def _cleanup_jobs(
         db: Session,
-        *,
-        job_id: str,
-        lock: bool,
-    ) -> tuple[DocumentCleanupJob, DocumentVersion, Document, KnowledgeBase]:
-        query = (
-            db.query(DocumentCleanupJob, DocumentVersion, Document, KnowledgeBase)
+    ) -> RowReturningQuery[tuple[DocumentCleanupJob, DocumentVersion, Document]]:
+        return (
+            db.query(DocumentCleanupJob, DocumentVersion, Document)
             .join(
                 DocumentVersion,
                 DocumentVersion.id == DocumentCleanupJob.document_version_id,
             )
             .join(Document, Document.id == DocumentVersion.document_id)
-            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(DocumentCleanupJob.id == job_id)
         )
+
+    @classmethod
+    def _cleanup_graph(
+        cls, db: Session, *, job_id: str, lock: bool
+    ) -> tuple[DocumentCleanupJob, DocumentVersion, Document]:
+        query = cls._cleanup_jobs(db).filter(DocumentCleanupJob.id == job_id)
         if lock:
             query = query.with_for_update()
         row = query.first()
@@ -2718,7 +1691,6 @@ class DocumentCatalog:
 
     def _cleanup_build(
         self,
-        db: Session,
         *,
         job: DocumentCleanupJob,
         version: DocumentVersion,
@@ -2726,7 +1698,7 @@ class DocumentCatalog:
     ) -> CleanupBuild:
         return CleanupBuild(
             job=self._cleanup_job_record(job),
-            document=self._document_records(db, [document])[0],
+            document=self._document_record(document),
             version=self._version_record(version),
         )
 
@@ -2748,23 +1720,7 @@ class DocumentCatalog:
         try:
             with db.begin():
                 clock = _lease_clock(db, now)
-                graph = (
-                    db.query(
-                        DocumentCleanupJob,
-                        DocumentVersion,
-                        Document,
-                        KnowledgeBase,
-                    )
-                    .join(
-                        DocumentVersion,
-                        DocumentVersion.id == DocumentCleanupJob.document_version_id,
-                    )
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(
-                        KnowledgeBase,
-                        KnowledgeBase.id == Document.knowledge_base_id,
-                    )
-                )
+                graph = self._cleanup_jobs(db)
                 owned = (
                     graph.filter(
                         DocumentCleanupJob.owner_worker_id == worker,
@@ -2780,41 +1736,17 @@ class DocumentCatalog:
                     .first()
                 )
                 if owned is not None:
-                    job, version, document, _knowledge_base = owned
+                    job, version, document = owned
                     job.heartbeat_at = clock
                     job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                     job.updated_at = clock
                     db.flush()
                     return self._cleanup_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
                     )
-                ready = or_(
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.PENDING,
-                        or_(
-                            DocumentCleanupJob.next_retry_at.is_(None),
-                            DocumentCleanupJob.next_retry_at <= clock,
-                        ),
-                        DocumentCleanupJob.owner_worker_id.is_(None),
-                    ),
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT,
-                        DocumentCleanupJob.next_retry_at.is_not(None),
-                        DocumentCleanupJob.next_retry_at <= clock,
-                        DocumentCleanupJob.owner_worker_id.is_(None),
-                    ),
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.RUNNING,
-                        or_(
-                            DocumentCleanupJob.owner_worker_id.is_(None),
-                            DocumentCleanupJob.lease_expires_at.is_(None),
-                            DocumentCleanupJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                )
+                ready = _cleanup_ready(clock)
                 priority = case(
                     (DocumentCleanupJob.status == CleanupJobStatus.PENDING, 0),
                     (DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT, 1),
@@ -2822,12 +1754,7 @@ class DocumentCatalog:
                 )
                 while True:
                     row = (
-                        graph.filter(
-                            ready,
-                            DocumentVersion.cleanup_after.is_not(None),
-                            DocumentVersion.cleanup_after <= clock,
-                            DocumentVersion.index_cleaned_at.is_(None),
-                        )
+                        graph.filter(ready)
                         .order_by(
                             priority.asc(),
                             DocumentCleanupJob.next_retry_at.asc(),
@@ -2839,7 +1766,7 @@ class DocumentCatalog:
                     )
                     if row is None:
                         return None
-                    job, version, document, _knowledge_base = row
+                    job, version, document = row
                     safe_scope = (
                         version.status
                         in {
@@ -2850,42 +1777,20 @@ class DocumentCatalog:
                         and document.pending_version_id != version.id
                     )
                     if not safe_scope or job.attempts >= job.max_attempts:
-                        failed_step = job.current_step
-                        job.status = CleanupJobStatus.DEAD_LETTER
-                        job.current_step = "dead_letter"
-                        job.error_code = (
-                            "CLEANUP_SCOPE_REACTIVATED"
+                        self._dead_letter_cleanup_locked(
+                            job=job,
+                            error_code="CLEANUP_SCOPE_REACTIVATED"
                             if not safe_scope
-                            else "CLEANUP_ATTEMPTS_EXHAUSTED"
+                            else "CLEANUP_ATTEMPTS_EXHAUSTED",
+                            error_detail_redacted=job.error_detail_redacted,
+                            now=clock,
                         )
-                        job.owner_worker_id = None
-                        job.lease_expires_at = None
-                        job.next_retry_at = None
-                        job.step_state_json = {
-                            **(job.step_state_json or {}),
-                            "failed_step": failed_step,
-                            "last_error_code": job.error_code,
-                        }
-                        job.finished_at = clock
-                        job.updated_at = clock
-                        version.cleanup_error_code = job.error_code
-                        version.updated_at = clock
                         db.flush()
                         continue
                     job.status = CleanupJobStatus.RUNNING
-                    job.owner_worker_id = worker
-                    job.execution_fence += 1
-                    job.attempts += 1
-                    job.started_at = job.started_at or clock
-                    job.heartbeat_at = clock
-                    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                    job.next_retry_at = None
-                    job.error_code = None
-                    job.error_detail_redacted = None
-                    job.updated_at = clock
+                    _start_attempt(job, worker, clock, lease_seconds)
                     db.flush()
                     return self._cleanup_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
@@ -2900,7 +1805,7 @@ class DocumentCatalog:
         execution: CleanupJobExecution,
         lease_seconds: int,
         now: datetime | None = None,
-    ) -> CleanupJobRecord:
+    ) -> None:
         if lease_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -2910,7 +1815,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, _version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -2918,8 +1823,6 @@ class DocumentCatalog:
                 job.heartbeat_at = clock
                 job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
                 job.updated_at = clock
-                db.flush()
-                return self._cleanup_job_record(job)
         finally:
             db.close()
 
@@ -2930,12 +1833,12 @@ class DocumentCatalog:
         execution: CleanupJobExecution,
         current_step: str,
         step_state_patch: Mapping | None = None,
-    ) -> CleanupJobRecord:
+    ) -> None:
         step = _required_text(current_step, "current_step", 64)
         db = self._session_factory()
         try:
             with db.begin():
-                job, _version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
@@ -2946,8 +1849,6 @@ class DocumentCatalog:
                     **dict(step_state_patch or {}),
                 }
                 job.updated_at = clock
-                db.flush()
-                return self._cleanup_job_record(job)
         finally:
             db.close()
 
@@ -2955,7 +1856,6 @@ class DocumentCatalog:
         self,
         *,
         job: DocumentCleanupJob,
-        version: DocumentVersion,
         error_code: str,
         error_detail_redacted: str | None,
         now: datetime,
@@ -2975,8 +1875,6 @@ class DocumentCatalog:
         }
         job.finished_at = now
         job.updated_at = now
-        version.cleanup_error_code = error_code
-        version.updated_at = now
         return self._cleanup_job_record(job)
 
     def schedule_cleanup_retry(
@@ -3001,7 +1899,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _lease_clock(db, now)
@@ -3009,7 +1907,6 @@ class DocumentCatalog:
                 if job.attempts >= job.max_attempts:
                     record = self._dead_letter_cleanup_locked(
                         job=job,
-                        version=version,
                         error_code=code,
                         error_detail_redacted=detail,
                         now=clock,
@@ -3029,8 +1926,6 @@ class DocumentCatalog:
                     "retry_scheduled_at": job.next_retry_at.isoformat(),
                 }
                 job.updated_at = clock
-                version.cleanup_error_code = code
-                version.updated_at = clock
                 db.flush()
                 return self._cleanup_job_record(job)
         finally:
@@ -3049,14 +1944,13 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, _document, _knowledge_base = self._cleanup_graph(
+                job, _version, _document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
                 self._assert_cleanup_execution(job, execution, now=clock)
                 record = self._dead_letter_cleanup_locked(
                     job=job,
-                    version=version,
                     error_code=code,
                     error_detail_redacted=detail,
                     now=clock,
@@ -3066,16 +1960,45 @@ class DocumentCatalog:
         finally:
             db.close()
 
+    @staticmethod
+    def _release_artifacts(
+        db: Session, document: Document, version: DocumentVersion, now: datetime
+    ) -> None:
+        # 删除请求可以跨多个临时构建。只保存待清理的 ID 和已完成数。
+        operations = (
+            db.query(DocumentRetirementJob)
+            .filter(DocumentRetirementJob.document_id == document.id)
+            .with_for_update()
+            .all()
+        )
+        for operation in operations:
+            if version.id in operation.cleanup_version_ids_json:
+                operation.cleanup_version_ids_json = [
+                    value
+                    for value in operation.cleanup_version_ids_json
+                    if value != version.id
+                ]
+                operation.cleanup_completed += 1
+                operation.updated_at = now
+
+        # 只将最后一次失败的进度留给上传面板。新上传或显式删除会释放这条记录。
+        if version.status == DocumentVersionStatus.FAILED:
+            db.query(IndexJob).filter(
+                IndexJob.document_version_id == version.id,
+                IndexJob.publication_fence == document.publication_fence,
+            ).update({IndexJob.document_version_id: None}, synchronize_session=False)
+        db.delete(version)
+
     def complete_cleanup_job(
         self,
         *,
         job_id: str,
         execution: CleanupJobExecution,
-    ) -> CleanupBuild:
+    ) -> None:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, knowledge_base = self._cleanup_graph(
+                job, version, document = self._cleanup_graph(
                     db, job_id=job_id, lock=True
                 )
                 clock = _database_now(db)
@@ -3094,41 +2017,7 @@ class DocumentCatalog:
                         "当前或候选版本不能确认物理清理完成",
                         status_code=409,
                     )
-                version.index_cleaned_at = clock
-                version.cleanup_error_code = None
-                version.updated_at = clock
-                job.status = CleanupJobStatus.COMPLETED
-                job.current_step = "completed"
-                job.owner_worker_id = None
-                job.lease_expires_at = None
-                job.next_retry_at = None
-                job.error_code = None
-                job.error_detail_redacted = None
-                job.finished_at = clock
-                job.updated_at = clock
-                self._bump_revision(knowledge_base, clock)
-                db.flush()
-                return self._cleanup_build(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                )
-        finally:
-            db.close()
-
-    def get_cleanup_job(self, *, job_id: str) -> CleanupBuild:
-        db = self._session_factory()
-        try:
-            job, version, document, _knowledge_base = self._cleanup_graph(
-                db, job_id=job_id, lock=False
-            )
-            return self._cleanup_build(
-                db,
-                job=job,
-                version=version,
-                document=document,
-            )
+                self._release_artifacts(db, document, version, clock)
         finally:
             db.close()
 
@@ -3148,7 +2037,7 @@ class DocumentCatalog:
         db = self._session_factory()
         try:
             with db.begin():
-                job, version, document, _knowledge_base = self._cleanup_graph(
+                job, version, document = self._cleanup_graph(
                     db,
                     job_id=job_id,
                     lock=True,
@@ -3166,7 +2055,6 @@ class DocumentCatalog:
                         DocumentVersionStatus.FAILED,
                         DocumentVersionStatus.SUPERSEDED,
                     }
-                    or version.index_cleaned_at is not None
                     or document.current_version_id == version.id
                     or document.pending_version_id == version.id
                 ):
@@ -3195,47 +2083,12 @@ class DocumentCatalog:
                 job.started_at = None
                 job.finished_at = None
                 job.updated_at = clock
-                version.cleanup_error_code = None
-                version.updated_at = clock
                 db.flush()
                 return self._cleanup_build(
-                    db,
                     job=job,
                     version=version,
                     document=document,
                 )
-        finally:
-            db.close()
-
-    def list_cleanup_jobs_for_document(
-        self,
-        *,
-        document_id: str,
-        tenant_id: str | None = None,
-    ) -> list[CleanupBuild]:
-        db = self._session_factory()
-        try:
-            rows = (
-                db.query(DocumentCleanupJob, DocumentVersion, Document)
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == DocumentCleanupJob.document_version_id,
-                )
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .filter(Document.id == document_id)
-            )
-            if tenant_id is not None:
-                rows = rows.filter(Document.tenant_id == tenant_id)
-            rows = rows.order_by(DocumentCleanupJob.created_at.asc()).all()
-            return [
-                self._cleanup_build(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                )
-                for job, version, document in rows
-            ]
         finally:
             db.close()
 
@@ -3285,58 +2138,11 @@ class DocumentCatalog:
             )
             return [
                 self._cleanup_build(
-                    db,
                     job=job,
                     version=version,
                     document=document,
                 )
                 for job, version, document in rows
-            ]
-        finally:
-            db.close()
-
-    def list_cleanup_jobs_for_versions(
-        self,
-        *,
-        document_version_ids: Iterable[str],
-        tenant_id: str,
-    ) -> list[CleanupBuild]:
-        version_ids = tuple(
-            dict.fromkeys(
-                _required_text(value, "document_version_id", 64)
-                for value in document_version_ids
-            )
-        )
-        if not version_ids:
-            return []
-        db = self._session_factory()
-        try:
-            rows = (
-                db.query(DocumentCleanupJob, DocumentVersion, Document)
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == DocumentCleanupJob.document_version_id,
-                )
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .filter(
-                    DocumentVersion.id.in_(version_ids),
-                    Document.tenant_id == tenant_id,
-                )
-                .order_by(DocumentCleanupJob.created_at.asc())
-                .all()
-            )
-            by_version = {
-                version.id: (job, version, document) for job, version, document in rows
-            }
-            return [
-                self._cleanup_build(
-                    db,
-                    job=by_version[version_id][0],
-                    version=by_version[version_id][1],
-                    document=by_version[version_id][2],
-                )
-                for version_id in version_ids
-                if version_id in by_version
             ]
         finally:
             db.close()
@@ -3347,30 +2153,16 @@ class DocumentCatalog:
         job_id: str,
         tenant_id: str,
     ) -> RetirementJobRecord:
-        db = self._session_factory()
-        try:
-            row = (
-                db.query(DocumentRetirementJob)
-                .filter(
-                    DocumentRetirementJob.id == job_id,
-                    DocumentRetirementJob.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if row is None:
-                raise AppError(
-                    ErrorCode.NOT_FOUND,
-                    "文档删除任务不存在",
-                    status_code=404,
-                )
-            return self._retirement_job_record(row)
-        finally:
-            db.close()
+        rows = self.list_retirement_jobs(tenant_id=tenant_id, job_id=job_id, limit=1)
+        if not rows:
+            raise AppError(ErrorCode.NOT_FOUND, "文档删除任务不存在", status_code=404)
+        return rows[0]
 
     def list_retirement_jobs(
         self,
         *,
         tenant_id: str,
+        job_id: str | None = None,
         limit: int = 100,
     ) -> list[RetirementJobRecord]:
         if limit < 1 or limit > 1000:
@@ -3379,54 +2171,42 @@ class DocumentCatalog:
                 "limit 必须位于 1-1000",
                 status_code=400,
             )
-        db = self._session_factory()
-        try:
+        with self._session_factory() as db:
+            query = db.query(DocumentRetirementJob).filter(
+                DocumentRetirementJob.tenant_id == tenant_id
+            )
+            if job_id is not None:
+                query = query.filter(DocumentRetirementJob.id == job_id)
+            # 两次读取之间不能让清理进程提交删除进度。
             rows = (
-                db.query(DocumentRetirementJob)
-                .filter(DocumentRetirementJob.tenant_id == tenant_id)
-                .order_by(
+                query.order_by(
                     DocumentRetirementJob.created_at.desc(),
                     DocumentRetirementJob.id.asc(),
                 )
                 .limit(limit)
+                .with_for_update(read=True)
                 .all()
             )
-            return [self._retirement_job_record(row) for row in rows]
-        finally:
-            db.close()
-
-    def record_retirement_error(
-        self,
-        *,
-        job_id: str,
-        tenant_id: str,
-        error_code: str,
-    ) -> RetirementJobRecord:
-        code = _required_text(error_code, "error_code", 64)
-        db = self._session_factory()
-        try:
-            with db.begin():
-                row = (
-                    db.query(DocumentRetirementJob)
+            ids = {value for row in rows for value in row.cleanup_version_ids_json}
+            jobs = {}
+            if ids:
+                jobs = {
+                    (document_id, job.document_version_id): self._cleanup_job_record(
+                        job
+                    )
+                    for document_id, job in db.query(
+                        DocumentVersion.document_id, DocumentCleanupJob
+                    )
+                    .join(
+                        DocumentVersion,
+                        DocumentVersion.id == DocumentCleanupJob.document_version_id,
+                    )
+                    .join(Document, Document.id == DocumentVersion.document_id)
                     .filter(
-                        DocumentRetirementJob.id == job_id,
-                        DocumentRetirementJob.tenant_id == tenant_id,
+                        Document.tenant_id == tenant_id, DocumentVersion.id.in_(ids)
                     )
-                    .with_for_update()
-                    .first()
-                )
-                if row is None:
-                    raise AppError(
-                        ErrorCode.NOT_FOUND,
-                        "文档删除任务不存在",
-                        status_code=404,
-                    )
-                row.error_code = code
-                row.updated_at = _database_now(db)
-                db.flush()
-                return self._retirement_job_record(row)
-        finally:
-            db.close()
+                }
+            return [self._retirement_job_record(row, jobs) for row in rows]
 
     def record_worker_heartbeat(
         self,
@@ -3489,15 +2269,9 @@ class DocumentCatalog:
         *,
         worker_kind: str = "indexing",
         stale_after_seconds: int = 45,
-        expected_build_fingerprint: str | None = None,
         now: datetime | None = None,
     ) -> WorkerReadiness:
         kind = _required_text(worker_kind, "worker_kind", 64)
-        expected_capability = (
-            _content_hash(expected_build_fingerprint)
-            if expected_build_fingerprint is not None
-            else None
-        )
         if stale_after_seconds < 1:
             raise AppError(
                 ErrorCode.INVALID_REQUEST,
@@ -3508,26 +2282,17 @@ class DocumentCatalog:
         try:
             clock = _lease_clock(db, now)
             cutoff = clock - timedelta(seconds=stale_after_seconds)
-            fresh_candidates = (
-                db.query(WorkerHeartbeat)
+            fresh, latest = (
+                db.query(
+                    func.count(WorkerHeartbeat.worker_id),
+                    func.max(WorkerHeartbeat.heartbeat_at),
+                )
                 .filter(
                     WorkerHeartbeat.worker_kind == kind,
                     WorkerHeartbeat.status == WorkerStatus.RUNNING,
                     WorkerHeartbeat.heartbeat_at >= cutoff,
                 )
-                .all()
-            )
-            fresh = [
-                row
-                for row in fresh_candidates
-                if expected_capability is None
-                or (row.metadata_json or {}).get("build_fingerprint")
-                == expected_capability
-            ]
-            incompatible_fresh_workers = len(fresh_candidates) - len(fresh)
-            latest = max(
-                (row.heartbeat_at for row in fresh),
-                default=None,
+                .one()
             )
             queue_counts: dict[str, int] = {}
             for status_value, count in db.query(
@@ -3539,61 +2304,11 @@ class DocumentCatalog:
                 func.count(DocumentCleanupJob.id),
             ).group_by(DocumentCleanupJob.status):
                 queue_counts[f"cleanup_{status_value}"] = int(count)
-            index_oldest_query = (
+            index_oldest = (
                 db.query(func.min(IndexJob.created_at))
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == IndexJob.document_version_id,
-                )
-                .filter(
-                    or_(
-                        and_(
-                            IndexJob.status == IndexJobStatus.PENDING,
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.RETRY_WAIT,
-                            IndexJob.next_retry_at <= clock,
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.STAGED,
-                            or_(
-                                IndexJob.next_retry_at.is_(None),
-                                IndexJob.next_retry_at <= clock,
-                            ),
-                            or_(
-                                IndexJob.owner_worker_id.is_(None),
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                        and_(
-                            IndexJob.status == IndexJobStatus.RUNNING,
-                            or_(
-                                IndexJob.lease_expires_at.is_(None),
-                                IndexJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                    )
-                )
+                .filter(_index_ready(clock))
+                .scalar()
             )
-            if expected_capability is not None:
-                index_oldest_query = index_oldest_query.filter(
-                    or_(
-                        IndexJob.status == IndexJobStatus.STAGED,
-                        DocumentVersion.build_fingerprint == expected_capability,
-                    )
-                )
-            index_oldest = index_oldest_query.scalar()
             cleanup_oldest = (
                 db.query(func.min(DocumentCleanupJob.created_at))
                 .join(
@@ -3602,43 +2317,15 @@ class DocumentCatalog:
                 )
                 .join(Document, Document.id == DocumentVersion.document_id)
                 .filter(
-                    DocumentVersion.cleanup_after.is_not(None),
-                    DocumentVersion.cleanup_after <= clock,
-                    DocumentVersion.index_cleaned_at.is_(None),
                     DocumentVersion.status.in_(
                         {
                             DocumentVersionStatus.FAILED,
                             DocumentVersionStatus.SUPERSEDED,
                         }
                     ),
-                    or_(
-                        Document.current_version_id.is_(None),
-                        Document.current_version_id != DocumentVersion.id,
-                    ),
-                    or_(
-                        Document.pending_version_id.is_(None),
-                        Document.pending_version_id != DocumentVersion.id,
-                    ),
-                    or_(
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.PENDING,
-                            or_(
-                                DocumentCleanupJob.next_retry_at.is_(None),
-                                DocumentCleanupJob.next_retry_at <= clock,
-                            ),
-                        ),
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT,
-                            DocumentCleanupJob.next_retry_at <= clock,
-                        ),
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.RUNNING,
-                            or_(
-                                DocumentCleanupJob.lease_expires_at.is_(None),
-                                DocumentCleanupJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                    ),
+                    Document.current_version_id.is_distinct_from(DocumentVersion.id),
+                    Document.pending_version_id.is_distinct_from(DocumentVersion.id),
+                    _cleanup_ready(clock),
                 )
                 .scalar()
             )
@@ -3653,273 +2340,43 @@ class DocumentCatalog:
             return WorkerReadiness(
                 worker_kind=kind,
                 ready=bool(fresh),
-                fresh_workers=len(fresh),
+                fresh_workers=fresh,
                 latest_heartbeat_at=latest,
                 queue_counts=queue_counts,
                 oldest_ready_at=oldest,
-                incompatible_fresh_workers=incompatible_fresh_workers,
-                expected_build_fingerprint=expected_capability,
             )
         finally:
             db.close()
 
-    def cleanup_candidates(
-        self,
-        *,
-        tenant_id: str,
-        now: datetime | None = None,
-        limit: int = 100,
-    ) -> list[CleanupCandidate]:
-        cutoff = _utc_naive(now) if now is not None else utcnow()
-        db = self._session_factory()
-        try:
-            rows = (
-                db.query(DocumentVersion, Document)
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .filter(
-                    Document.tenant_id == tenant_id,
-                    DocumentVersion.status.in_(
-                        {
-                            DocumentVersionStatus.FAILED,
-                            DocumentVersionStatus.SUPERSEDED,
-                        }
-                    ),
-                    DocumentVersion.cleanup_after.is_not(None),
-                    DocumentVersion.cleanup_after <= cutoff,
-                    DocumentVersion.index_cleaned_at.is_(None),
-                )
-                .order_by(DocumentVersion.cleanup_after.asc())
-                .limit(limit)
-                .all()
+    @staticmethod
+    def _published_versions_query(tenant_id: str) -> Select[tuple[str, str]]:
+        # 一条语句同时读取已发布指针和集合，避免分次读取跨过文档替换事务。
+        return (
+            select(DocumentVersion.vector_collection, DocumentVersion.id)
+            .select_from(Document)
+            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
+            .join(DocumentVersion, DocumentVersion.id == Document.current_version_id)
+            .where(
+                KnowledgeBase.tenant_id == tenant_id,
+                KnowledgeBase.status == "active",
+                Document.tenant_id == tenant_id,
+                Document.deleted_at.is_(None),
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.status == DocumentVersionStatus.READY.value,
             )
-            return [
-                CleanupCandidate(
-                    tenant_id=document.tenant_id,
-                    knowledge_base_id=document.knowledge_base_id,
-                    document_id=document.id,
-                    canonical_name=document.canonical_name,
-                    version=self._version_record(version),
-                )
-                for version, document in rows
-            ]
-        finally:
-            db.close()
+        )
 
-    def record_cleanup(
-        self,
-        *,
-        document_version_id: str,
-        error_code: str | None = None,
-    ) -> DocumentVersionRecord:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                row = (
-                    db.query(DocumentVersion, Document, KnowledgeBase)
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-                    .filter(DocumentVersion.id == document_version_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not row:
-                    raise AppError(
-                        ErrorCode.NOT_FOUND, "文档版本不存在", status_code=404
-                    )
-                version, document, knowledge_base = row
-                if version.status not in {
-                    DocumentVersionStatus.FAILED,
-                    DocumentVersionStatus.SUPERSEDED,
-                }:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "仅 failed/superseded 版本可以记录清理结果",
-                        status_code=409,
-                    )
-                if (
-                    document.current_version_id == version.id
-                    or document.pending_version_id == version.id
-                ):
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "当前或候选版本不能记录物理清理结果",
-                        status_code=409,
-                    )
-                now = _database_now(db)
-                cleanup_job = (
-                    db.query(DocumentCleanupJob)
-                    .filter(DocumentCleanupJob.document_version_id == version.id)
-                    .with_for_update()
-                    .first()
-                )
-                if cleanup_job is not None:
-                    if cleanup_job.status == CleanupJobStatus.RUNNING:
-                        raise AppError(
-                            ErrorCode.CONFLICT,
-                            "清理任务已由 worker 领取，必须使用 execution finalize",
-                            status_code=409,
-                        )
-                    if cleanup_job.status == CleanupJobStatus.DEAD_LETTER:
-                        raise AppError(
-                            ErrorCode.CONFLICT,
-                            "dead-letter 清理任务必须先由 operator 重新排队",
-                            status_code=409,
-                        )
-                    if cleanup_job.status == CleanupJobStatus.COMPLETED:
-                        if version.index_cleaned_at is None:
-                            raise AppError(
-                                ErrorCode.CONFLICT,
-                                "cleanup job 与版本清理状态不一致",
-                                status_code=409,
-                            )
-                        return self._version_record(version)
-                if error_code:
-                    code = _required_text(error_code, "error_code", 64)
-                    if version.index_cleaned_at is None:
-                        version.cleanup_error_code = code
-                    if cleanup_job is not None and cleanup_job.status not in {
-                        CleanupJobStatus.COMPLETED,
-                        CleanupJobStatus.DEAD_LETTER,
-                    }:
-                        cleanup_job.error_code = code
-                        cleanup_job.updated_at = now
-                else:
-                    version.index_cleaned_at = now
-                    version.cleanup_error_code = None
-                    if cleanup_job is not None:
-                        cleanup_job.status = CleanupJobStatus.COMPLETED
-                        cleanup_job.current_step = "completed"
-                        cleanup_job.owner_worker_id = None
-                        cleanup_job.lease_expires_at = None
-                        cleanup_job.next_retry_at = None
-                        cleanup_job.error_code = None
-                        cleanup_job.error_detail_redacted = None
-                        cleanup_job.finished_at = cleanup_job.finished_at or now
-                        cleanup_job.updated_at = now
-                version.updated_at = now
-                self._bump_revision(knowledge_base, now)
-                db.flush()
-                return self._version_record(version)
-        finally:
-            db.close()
+    def published_versions(
+        self, *, tenant_id: str, knowledge_base_id: str | None = None
+    ) -> list[tuple[str, str]]:
+        """返回指定租户当前可检索的 (集合名, 文档版本 ID)。"""
+        query = self._published_versions_query(tenant_id)
+        if knowledge_base_id is not None:
+            query = query.where(Document.knowledge_base_id == knowledge_base_id)
+        with self._session_factory() as db:
+            return [(collection, version) for collection, version in db.execute(query)]
 
-    def load_retrieval_snapshot(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str | None = None,
-    ) -> RetrievalCatalogSnapshot:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                knowledge_base_query = db.query(KnowledgeBase).filter(
-                    KnowledgeBase.tenant_id == tenant_id,
-                    KnowledgeBase.status == "active",
-                )
-                if knowledge_base_id is not None:
-                    knowledge_base_query = knowledge_base_query.filter(
-                        KnowledgeBase.id == knowledge_base_id
-                    )
-                active_knowledge_bases = (
-                    knowledge_base_query.order_by(KnowledgeBase.id.asc())
-                    .with_for_update(read=True)
-                    .all()
-                )
-                active_knowledge_base_ids = [row.id for row in active_knowledge_bases]
-                query = db.query(Document).filter(
-                    Document.tenant_id == tenant_id,
-                    Document.knowledge_base_id.in_(active_knowledge_base_ids),
-                )
-                if knowledge_base_id is not None:
-                    query = query.filter(
-                        Document.knowledge_base_id == knowledge_base_id
-                    )
-                # PostgreSQL FOR SHARE prevents a concurrent pointer swap until the
-                # exact manifests have been read. SQLite ignores the clause but its
-                # tests still exercise the same one-session Interface.
-                documents = (
-                    query.order_by(Document.id.asc()).with_for_update(read=True).all()
-                )
-                records = tuple(self._document_records(db, documents))
-                current_versions = [
-                    record.current_version
-                    for record in records
-                    if record.deleted_at is None
-                    and record.current_version is not None
-                    and record.current_version.status == DocumentVersionStatus.READY
-                ]
-                current_version_ids = [version.id for version in current_versions]
-                manifests = (
-                    db.query(IndexManifest)
-                    .filter(IndexManifest.document_version_id.in_(current_version_ids))
-                    .order_by(
-                        IndexManifest.document_version_id.asc(),
-                        IndexManifest.store_kind.asc(),
-                        IndexManifest.chunk_id.asc(),
-                    )
-                    .all()
-                    if current_version_ids
-                    else []
-                )
-                manifests_by_version: dict[str, list[dict]] = {}
-                for row in manifests:
-                    manifests_by_version.setdefault(row.document_version_id, []).append(
-                        {
-                            "store_kind": row.store_kind,
-                            "chunk_id": row.chunk_id,
-                            "section_id": row.section_id,
-                            "chunk_level": row.chunk_level,
-                            "content_hash": row.content_hash,
-                        }
-                    )
-                current_documents: list[dict] = []
-                for record in records:
-                    version = record.current_version
-                    if (
-                        record.deleted_at is not None
-                        or version is None
-                        or version.status != DocumentVersionStatus.READY
-                    ):
-                        continue
-                    current_documents.append(
-                        {
-                            "document_id": record.id,
-                            "canonical_name": record.canonical_name,
-                            "version_id": version.id,
-                            "version_number": version.version_number,
-                            "content_sha256": version.content_sha256,
-                            "build_fingerprint": version.build_fingerprint,
-                            "index_version": version.index_version,
-                            "vector_collection": version.vector_collection,
-                            "chunk_count": version.chunk_count,
-                            "parent_chunk_count": version.parent_chunk_count,
-                            "manifest": manifests_by_version.get(version.id, []),
-                        }
-                    )
-                index_id = _payload_hash(
-                    {
-                        "schema_version": 1,
-                        "tenant_id": tenant_id,
-                        "knowledge_base_id": knowledge_base_id,
-                        "current_documents": current_documents,
-                    }
-                )
-                return RetrievalCatalogSnapshot(
-                    tenant_id=tenant_id,
-                    knowledge_base_id=knowledge_base_id,
-                    documents=records,
-                    index_id=index_id,
-                )
-        finally:
-            db.close()
-
-    def current_index_fingerprint(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str | None = None,
-    ) -> str:
-        return self.load_retrieval_snapshot(
-            tenant_id=tenant_id,
-            knowledge_base_id=knowledge_base_id,
-        ).index_id
+    def check_readiness(self, *, tenant_id: str) -> None:
+        """空知识库也可用，读取失败由健康检查报告。"""
+        with self._session_factory() as db:
+            db.execute(self._published_versions_query(tenant_id).limit(1)).first()

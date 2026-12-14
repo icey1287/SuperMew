@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 from backend.capabilities.control_repository import CapabilityControlRepository
 from backend.capabilities.control_service import CapabilityControlService
 from backend.core.errors import AppError, ErrorCode
-from backend.core.settings import StorageSettings, get_settings
+from backend.core.settings import ModelSettings, StorageSettings, get_settings
 from backend.db.models import Base, User
 from backend.runs.request_context import RunRequestContext
 from backend.skills import SkillAccess
@@ -32,10 +32,11 @@ def capability_control():
         db.add(User(username="admin", password_hash="hash", role="admin"))
     settings = get_settings().model_copy(
         update={
+            "models": ModelSettings(_env_file=None, MODEL="test-model"),
             "storage": StorageSettings(
                 _env_file=None,
                 DATABASE_URL="postgresql://app_user:app-password@db/supermew",
-            )
+            ),
         }
     )
     service = CapabilityControlService(
@@ -76,12 +77,11 @@ def _http_payload(**overrides):
     return payload
 
 
-def test_defaults_seed_four_editable_skills_and_keyless_web(capability_control):
+def test_defaults_seed_editable_skills_and_keyless_web(capability_control):
     state = capability_control.control_plane()
 
     assert {item.name for item in state["skills"]} == {
         "knowledge-base",
-        "sandbox",
         "sql-assistant",
         "web-research",
     }
@@ -118,6 +118,18 @@ def test_custom_http_tool_and_skill_are_loaded_into_runtime(capability_control):
         runtime.close()
 
 
+@pytest.mark.parametrize("access", ["factory", "catalog", "tools"])
+def test_uninitialized_runtime_is_unavailable(capability_control, access):
+    with pytest.raises(AppError) as raised:
+        if access == "factory":
+            with capability_control.acquire_factory():
+                pytest.fail("uninitialized runtime must not execute")
+        else:
+            getattr(capability_control, access)
+    assert raised.value.code is ErrorCode.TOOL_UNAVAILABLE
+    assert raised.value.status_code == 503
+
+
 def test_saved_configuration_is_applied_to_current_runtime(capability_control):
     capability_control.update_web_research(username="admin", enabled=True)
 
@@ -126,7 +138,7 @@ def test_saved_configuration_is_applied_to_current_runtime(capability_control):
 
     assert state["web_research"]["enabled"] is True
     assert "revision" not in state
-    assert capability_control.active_settings.web_research.enabled is True
+    assert capability_control.active_runtime.settings.web_research.enabled is True
 
 
 def test_skill_changes_publish_one_snapshot_and_reuse_runtime_resources(
@@ -255,7 +267,7 @@ def test_referenced_custom_tool_cannot_be_disabled_or_deleted(capability_control
 
 
 def _invoke_web_search(registry, *, thread_id):
-    context = RunRequestContext.for_sync(user_id="admin", thread_id=thread_id)
+    context = RunRequestContext.create(user_id="admin", thread_id=thread_id)
     try:
         session = registry.bind(
             context,

@@ -240,7 +240,7 @@ def _custom_http_factory(
     profile: ManagedHttpToolRecord,
     runtime: CustomHttpToolRuntime,
 ) -> StructuredTool:
-    def invoke(**kwargs) -> ToolResultV1:
+    def invoke(**kwargs: object) -> ToolResultV1:
         return runtime.invoke(profile, kwargs, context)
 
     return StructuredTool.from_function(

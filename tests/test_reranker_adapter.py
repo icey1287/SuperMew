@@ -5,10 +5,12 @@ import json
 import math
 import threading
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
 
+from backend.core.settings import RerankSettings
 from backend.providers.core import (
     ProviderCode,
     ProviderError,
@@ -16,37 +18,18 @@ from backend.providers.core import (
     ProviderPolicy,
 )
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
-    RerankerProvider,
 )
 
 
-class _TrackingClient(httpx.AsyncClient):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.close_calls = 0
-
-    async def aclose(self) -> None:
-        self.close_calls += 1
-        await super().aclose()
-
-
-def _client_factory(
-    handler,
-) -> tuple[Any, list[dict[str, Any]], list[_TrackingClient]]:
-    captured: list[dict[str, Any]] = []
-    clients: list[_TrackingClient] = []
-    mock_transport = httpx.MockTransport(handler)
-
-    def factory(**kwargs: Any) -> httpx.AsyncClient:
-        captured.append(dict(kwargs))
-        kwargs["transport"] = mock_transport
-        client = _TrackingClient(**kwargs)
-        clients.append(client)
-        return client
-
-    return factory, captured, clients
+def _settings(**overrides) -> RerankSettings:
+    return RerankSettings(
+        _env_file=None,
+        binding_host="https://rerank.example.test",
+        model="rerank-v1",
+        api_key="secret",
+        **overrides,
+    )
 
 
 @pytest.mark.asyncio
@@ -60,17 +43,15 @@ async def test_http_adapter_reuses_one_client_and_disables_transport_retries():
             json={"results": [{"index": 1, "relevance_score": 0.75}]},
         )
 
-    factory, captured, clients = _client_factory(handler)
-    adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=5,
-        max_connections=7,
-        max_keepalive_connections=3,
-        policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
-    )
+    with patch.object(
+        httpx, "AsyncHTTPTransport", return_value=httpx.MockTransport(handler)
+    ) as transport:
+        adapter = HttpxRerankerAdapter(
+            _settings(
+                timeout_seconds=5, max_connections=7, max_keepalive_connections=3
+            ),
+            policy=ProviderPolicy(max_attempts=1),
+        )
     try:
         first = await adapter.rerank(
             query="first",
@@ -83,15 +64,16 @@ async def test_http_adapter_reuses_one_client_and_disables_transport_retries():
             top_n=1,
         )
 
-        assert len(captured) == 1
-        assert len(clients) == 1
-        transport = captured[0]["transport"]
-        assert isinstance(transport, httpx.AsyncHTTPTransport)
-        assert transport._pool._retries == 0  # noqa: SLF001 - configuration invariant
-        limits = captured[0]["limits"]
+        transport.assert_called_once()
+        assert transport.call_args.kwargs["retries"] == 0
+        limits = transport.call_args.kwargs["limits"]
         assert limits.max_connections == 7
         assert limits.max_keepalive_connections == 3
         assert len(requests) == 2
+        assert all(
+            str(request.url) == "https://rerank.example.test/v1/rerank"
+            for request in requests
+        )
         assert first.items[0].index == 1
         assert first.items[0].score == 0.75
         assert second.attempts == 1
@@ -129,11 +111,8 @@ async def test_retry_after_is_owned_by_provider_executor():
     async def sleeper(seconds: float) -> None:
         sleeps.append(seconds)
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
+        _settings(),
         policy=ProviderPolicy(
             max_attempts=2,
             initial_backoff_seconds=0,
@@ -141,7 +120,7 @@ async def test_retry_after_is_owned_by_provider_executor():
             max_retry_after_seconds=1,
         ),
         executor=ProviderExecutor(async_sleeper=sleeper),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     try:
         result = await adapter.rerank(query="q", documents=["doc"], top_n=1)
@@ -161,6 +140,8 @@ async def test_retry_after_is_owned_by_provider_executor():
         {},
         {"results": []},
         {"results": [{"index": 0}]},
+        {"results": [{"index": "0", "relevance_score": 0.9}]},
+        {"results": [{"index": False, "relevance_score": 0.9}]},
         {"results": [{"index": 0, "relevance_score": float("nan")}]},
         {"results": [{"index": 2, "relevance_score": 0.5}]},
         {
@@ -190,17 +171,14 @@ async def test_malformed_response_is_typed_and_never_retried(payload: Any):
             )
         return httpx.Response(200, json=payload)
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
+        _settings(),
         policy=ProviderPolicy(
             max_attempts=3,
             initial_backoff_seconds=0,
             max_backoff_seconds=0,
         ),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     try:
         with pytest.raises(ProviderError) as raised:
@@ -236,15 +214,13 @@ async def test_semaphore_bounds_concurrent_requests():
         finally:
             active -= 1
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=10,
-        max_concurrency=2,
+        _settings(
+            timeout_seconds=10,
+            max_concurrency=2,
+        ),
         policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     tasks = [
         asyncio.create_task(
@@ -287,17 +263,15 @@ async def test_circuit_opens_only_after_retryable_provider_failures_and_recovers
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=5,
-        circuit_failure_threshold=2,
-        circuit_reset_seconds=30,
+        _settings(
+            timeout_seconds=5,
+            circuit_failure_threshold=2,
+            circuit_reset_seconds=30,
+        ),
         policy=ProviderPolicy(max_attempts=1),
         executor=ProviderExecutor(clock=clock),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
         clock=clock,
     )
     try:
@@ -345,16 +319,14 @@ async def test_half_open_circuit_allows_only_one_probe():
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        circuit_failure_threshold=1,
-        circuit_reset_seconds=30,
+        _settings(
+            circuit_failure_threshold=1,
+            circuit_reset_seconds=30,
+        ),
         policy=ProviderPolicy(max_attempts=1),
         executor=ProviderExecutor(clock=clock),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
         clock=clock,
     )
     probe: asyncio.Task | None = None
@@ -414,18 +386,16 @@ async def test_stale_success_cannot_clear_a_newer_half_open_probe():
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=1000,
-        max_concurrency=3,
-        circuit_failure_threshold=1,
-        circuit_reset_seconds=30,
+        _settings(
+            timeout_seconds=120,
+            max_concurrency=3,
+            circuit_failure_threshold=1,
+            circuit_reset_seconds=30,
+        ),
         policy=ProviderPolicy(max_attempts=1),
         executor=ProviderExecutor(clock=clock),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
         clock=clock,
     )
     stale: asyncio.Task | None = None
@@ -466,7 +436,7 @@ async def test_stale_success_cannot_clear_a_newer_half_open_probe():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
+async def test_cancelled_half_open_request_cannot_stick_circuit_open():
     class Clock:
         now = 100.0
 
@@ -474,8 +444,8 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
             return self.now
 
     clock = Clock()
-    transition_started = asyncio.Event()
-    release_transition = asyncio.Event()
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
     requests: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -483,32 +453,25 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         requests.append(query)
         if query == "fail":
             return httpx.Response(503)
+        if query == "probe":
+            probe_started.set()
+            await release_probe.wait()
         return httpx.Response(
             200,
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=1000,
-        circuit_failure_threshold=1,
-        circuit_reset_seconds=30,
+        _settings(
+            timeout_seconds=120,
+            circuit_failure_threshold=1,
+            circuit_reset_seconds=30,
+        ),
         policy=ProviderPolicy(max_attempts=1),
         executor=ProviderExecutor(clock=clock),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
         clock=clock,
     )
-    original_record_success = adapter._record_circuit_success  # noqa: SLF001
-
-    async def delayed_record_success(permit) -> None:
-        transition_started.set()
-        await release_transition.wait()
-        await original_record_success(permit)
-
-    adapter._record_circuit_success = delayed_record_success  # noqa: SLF001
     probe: asyncio.Task | None = None
     try:
         with pytest.raises(ProviderError):
@@ -518,10 +481,9 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         probe = asyncio.create_task(
             adapter.rerank(query="probe", documents=["doc"], top_n=1)
         )
-        await asyncio.wait_for(transition_started.wait(), timeout=1)
+        await asyncio.wait_for(probe_started.wait(), timeout=1)
 
         probe.cancel()
-        release_transition.set()
         with pytest.raises(asyncio.CancelledError):
             await probe
 
@@ -533,7 +495,7 @@ async def test_cancelled_half_open_bookkeeping_cannot_stick_circuit_open():
         assert recovered.items[0].score == 0.8
         assert requests == ["fail", "probe", "next"]
     finally:
-        release_transition.set()
+        release_probe.set()
         if probe is not None:
             await asyncio.gather(probe, return_exceptions=True)
         await adapter.aclose()
@@ -553,14 +515,12 @@ async def test_authentication_failures_do_not_open_circuit():
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        circuit_failure_threshold=1,
+        _settings(
+            circuit_failure_threshold=1,
+        ),
         policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     try:
         for _ in range(2):
@@ -584,14 +544,12 @@ async def test_cancellation_wins_over_an_open_circuit_fallback():
         calls += 1
         return httpx.Response(503)
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        circuit_failure_threshold=1,
+        _settings(
+            circuit_failure_threshold=1,
+        ),
         policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     try:
         with pytest.raises(ProviderError):
@@ -624,14 +582,12 @@ async def test_cancellation_stops_in_flight_http_request():
             raise
         raise AssertionError("unreachable")
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        timeout_seconds=10,
+        _settings(
+            timeout_seconds=10,
+        ),
         policy=ProviderPolicy(max_attempts=1, cancellation_poll_seconds=0.001),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     task = asyncio.create_task(
         adapter.rerank(
@@ -654,29 +610,27 @@ async def test_cancellation_stops_in_flight_http_request():
 
 
 @pytest.mark.asyncio
-async def test_disabled_adapter_and_close_are_idempotent():
-    disabled = DisabledRerankerAdapter()
-    assert isinstance(disabled, RerankerProvider)
-    assert await disabled.rerank(query="q", documents=["doc"], top_n=1) == (
-        await disabled.rerank(query="q", documents=["doc"], top_n=1)
-    )
-
+async def test_concurrent_close_is_idempotent_and_rejects_new_requests():
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, clients = _client_factory(handler)
-    adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        client_factory=factory,
-    )
+    class TrackingTransport(httpx.MockTransport):
+        close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+
+    transport = TrackingTransport(handler)
+    adapter = HttpxRerankerAdapter(_settings(), transport=transport)
+    await asyncio.gather(adapter.aclose(), adapter.aclose())
     await adapter.aclose()
-    await adapter.aclose()
-    assert clients[0].close_calls == 1
+    assert transport.close_calls == 1
+    with pytest.raises(ProviderError) as raised:
+        await adapter.rerank(query="q", documents=["doc"], top_n=1)
+    assert raised.value.code == ProviderCode.RERANK_UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -687,13 +641,10 @@ async def test_http_adapter_rejects_cross_loop_use_and_close():
             json={"results": [{"index": 0, "relevance_score": 0.8}]},
         )
 
-    factory, _, _ = _client_factory(handler)
     adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
+        _settings(),
         policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
+        transport=httpx.MockTransport(handler),
     )
     failures: list[BaseException] = []
 
@@ -719,27 +670,16 @@ async def test_cancelled_close_caller_still_closes_shared_http_client():
     close_started = asyncio.Event()
     release_close = asyncio.Event()
 
-    class BlockingCloseClient(_TrackingClient):
-        async def aclose(self) -> None:
+    class BlockingTransport(httpx.AsyncBaseTransport):
+        close_calls = 0
+
+        async def aclose(self):
             self.close_calls += 1
             close_started.set()
             await release_close.wait()
-            await httpx.AsyncClient.aclose(self)
 
-    client: BlockingCloseClient | None = None
-
-    def factory(**kwargs: Any) -> httpx.AsyncClient:
-        nonlocal client
-        client = BlockingCloseClient(**kwargs)
-        return client
-
-    adapter = HttpxRerankerAdapter(
-        endpoint="https://rerank.example.test/v1/rerank",
-        model="rerank-v1",
-        api_key="secret",
-        policy=ProviderPolicy(max_attempts=1),
-        client_factory=factory,
-    )
+    transport = BlockingTransport()
+    adapter = HttpxRerankerAdapter(_settings(), transport=transport)
     close = asyncio.create_task(adapter.aclose())
     await asyncio.wait_for(close_started.wait(), timeout=1)
     close.cancel()
@@ -749,6 +689,4 @@ async def test_cancelled_close_caller_still_closes_shared_http_client():
         await close
     await adapter.aclose()
 
-    assert client is not None
-    assert client.close_calls == 1
-    assert client.is_closed is True
+    assert transport.close_calls == 1

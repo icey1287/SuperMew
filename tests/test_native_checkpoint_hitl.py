@@ -1,11 +1,12 @@
+import asyncio
 import json
 import sys
 import unittest
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -16,15 +17,28 @@ from backend.db.models import Base, Message, Run, RunCheckpoint, RunEvent, User
 from backend.rag.checkpoint_runner import (
     CheckpointedRagRunner,
     HitlCheckpointRepository,
-    _assert_checkpoint_tenant,
+    assert_checkpoint_tenant,
 )
 from backend.agent.factory import runtime_factory
+from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
 from backend.runs.state import RunStatus
-from tests.support import static_model_control
 from test_rag_short_circuit import FakeStructuredModel, _doc, _meta, load_pipeline
+
+
+def resume_runner(runner, *, context, **kwargs):
+    consumed = runner.checkpoints.consume_resume(**kwargs)
+    return asyncio.run(
+        runner.resume_consumed(
+            run_id=kwargs["run_id"],
+            consumed=consumed,
+            context=context,
+            worker_id=kwargs["worker_id"],
+            on_progress=AsyncMock(),
+        )
+    )
 
 
 class NativeCheckpointGraphTests(unittest.TestCase):
@@ -34,7 +48,7 @@ class NativeCheckpointGraphTests(unittest.TestCase):
     )
 
     @staticmethod
-    def _pipeline(*, clarify_rounds: int):
+    def _pipeline(*, clarify_rounds: int, rewrite: bool = False):
         calls = {"complexity": 0, "retrieve": [], "grade": 0}
 
         def retrieve(query, top_k=5):
@@ -58,6 +72,12 @@ class NativeCheckpointGraphTests(unittest.TestCase):
                     "hitl_prompt": "请补充角色名",
                     "hitl_options": ["丹瑾", "丹恒"],
                 }
+            if rewrite and calls["grade"] == clarify_rounds + 1:
+                return {
+                    "relevance": "weak",
+                    "answerability": "partial",
+                    "route": "rewrite",
+                }
             return {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -67,8 +87,8 @@ class NativeCheckpointGraphTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
         return pipeline, calls
 
     def test_rag_state_is_json_serializable_and_contains_no_request_object(self):
@@ -76,43 +96,42 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         state = pipeline._initial_state(
             "丹瑾是什么属性？",
             tenant_id="tenant-a",
-            runtime_context_id="ragctx_test",
         )
 
         serialized = json.dumps(state, ensure_ascii=False)
 
-        self.assertIn("ragctx_test", serialized)
+        self.assertNotIn("runtime_context_id", serialized)
         self.assertNotIn("request_context", state)
         self.assertFalse(
             any(isinstance(value, RunRequestContext) for value in state.values())
         )
 
     def test_durable_resume_rejects_a_different_or_missing_tenant_context(self):
-        context_a = RunRequestContext.for_sync(
+        context_a = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
             tenant_id="tenant-a",
         )
-        context_b = RunRequestContext.for_sync(
+        context_b = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
             tenant_id="tenant-b",
         )
-        tenantless = RunRequestContext.for_sync(
+        tenantless = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-1",
         )
         try:
             self.assertEqual(
                 "tenant-a",
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_a),
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_a),
             )
             with self.assertRaises(AppError) as mismatched:
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_b)
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, context_b)
             with self.assertRaises(AppError) as missing_context:
-                _assert_checkpoint_tenant({"tenant_id": "tenant-a"}, tenantless)
+                assert_checkpoint_tenant({"tenant_id": "tenant-a"}, tenantless)
             with self.assertRaises(AppError) as missing_checkpoint:
-                _assert_checkpoint_tenant({}, context_a)
+                assert_checkpoint_tenant({}, context_a)
         finally:
             context_a.close()
             context_b.close()
@@ -123,103 +142,6 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         self.assertEqual(
             ErrorCode.RUN_STATE_CONFLICT, missing_checkpoint.exception.code
         )
-
-    def test_new_graph_instance_resumes_without_repeating_completed_nodes(self):
-        pipeline, calls = self._pipeline(clarify_rounds=1)
-        saver = InMemorySaver()
-        config = {"configurable": {"thread_id": "run_native_resume"}}
-        context = RunRequestContext.for_sync(
-            user_id="alice",
-            thread_id="thread-1",
-            tenant_id="tenant-a",
-        )
-        try:
-            graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context) as runtime_context_id:
-                paused = graph.invoke(
-                    pipeline._initial_state(
-                        self.QUESTION,
-                        tenant_id=context.require_tenant_id(),
-                        runtime_context_id=runtime_context_id,
-                    ),
-                    config=config,
-                )
-            self.assertEqual(1, len(paused.get("__interrupt__", [])))
-            snapshot = graph.get_state(config)
-
-            rebuilt_graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, snapshot.values["runtime_context_id"]
-            ):
-                resumed = rebuilt_graph.invoke(
-                    pipeline.Command(resume="丹瑾"),
-                    config=config,
-                )
-        finally:
-            context.close()
-
-        self.assertFalse(resumed.get("__interrupt__"))
-        self.assertEqual("answerable", resumed["retrieval_status"])
-        self.assertEqual(1, calls["complexity"])
-        self.assertEqual(2, calls["grade"])
-        self.assertEqual(2, len(calls["retrieve"]))
-        self.assertEqual(self.QUESTION, calls["retrieve"][0])
-        self.assertIn("丹瑾", calls["retrieve"][1])
-
-    def test_multiple_interrupts_resume_from_each_exact_checkpoint(self):
-        pipeline, calls = self._pipeline(clarify_rounds=2)
-        saver = InMemorySaver()
-        config = {"configurable": {"thread_id": "run_multi_hitl"}}
-        context = RunRequestContext.for_sync(
-            user_id="alice",
-            thread_id="thread-1",
-            tenant_id="tenant-a",
-        )
-        try:
-            graph1 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context) as runtime_context_id:
-                first = graph1.invoke(
-                    pipeline._initial_state(
-                        self.QUESTION,
-                        tenant_id=context.require_tenant_id(),
-                        runtime_context_id=runtime_context_id,
-                    ),
-                    config=config,
-                )
-            first_snapshot = graph1.get_state(config)
-
-            graph2 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, first_snapshot.values["runtime_context_id"]
-            ):
-                second = graph2.invoke(
-                    pipeline.Command(resume="角色是丹瑾"),
-                    config=config,
-                )
-            second_snapshot = graph2.get_state(config)
-
-            graph3 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(
-                context, second_snapshot.values["runtime_context_id"]
-            ):
-                completed = graph3.invoke(
-                    pipeline.Command(resume="查询当前版本"),
-                    config=config,
-                )
-        finally:
-            context.close()
-
-        self.assertEqual(1, len(first.get("__interrupt__", [])))
-        self.assertEqual(1, len(second.get("__interrupt__", [])))
-        self.assertNotEqual(
-            first_snapshot.config["configurable"]["checkpoint_id"],
-            second_snapshot.config["configurable"]["checkpoint_id"],
-        )
-        self.assertFalse(completed.get("__interrupt__"))
-        self.assertEqual(["角色是丹瑾", "查询当前版本"], completed["hitl_answers"])
-        self.assertEqual(1, calls["complexity"])
-        self.assertEqual(3, calls["grade"])
-        self.assertEqual(3, len(calls["retrieve"]))
 
 
 class NativeCheckpointRepositoryTests(unittest.TestCase):
@@ -238,11 +160,10 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     User(username="bob", password_hash="hash", role="user"),
                 ]
             )
+        self.threads = ThreadRepository(self.Session)
         self.run_repository = RunRepository(self.Session)
         self.run_service = RunService(
             self.run_repository,
-            model_control=static_model_control,
-            _allow_implicit_threads=True,
         )
         self.checkpoints = HitlCheckpointRepository(self.Session)
         self.coordinator = RunResumeCoordinator(
@@ -255,6 +176,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.engine.dispose()
 
     def _pause(self, *, thread_id="thread-1", request_key="request-1"):
+        self.threads.create_thread(username="alice", thread_id=thread_id)
         reservation = self.run_service.create_run(
             username="alice",
             thread_id=thread_id,
@@ -269,16 +191,15 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=claimed.id,
             worker_id="worker-1",
             fencing_token=claimed.fencing_token,
-            checkpoint_id=f"checkpoint-{request_key}",
-            interrupt_id=f"interrupt-{request_key}",
-            interrupt_value={
-                "prompt": "请补充角色名",
-                "options": ["丹瑾", "丹恒"],
+            state={
+                "original_question": "这个角色是什么属性？",
+                "hitl_answers": [],
+                "hitl_prompt": "请补充角色名",
+                "hitl_options": ["丹瑾", "丹恒"],
                 "route": "clarify",
                 "retrieval_status": "needs_clarification",
+                "tenant_id": "default",
             },
-            state={"question": "这个角色是什么属性？", "runtime_context_id": "ctx"},
-            next_nodes=("await_hitl",),
         )
         return claimed, pause
 
@@ -288,14 +209,12 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=claimed.id,
             worker_id="worker-1",
             fencing_token=claimed.fencing_token,
-            checkpoint_id="checkpoint-request-1",
-            interrupt_id="interrupt-request-1",
-            interrupt_value={"prompt": "请补充角色名"},
-            state={"question": "这个角色是什么属性？"},
-            next_nodes=("await_hitl",),
+            state={"hitl_answers": [], "hitl_prompt": "不应替换已提交的问题"},
         )
 
-        self.assertEqual(pause.hitl_token, repeated.hitl_token)
+        self.assertEqual(pause, repeated)
+        self.assertEqual(["丹瑾", "丹恒"], repeated.options)
+        self.assertEqual("请补充角色名", repeated.prompt)
         with self.Session() as db:
             run = db.query(Run).filter(Run.id == claimed.id).one()
             message = (
@@ -357,7 +276,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
 
         with self.Session() as db:
             checkpoint = db.query(RunCheckpoint).one()
-            self.assertEqual({"answer": "丹瑾"}, checkpoint.resume_payload_json)
+            self.assertEqual("丹瑾", checkpoint.resume_answer)
             self.assertIsNotNone(checkpoint.consumed_at)
             self.assertEqual(
                 1,
@@ -365,6 +284,51 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 .filter(RunEvent.event_type == "hitl.resumed")
                 .count(),
             )
+
+    def test_resume_excludes_only_the_human_wait_once_and_preserves_spent_time(self):
+        claimed, pause = self._pause()
+        remaining = timedelta(seconds=23)
+        with self.Session.begin() as db:
+            paused_at = db.query(RunCheckpoint).one().created_at
+            db.get(Run, claimed.id).deadline_at = paused_at + remaining
+
+        answered_at = paused_at + timedelta(minutes=7)
+        request = dict(
+            username="alice",
+            run_id=claimed.id,
+            hitl_token=pause.hitl_token,
+            answer="Mini",
+            idempotency_key="resume-after-restart",
+        )
+        with patch("backend.rag.checkpoint_runner.utcnow", return_value=answered_at):
+            accepted = self.coordinator.accept(**request)
+        self.assertEqual(
+            (answered_at + remaining).isoformat(), accepted.run.deadline_at
+        )
+
+        with patch(
+            "backend.rag.checkpoint_runner.utcnow",
+            return_value=answered_at + timedelta(seconds=5),
+        ):
+            retry = self.coordinator.accept(**request)
+        self.assertFalse(retry.created)
+        self.assertEqual(accepted.run.deadline_at, retry.run.deadline_at)
+
+    def test_resume_does_not_replenish_already_exhausted_execution_budget(self):
+        claimed, pause = self._pause()
+        with self.Session.begin() as db:
+            paused_at = db.query(RunCheckpoint).one().created_at
+            db.get(Run, claimed.id).deadline_at = paused_at - timedelta(seconds=1)
+        answered_at = paused_at + timedelta(hours=1)
+        with patch("backend.rag.checkpoint_runner.utcnow", return_value=answered_at):
+            accepted = self.coordinator.accept(
+                username="alice",
+                run_id=claimed.id,
+                hitl_token=pause.hitl_token,
+                answer="P2",
+                idempotency_key="resume-exhausted",
+            )
+        self.assertLess(accepted.run.deadline_at, answered_at.isoformat())
 
     def test_resume_preflight_rejects_before_checkpoint_run_or_event_writes(self):
         claimed, pause = self._pause()
@@ -374,7 +338,6 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run = db.query(Run).filter(Run.id == claimed.id).one()
             run.skill_name = "knowledge-base"
             run.skill_version = "1.0.0"
-            run.skill_content_hash = "a" * 64
             run.skill_activation_source = "explicit_slash"
 
         observed = []
@@ -409,13 +372,12 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.assertEqual(1, len(observed))
         self.assertEqual("admin", observed[0].role)
         self.assertEqual("knowledge-base", observed[0].skill_name)
-        self.assertEqual("a" * 64, observed[0].skill_content_hash)
         with self.Session() as db:
             checkpoint = db.query(RunCheckpoint).one()
             run = db.query(Run).filter(Run.id == claimed.id).one()
             self.assertIsNone(checkpoint.consumed_at)
             self.assertIsNone(checkpoint.resume_idempotency_key)
-            self.assertIsNone(checkpoint.resume_payload_json)
+            self.assertIsNone(checkpoint.resume_answer)
             self.assertEqual(RunStatus.WAITING_INPUT, run.status)
             self.assertIsNone(run.owner_worker_id)
             self.assertIsNone(run.lease_expires_at)
@@ -425,12 +387,10 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
     def test_default_resume_validator_uses_managed_runtime_registry(self):
         claimed, pause = self._pause(request_key="managed-registry")
         managed_version = "9.9.9"
-        managed_hash = "f" * 64
         with self.Session.begin() as db:
             run = db.query(Run).filter(Run.id == claimed.id).one()
             run.skill_name = "knowledge-base"
             run.skill_version = managed_version
-            run.skill_content_hash = managed_hash
             run.skill_activation_source = "explicit_slash"
 
         validated_states = []
@@ -466,13 +426,11 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             (
                 "knowledge-base",
                 managed_version,
-                managed_hash,
                 "explicit_slash",
             ),
             (
                 validated_states[0].skill_name,
                 validated_states[0].skill_version,
-                validated_states[0].skill_content_hash,
                 validated_states[0].skill_activation_source,
             ),
         )
@@ -510,9 +468,15 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
 
         self.assertTrue(first.created)
         self.assertTrue(second.created)
+        pending = self.checkpoints.list_pending_resumes()
+        self.assertEqual(
+            {(first_run.id, "丹瑾"), (second_run.id, "丹恒")},
+            {(item.run_id, item.answer) for item in pending},
+        )
 
     def test_normal_runner_path_creates_no_durable_checkpoint(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=0)
+        self.threads.create_thread(username="alice", thread_id="thread-no-checkpoint")
         reservation = self.run_service.create_run(
             username="alice",
             thread_id="thread-no-checkpoint",
@@ -523,7 +487,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-normal",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-no-checkpoint",
             tenant_id="default",
@@ -531,10 +495,9 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         runner = CheckpointedRagRunner(checkpoint_repository=self.checkpoints)
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                outcome = runner.start(
+                outcome = runner.record_result(
                     run_id=claimed.id,
-                    question="丹瑾是什么属性？",
-                    context=context,
+                    result=pipeline.run_rag_graph("丹瑾是什么属性？", context),
                     worker_id="worker-normal",
                     fencing_token=claimed.fencing_token,
                 )
@@ -549,7 +512,16 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             self.assertEqual(0, db.query(RunCheckpoint).count())
 
     def test_runner_rebuild_resumes_from_run_checkpoint_after_process_change(self):
-        pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
+        self._check_resume(rewrite=False)
+
+    def test_replayed_hitl_keeps_targeted_and_rewritten_evidence_distinct(self):
+        self._check_resume(rewrite=True)
+
+    def _check_resume(self, *, rewrite):
+        pipeline, calls = NativeCheckpointGraphTests._pipeline(
+            clarify_rounds=1, rewrite=rewrite
+        )
+        self.threads.create_thread(username="alice", thread_id="thread-runner")
         reservation = self.run_service.create_run(
             username="alice",
             thread_id="thread-runner",
@@ -560,7 +532,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-start",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-runner",
             tenant_id="default",
@@ -576,10 +548,11 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         )
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                paused = runner1.start(
+                paused = runner1.record_result(
                     run_id=claimed.id,
-                    question=NativeCheckpointGraphTests.QUESTION,
-                    context=context,
+                    result=pipeline.run_rag_graph(
+                        NativeCheckpointGraphTests.QUESTION, context
+                    ),
                     worker_id="worker-start",
                     fencing_token=claimed.fencing_token,
                 )
@@ -598,7 +571,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     answer="丹瑾",
                     idempotency_key="resume-runner",
                 )
-                resumed = runner2.resume(
+                resumed = resume_runner(
+                    runner2,
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=paused.pause.hitl_token,
@@ -608,7 +582,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-resume",
                     preflight=lambda _state: None,
                 )
-                replayed = runner3.resume(
+                replayed = resume_runner(
+                    runner3,
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=paused.pause.hitl_token,
@@ -618,6 +593,53 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-resume",
                     preflight=lambda _state: None,
                 )
+                # 回答流完成前，重启必须能从 checkpoint 取回完整证据。
+                self.assertEqual(resumed.result["docs"], replayed.result["docs"])
+                trace = resumed.result["rag_trace"]
+                if rewrite:
+                    self.assertNotEqual(
+                        trace["hitl_targeted_retrieved_chunks"],
+                        trace["rewrite_retrieved_chunks"],
+                    )
+                self.assertEqual(trace, replayed.result["rag_trace"])
+                with self.Session() as db:
+                    state = db.query(RunCheckpoint).one().state_json
+                    self.assertEqual(resumed.result["docs"], state["docs"])
+                    self.assertEqual(
+                        1,
+                        json.dumps(state, ensure_ascii=False).count(
+                            json.dumps(
+                                resumed.result["docs"][0]["text"], ensure_ascii=False
+                            )
+                        ),
+                    )
+
+                final = self.run_service.complete_run(
+                    run_id=claimed.id,
+                    content="完成后的回答",
+                    fencing_token=resumed.fencing_token,
+                    rag_trace=resumed.result["rag_trace"],
+                )
+                with self.Session() as db:
+                    state = db.query(RunCheckpoint).one().state_json
+                    self.assertEqual(
+                        final.assistant_message_id, state["evidence_message_id"]
+                    )
+                    self.assertNotIn("text", state["docs"][0])
+                    self.assertNotIn("evidence for", json.dumps(state))
+                after_final = resume_runner(
+                    runner3,
+                    username="alice",
+                    run_id=claimed.id,
+                    hitl_token=paused.pause.hitl_token,
+                    answer="丹瑾",
+                    idempotency_key="resume-runner",
+                    context=context,
+                    worker_id="worker-resume",
+                    preflight=lambda _state: None,
+                )
+                self.assertEqual(resumed.result["docs"], after_final.result["docs"])
+                self.assertEqual(trace, after_final.result["rag_trace"])
         finally:
             context.close()
 
@@ -627,10 +649,60 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.assertEqual("answerable", resumed.result["retrieval_status"])
         self.assertEqual("answerable", replayed.result["retrieval_status"])
         self.assertEqual(1, calls["complexity"])
-        self.assertEqual(2, len(calls["retrieve"]))
+        self.assertEqual(3 if rewrite else 2, len(calls["retrieve"]))
+        self.assertEqual(len(calls["retrieve"]), calls["grade"])
+        self.assertEqual(NativeCheckpointGraphTests.QUESTION, calls["retrieve"][0])
+        self.assertIn("丹瑾", calls["retrieve"][1])
+        self.assertEqual(
+            resumed.result["docs"], after_final.result["rag_trace"]["retrieved_chunks"]
+        )
+
+    def test_empty_resume_is_a_completed_retrieval_when_worker_retries(self):
+        claimed, pause = self._pause()
+        queries = []
+
+        def retrieve(query, **_kwargs):
+            queries.append(query)
+            return {"docs": [], "meta": _meta(0)}
+
+        pipeline = load_pipeline(retrieve_documents=retrieve)
+        context = RunRequestContext.create(
+            user_id="alice",
+            thread_id="thread-1",
+            tenant_id="default",
+        )
+        try:
+            with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
+                for _ in range(2):
+                    runner = CheckpointedRagRunner(
+                        checkpoint_repository=self.checkpoints
+                    )
+                    outcome = resume_runner(
+                        runner,
+                        username="alice",
+                        run_id=claimed.id,
+                        hitl_token=pause.hitl_token,
+                        answer="丹瑾",
+                        idempotency_key="empty-retrieval",
+                        context=context,
+                        worker_id="worker-resume",
+                        preflight=lambda _state: None,
+                    )
+                    self.assertEqual([], outcome.result["docs"])
+                    self.assertEqual("no_knowledge", outcome.result["retrieval_status"])
+                    self.assertEqual(
+                        [], outcome.result["rag_trace"]["retrieved_chunks"]
+                    )
+        finally:
+            context.close()
+
+        self.assertEqual(1, len(queries))
 
     def test_runner_supports_two_cross_process_clarifications_and_replay(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=2)
+        self.threads.create_thread(
+            username="alice", thread_id="thread-two-clarifications"
+        )
         reservation = self.run_service.create_run(
             username="alice",
             thread_id="thread-two-clarifications",
@@ -641,7 +713,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=reservation.run.id,
             worker_id="worker-start",
         )
-        context = RunRequestContext.for_sync(
+        context = RunRequestContext.create(
             user_id="alice",
             thread_id="thread-two-clarifications",
             tenant_id="default",
@@ -652,14 +724,16 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         ]
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                first = runners[0].start(
+                first = runners[0].record_result(
                     run_id=claimed.id,
-                    question=NativeCheckpointGraphTests.QUESTION,
-                    context=context,
+                    result=pipeline.run_rag_graph(
+                        NativeCheckpointGraphTests.QUESTION, context
+                    ),
                     worker_id="worker-start",
                     fencing_token=claimed.fencing_token,
                 )
-                second = runners[1].resume(
+                second = resume_runner(
+                    runners[1],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=first.pause.hitl_token,
@@ -669,7 +743,20 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-second",
                     preflight=lambda _state: None,
                 )
-                completed = runners[2].resume(
+                self.coordinator.accept(
+                    username="alice",
+                    run_id=claimed.id,
+                    hitl_token=second.pause.hitl_token,
+                    answer="查询当前版本",
+                    idempotency_key="resume-second",
+                )
+                pending = self.checkpoints.list_pending_resumes()
+                self.assertEqual(
+                    [second.pause.hitl_token], [p.hitl_token for p in pending]
+                )
+                self.assertEqual("查询当前版本", pending[0].answer)
+                completed = resume_runner(
+                    runners[2],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=second.pause.hitl_token,
@@ -679,7 +766,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     worker_id="worker-final",
                     preflight=lambda _state: None,
                 )
-                replayed = runners[3].resume(
+                replayed = resume_runner(
+                    runners[3],
                     username="alice",
                     run_id=claimed.id,
                     hitl_token=second.pause.hitl_token,
@@ -708,7 +796,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             checkpoints = db.query(RunCheckpoint).order_by(RunCheckpoint.id).all()
         self.assertEqual(2, len(checkpoints))
         self.assertTrue(all(item.consumed_at is not None for item in checkpoints))
-        self.assertTrue(all(item.next_nodes_json == [] for item in checkpoints))
+        self.assertTrue(all("docs" in item.state_json for item in checkpoints))
 
 
 class ResumeRouteContractTests(unittest.TestCase):

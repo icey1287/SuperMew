@@ -1,82 +1,83 @@
 """父级分块文档存储（用于 Auto-merging Retriever）。"""
 
-import re
-from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import List
+from itertools import batched
+from typing import TypeGuard
+
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Query, Session, aliased
 
 from backend.db.models import ParentChunk
+from backend.indexing.manifest import IndexVersionVerification, expected_chunk_set
 from backend.infra.cache import cache
 from backend.infra.database import SessionLocal
 
 
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
-
-@dataclass(frozen=True)
-class ParentVersionVerification:
-    """父块版本与预期 manifest 的精确核验结果。"""
-
-    expected_ids: tuple[str, ...]
-    actual_ids: tuple[str, ...]
-    missing_ids: tuple[str, ...]
-    unexpected_ids: tuple[str, ...]
-    duplicate_ids: tuple[str, ...]
-    metadata_mismatch_ids: tuple[str, ...]
-    expected_count: int
-    actual_count: int
-    exact: bool
-
-
-def _scope_value(field: str, value: str) -> str:
+def _scope_value(field: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
     return value.strip()
 
 
-def _acl_tags(value) -> list[str]:
+def _acl_tags(value: object) -> list[str]:
     if not isinstance(value, (list, tuple)):
         return []
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, str):
-            continue
-        tag = item.strip()
-        if not tag or tag in seen:
-            continue
-        seen.add(tag)
-        normalized.append(tag)
-    return normalized
+    return list(
+        dict.fromkeys(
+            tag for item in value if isinstance(item, str) and (tag := item.strip())
+        )
+    )
+
+
+_SCOPE_FIELDS = (
+    "tenant_id",
+    "knowledge_base_id",
+    "document_id",
+    "document_version_id",
+    "section_id",
+    "index_version",
+)
+_SHARED_FIELDS = (
+    *_SCOPE_FIELDS,
+    "filename",
+    "file_type",
+    "page_number",
+    "acl_tags",
+)
 
 
 def _artifact_identity(value: dict) -> dict[str, str]:
-    identity = {
-        field: _scope_value(field, value.get(field))
-        for field in (
-            "tenant_id",
-            "knowledge_base_id",
-            "document_id",
-            "document_version_id",
-            "section_id",
-            "index_version",
-        )
-    }
-    content_hash = _scope_value("content_hash", value.get("content_hash"))
-    if not _SHA256_RE.fullmatch(content_hash):
-        raise ValueError("content_hash must be a SHA-256 hex digest")
-    identity["content_hash"] = content_hash
-    return identity
+    return {field: _scope_value(field, value.get(field)) for field in _SCOPE_FIELDS}
 
 
-def _is_current_artifact(value: dict) -> bool:
+def _valid_parent_row(value: dict) -> bool:
     try:
         _artifact_identity(value)
     except (TypeError, ValueError):
         return False
-    return True
+    if isinstance(value.get("text"), str):
+        return True
+    return (
+        "text" in value
+        and value["text"] is None
+        and value.get("chunk_level") == 2
+        and isinstance(value.get("parent_chunk_id"), str)
+        and bool(value["parent_chunk_id"])
+        and value["parent_chunk_id"] == value.get("root_chunk_id")
+    )
+
+
+def _can_share_text(root: dict | None, child: dict) -> TypeGuard[dict]:
+    """只沿同一来源、同一权限下的 L2 → L1 链接读取共享正文。"""
+    return (
+        child["chunk_level"] == 2
+        and root is not None
+        and root.get("chunk_level") == 1
+        and isinstance(root.get("text"), str)
+        and child["parent_chunk_id"] == child["root_chunk_id"] == root["chunk_id"]
+        and root["chunk_id"] == root.get("root_chunk_id")
+        and all(key in child and child[key] == root.get(key) for key in _SHARED_FIELDS)
+    )
 
 
 class ParentChunkStore:
@@ -85,24 +86,13 @@ class ParentChunkStore:
     @staticmethod
     def _to_dict(item: ParentChunk) -> dict:
         return {
+            **{field: getattr(item, field) for field in _SHARED_FIELDS},
             "text": item.text,
-            "filename": item.filename,
-            "file_type": item.file_type,
-            "file_path": item.file_path,
-            "page_number": item.page_number,
             "chunk_id": item.chunk_id,
             "parent_chunk_id": item.parent_chunk_id,
             "root_chunk_id": item.root_chunk_id,
             "chunk_level": item.chunk_level,
             "chunk_idx": item.chunk_idx,
-            "tenant_id": item.tenant_id,
-            "knowledge_base_id": item.knowledge_base_id,
-            "document_id": item.document_id,
-            "document_version_id": item.document_version_id,
-            "section_id": item.section_id,
-            "index_version": item.index_version,
-            "acl_tags": list(item.acl_tags or []),
-            "content_hash": item.content_hash,
         }
 
     @staticmethod
@@ -111,14 +101,14 @@ class ParentChunkStore:
 
     @staticmethod
     def _version_query(
-        db,
+        db: Session,
         *,
         tenant_id: str,
         knowledge_base_id: str,
         document_id: str,
         document_version_id: str,
         index_version: str | None,
-    ):
+    ) -> Query[ParentChunk]:
         query = db.query(ParentChunk).filter(
             ParentChunk.tenant_id == _scope_value("tenant_id", tenant_id),
             ParentChunk.knowledge_base_id
@@ -134,109 +124,156 @@ class ParentChunkStore:
             )
         return query
 
-    def upsert_documents(self, docs: List[dict]) -> int:
-        """写入/更新父级分块，返回写入条数。"""
-
-        if not docs:
-            return 0
-
-        db = SessionLocal()
-        upserted = 0
-        cache_payloads: list[tuple[str, dict]] = []
-        try:
-            for doc in docs:
-                chunk_id = (doc.get("chunk_id") or "").strip()
-                if not chunk_id:
-                    continue
-                identity = _artifact_identity(doc)
-
-                record = (
-                    db.query(ParentChunk)
-                    .filter(ParentChunk.chunk_id == chunk_id)
-                    .first()
-                )
-                payload = {
-                    "text": doc.get("text", ""),
+    def upsert_documents(self, docs: list[dict]) -> int:
+        """一次事务写入候选版本，提交成功后才批量预热缓存。"""
+        rows = []
+        for doc in docs:
+            chunk_id = (doc.get("chunk_id") or "").strip()
+            if not chunk_id:
+                continue
+            if not isinstance(doc.get("text"), str):
+                raise ValueError("父块必须提供正文")
+            rows.append(
+                {
+                    **_artifact_identity(doc),
+                    "chunk_id": chunk_id,
+                    "acl_tags": _acl_tags(doc.get("acl_tags")),
+                    "text": doc["text"],
                     "filename": doc.get("filename", ""),
                     "file_type": doc.get("file_type", ""),
-                    "file_path": doc.get("file_path", ""),
                     "page_number": int(doc.get("page_number", 0) or 0),
                     "parent_chunk_id": doc.get("parent_chunk_id", ""),
                     "root_chunk_id": doc.get("root_chunk_id", ""),
                     "chunk_level": int(doc.get("chunk_level", 0) or 0),
                     "chunk_idx": int(doc.get("chunk_idx", 0) or 0),
-                    "tenant_id": identity["tenant_id"],
-                    "knowledge_base_id": identity["knowledge_base_id"],
-                    "document_id": identity["document_id"],
-                    "document_version_id": identity["document_version_id"],
-                    "section_id": identity["section_id"],
-                    "index_version": identity["index_version"],
-                    "acl_tags": _acl_tags(doc.get("acl_tags")),
-                    "content_hash": identity["content_hash"],
-                    "updated_at": datetime.now(UTC).replace(tzinfo=None),
                 }
-                cache_payload = {"chunk_id": chunk_id, **payload}
-                cache_payload.pop("updated_at")
-                if record:
-                    for key, value in payload.items():
-                        setattr(record, key, value)
-                else:
-                    db.add(ParentChunk(chunk_id=chunk_id, **payload))
+            )
+        if not rows:
+            return 0
 
-                cache_payloads.append((chunk_id, cache_payload))
-                upserted += 1
+        # 在切成 SQL 批次之前按 ID 配对，输入顺序与批次边界不影响结果。
+        roots = {row["chunk_id"]: row for row in rows if row["chunk_level"] == 1}
+        for row in rows:
+            root = roots.get(row["parent_chunk_id"])
+            if _can_share_text(root, row) and row["text"] == root["text"]:
+                row["text"] = None
 
-            db.commit()
-            for chunk_id, cache_payload in cache_payloads:
-                cache.set_json(self._cache_key(chunk_id), cache_payload)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
-        return upserted
-
-    def get_documents_by_ids(self, chunk_ids: List[str]) -> List[dict]:
-        if not chunk_ids:
-            return []
-
-        ordered_results = {}
-        missing_ids = []
-        ordered_keys = []
-        for chunk_id in chunk_ids:
-            key = (chunk_id or "").strip()
-            if not key:
-                continue
-            ordered_keys.append(key)
-            cached = cache.get_json(self._cache_key(key))
-            if cached and _is_current_artifact(cached):
-                ordered_results[key] = cached
-            else:
-                if cached:
-                    cache.delete_strict(self._cache_key(key))
-                missing_ids.append(key)
-
-        if missing_ids:
-            db = SessionLocal()
-            try:
-                rows = (
-                    db.query(ParentChunk)
-                    .filter(ParentChunk.chunk_id.in_(missing_ids))
-                    .all()
+        # chunk_id 已包含文档版本。冲突时只允许同一作用域的幂等更新。
+        with SessionLocal.begin() as db:
+            for batch in batched(rows, 256):
+                stmt = insert(ParentChunk).values(list(batch))
+                incoming = stmt.excluded
+                upsert = stmt.on_conflict_do_update(
+                    index_elements=[ParentChunk.chunk_id],
+                    set_={col.name: col for col in incoming if col.name != "chunk_id"},
+                    where=(
+                        (ParentChunk.tenant_id == incoming.tenant_id)
+                        & (ParentChunk.knowledge_base_id == incoming.knowledge_base_id)
+                        & (ParentChunk.document_id == incoming.document_id)
+                        & (
+                            ParentChunk.document_version_id
+                            == incoming.document_version_id
+                        )
+                        & (ParentChunk.index_version == incoming.index_version)
+                    ),
                 )
-                for row in rows:
-                    payload = self._to_dict(row)
-                    if not _is_current_artifact(payload):
-                        continue
-                    ordered_results[row.chunk_id] = payload
-                    cache.set_json(self._cache_key(row.chunk_id), payload)
-            finally:
-                db.close()
+                written = db.scalars(upsert.returning(ParentChunk.chunk_id)).all()
+                if len(written) != len(batch):
+                    raise ValueError("父块 ID 已被其他租户或文档版本使用")
 
-        return [
-            ordered_results[item] for item in ordered_keys if item in ordered_results
-        ]
+        cache.set_many_json({self._cache_key(row["chunk_id"]): row for row in rows})
+        return len(rows)
+
+    def _cached_rows(self, ids: Iterable[str]) -> dict[str, dict]:
+        keys = {chunk_id: self._cache_key(chunk_id) for chunk_id in ids}
+        cached = cache.get_many_json(list(keys.values()))
+        results = {}
+        stale = []
+        for chunk_id, key in keys.items():
+            item = cached.get(key)
+            if (
+                isinstance(item, dict)
+                and item.get("chunk_id") == chunk_id
+                and _valid_parent_row(item)
+            ):
+                results[chunk_id] = item
+            elif item is not None:
+                stale.append(key)
+        if stale:
+            cache.delete_strict(*stale)
+        return results
+
+    def _load_rows(self, ids: list[str]) -> dict[str, dict]:
+        """冷缓存用主键关联把缺失的 L2 和共享的 L1 一次读回。"""
+        root = aliased(ParentChunk)
+        results = {}
+        with SessionLocal() as db:
+            pairs = (
+                db.query(ParentChunk, root)
+                .outerjoin(
+                    root,
+                    ParentChunk.text.is_(None)
+                    & (ParentChunk.parent_chunk_id == root.chunk_id),
+                )
+                .filter(ParentChunk.chunk_id.in_(ids))
+            )
+            for row, source in pairs:
+                item = self._to_dict(row)
+                _artifact_identity(item)
+                if item["text"] is None:
+                    parent = self._to_dict(source) if source is not None else None
+                    if not _can_share_text(parent, item):
+                        raise ValueError("父块正文的来源缺失或作用域不一致")
+                    results[row.parent_chunk_id] = parent
+                results[row.chunk_id] = item
+
+        if results:
+            cache.set_many_json(
+                {self._cache_key(key): item for key, item in results.items()}
+            )
+        return results
+
+    def get_documents_by_ids(self, chunk_ids: list[str]) -> list[dict]:
+        """按请求顺序还原原文。只额外批量读取本次未请求的共享根块。"""
+        ordered = [key for item in chunk_ids if (key := (item or "").strip())]
+        if not ordered:
+            return []
+        ids = dict.fromkeys(ordered)
+        rows = self._cached_rows(ids)
+        extra = {
+            item["parent_chunk_id"]
+            for item in rows.values()
+            if item["text"] is None and item["parent_chunk_id"] not in ids
+        }
+        if extra:
+            rows.update(self._cached_rows(extra))
+
+        # 根块与子块可能独立过期。缺失时按原请求回源，冲突时两边都失效。
+        invalid: set[str] = set()
+        for key in ids:
+            item = rows.get(key)
+            if item is None or item["text"] is not None:
+                continue
+            parent_id = item["parent_chunk_id"]
+            root = rows.get(parent_id)
+            if not _can_share_text(root, item):
+                rows.pop(key)
+                if root is not None:
+                    invalid.update((key, parent_id))
+        if invalid:
+            cache.delete_strict(*(self._cache_key(key) for key in invalid))
+            # 同批内也可能有别的引用指向冲突根块，整批从同一个数据库快照恢复。
+            rows.clear()
+
+        missing = [key for key in ids if key not in rows]
+        if missing:
+            rows.update(self._load_rows(missing))
+
+        for key in ids:
+            item = rows.get(key)
+            if item is not None and item["text"] is None:
+                rows[key] = {**item, "text": rows[item["parent_chunk_id"]]["text"]}
+        return [rows[key] for key in ordered if key in rows]
 
     def count_by_version(
         self,
@@ -247,8 +284,7 @@ class ParentChunkStore:
         document_version_id: str,
         index_version: str | None = None,
     ) -> int:
-        db = SessionLocal()
-        try:
+        with SessionLocal() as db:
             return self._version_query(
                 db,
                 tenant_id=tenant_id,
@@ -257,8 +293,6 @@ class ParentChunkStore:
                 document_version_id=document_version_id,
                 index_version=index_version,
             ).count()
-        finally:
-            db.close()
 
     def verify_version(
         self,
@@ -269,88 +303,37 @@ class ParentChunkStore:
         document_version_id: str,
         expected_chunk_ids: Iterable[str],
         index_version: str | None = None,
-    ) -> ParentVersionVerification:
+    ) -> IndexVersionVerification:
         """核验父块 ID、count、重复项和完整 artifact metadata。"""
 
-        expected_ids = tuple(expected_chunk_ids)
-        if any(not isinstance(item, str) or not item.strip() for item in expected_ids):
-            raise ValueError("expected_chunk_ids must contain non-empty strings")
-        if len(set(expected_ids)) != len(expected_ids):
-            raise ValueError("expected_chunk_ids must be unique")
-
-        normalized_tenant = _scope_value("tenant_id", tenant_id)
-        normalized_knowledge_base = _scope_value("knowledge_base_id", knowledge_base_id)
-        normalized_document = _scope_value("document_id", document_id)
-        normalized_version = _scope_value("document_version_id", document_version_id)
-        normalized_index = (
-            _scope_value("index_version", index_version)
-            if index_version is not None
-            else None
-        )
-
-        db = SessionLocal()
-        try:
+        expected = expected_chunk_set(expected_chunk_ids)
+        with SessionLocal() as db:
             rows = self._version_query(
                 db,
-                tenant_id=normalized_tenant,
-                knowledge_base_id=normalized_knowledge_base,
-                document_id=normalized_document,
-                document_version_id=normalized_version,
-                index_version=normalized_index,
+                tenant_id=tenant_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                document_version_id=document_version_id,
+                index_version=index_version,
             ).all()
-        finally:
-            db.close()
 
-        actual_ids = tuple(row.chunk_id for row in rows)
-        expected_set = set(expected_ids)
-        actual_set = set(actual_ids)
-        duplicate_ids = tuple(
-            sorted(
-                chunk_id for chunk_id, count in Counter(actual_ids).items() if count > 1
-            )
-        )
-        metadata_mismatch_ids = tuple(
-            sorted(
-                row.chunk_id
-                for row in rows
-                if row.tenant_id != normalized_tenant
-                or row.knowledge_base_id != normalized_knowledge_base
-                or row.document_id != normalized_document
-                or row.document_version_id != normalized_version
-                or not isinstance(row.section_id, str)
-                or not row.section_id.strip()
-                or not isinstance(row.index_version, str)
-                or not row.index_version.strip()
+        roots = {
+            row.chunk_id: self._to_dict(row) for row in rows if row.chunk_level == 1
+        }
+        mismatches = []
+        for row in rows:
+            item = self._to_dict(row)
+            if (
+                not isinstance(row.acl_tags, list)
+                or not _valid_parent_row(item)
                 or (
-                    normalized_index is not None
-                    and row.index_version != normalized_index
+                    row.text is None
+                    and not _can_share_text(roots.get(row.parent_chunk_id), item)
                 )
-                or not isinstance(row.acl_tags, list)
-                or not isinstance(row.content_hash, str)
-                or not _SHA256_RE.fullmatch(row.content_hash)
-            )
-        )
-        missing_ids = tuple(sorted(expected_set - actual_set))
-        unexpected_ids = tuple(sorted(actual_set - expected_set))
-        expected_count = len(expected_ids)
-        actual_count = len(actual_ids)
-        exact = (
-            not missing_ids
-            and not unexpected_ids
-            and not duplicate_ids
-            and not metadata_mismatch_ids
-            and expected_count == actual_count
-        )
-        return ParentVersionVerification(
-            expected_ids=expected_ids,
-            actual_ids=actual_ids,
-            missing_ids=missing_ids,
-            unexpected_ids=unexpected_ids,
-            duplicate_ids=duplicate_ids,
-            metadata_mismatch_ids=metadata_mismatch_ids,
-            expected_count=expected_count,
-            actual_count=actual_count,
-            exact=exact,
+            ):
+                mismatches.append(row.chunk_id)
+        return IndexVersionVerification.compare(
+            expected, (row.chunk_id for row in rows), mismatches
         )
 
     def delete_by_version(
@@ -364,8 +347,7 @@ class ParentChunkStore:
     ) -> int:
         """精确删除一个版本；缓存先删，失败时保留 DB 真相供重试。"""
 
-        db = SessionLocal()
-        try:
+        with SessionLocal.begin() as db:
             query = self._version_query(
                 db,
                 tenant_id=tenant_id,
@@ -374,17 +356,11 @@ class ParentChunkStore:
                 document_version_id=document_version_id,
                 index_version=index_version,
             )
-            rows = query.all()
-            chunk_ids = [row.chunk_id for row in rows]
+            chunk_ids = [
+                chunk_id for (chunk_id,) in query.with_entities(ParentChunk.chunk_id)
+            ]
             if not chunk_ids:
                 return 0
-            for chunk_id in chunk_ids:
-                cache.delete_strict(self._cache_key(chunk_id))
+            cache.delete_strict(*(self._cache_key(chunk_id) for chunk_id in chunk_ids))
             query.delete(synchronize_session=False)
-            db.commit()
             return len(chunk_ids)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()

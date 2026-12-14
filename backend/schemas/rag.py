@@ -1,7 +1,14 @@
-import re
-from typing import Any, List, Literal, Mapping, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+TRACE_CHUNK_FIELDS = (
+    "retrieved_chunks",
+    "initial_retrieved_chunks",
+    "rewrite_retrieved_chunks",
+    "hitl_targeted_retrieved_chunks",
+)
 
 
 class StrictSchema(BaseModel):
@@ -9,25 +16,23 @@ class StrictSchema(BaseModel):
 
 
 class RetrievedChunk(StrictSchema):
-    filename: str
+    filename: str = Field(min_length=1)
     file_type: Optional[str] = None
     page_number: Optional[str | int] = None
     text: Optional[str] = None
     score: Optional[float] = None
-    rrf_rank: Optional[int] = None
+    rrf_rank: Optional[int] = Field(default=None, ge=1)
+    candidate_rank: Optional[int] = Field(default=None, ge=1)
     rerank_score: Optional[float] = None
-    chunk_id: str
+    chunk_id: str = Field(min_length=1)
     parent_chunk_id: Optional[str] = None
     root_chunk_id: Optional[str] = None
     chunk_level: Optional[int] = None
     chunk_idx: Optional[int] = None
-    document_id: str
-    document_version_id: str
-    section_id: str
-    index_version: str
-    content_hash: str = Field(
-        pattern=r"^[0-9a-fA-F]{64}$",
-    )
+    document_id: str = Field(min_length=1)
+    document_version_id: str = Field(min_length=1)
+    section_id: str = Field(min_length=1)
+    index_version: str = Field(min_length=1)
     merged_from_children: Optional[bool] = None
     merged_child_count: Optional[int] = Field(default=None, ge=0)
 
@@ -38,12 +43,10 @@ class RetrievalTargetTrace(StrictSchema):
         max_length=160,
         pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,159}$",
     )
-    required: bool
-    mode: Literal["hybrid", "dense_fallback", "missing_optional"]
     hit_count: int = Field(ge=0)
 
 
-class RagTraceFields(StrictSchema):
+class RagSubTrace(StrictSchema):
     tool_used: Optional[bool] = None
     tool_name: Optional[str] = None
     query: Optional[str] = None
@@ -95,7 +98,6 @@ class RagTraceFields(StrictSchema):
     post_rerank_count: Optional[int] = None
     post_threshold_count: Optional[int] = None
     retrieval_empty: Optional[bool] = None
-    retrieval_degraded_code: Optional[str] = None
     provider_error_code: Optional[str] = None
     provider_error_stage: Optional[str] = None
     coverage_gap_codes: Optional[List[str]] = None
@@ -104,18 +106,11 @@ class RagTraceFields(StrictSchema):
     retrieval_pipeline: Optional[str] = None
     candidate_k: Optional[int] = None
     candidate_k_source: Optional[str] = None
-    candidate_k_config_error: Optional[str] = None
     retrieval_candidate_multiplier: Optional[int] = None
     retrieval_top_k: Optional[int] = None
     recall_count: Optional[int] = None
     deduplicated_recall_count: Optional[int] = None
-    retrieval_index_id: Optional[str] = Field(
-        default=None, min_length=1, max_length=128
-    )
     retrieval_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_required_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_optional_target_count: Optional[int] = Field(default=None, ge=0)
-    retrieval_optional_missing_count: Optional[int] = Field(default=None, ge=0)
     retrieval_target_results: Optional[List[RetrievalTargetTrace]] = None
     post_merge_candidate_count: Optional[int] = None
     candidate_count: Optional[int] = None
@@ -136,132 +131,20 @@ class RagTraceFields(StrictSchema):
     synthesis_merged_count: Optional[int] = None
 
 
-class RagSubTrace(RagTraceFields):
-    pass
-
-
-class RagTrace(RagTraceFields):
+class RagTrace(RagSubTrace):
     sub_traces: Optional[List[RagSubTrace]] = None
 
 
-class HitlResumeState(StrictSchema):
-    question: str = Field(min_length=1)
-    route: Literal["clarify", "scope_select"]
-    retrieval_status: Literal["needs_clarification", "needs_scope_selection"]
-    rewrite_count: int = Field(default=0, ge=0)
-    complexity: Optional[Literal["simple", "complex"]] = None
-    complexity_reason: Optional[str] = None
-    sub_questions: List[str] = Field(default_factory=list, max_length=4)
-    checkpoint_thread_id: Optional[str] = None
-    checkpoint_id: Optional[str] = None
-    interrupt_id: Optional[str] = None
-
-
-class PendingSkillPin(StrictSchema):
-    name: str = Field(
-        min_length=1,
-        max_length=64,
-        pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$",
-    )
-    version: str = Field(min_length=1, max_length=64)
-    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    source: str = Field(min_length=1, max_length=32)
-
-
-class PendingHitlState(StrictSchema):
-    id: str = Field(min_length=1)
-    original_question: str = Field(min_length=1)
-    prompt: str = Field(min_length=1)
-    options: List[str] = Field(default_factory=list)
-    route: Literal["clarify", "scope_select"]
-    retrieval_status: Literal["needs_clarification", "needs_scope_selection"]
-    answers: List[str] = Field(default_factory=list)
-    resume_state: HitlResumeState
-    skill_pin: Optional[PendingSkillPin] = None
-    created_at: str
-
-
-def _normalize_chunks(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    fields = RetrievedChunk.model_fields
-    normalized: list[dict] = []
-    for item in value:
-        if not isinstance(item, dict) or not item.get("filename"):
-            continue
-        chunk = {key: item[key] for key in fields if key in item}
-        content_hash = chunk.get("content_hash")
-        if content_hash is not None and (
-            not isinstance(content_hash, str)
-            or re.fullmatch(r"[0-9a-fA-F]{64}", content_hash) is None
-        ):
-            if chunk.get("document_version_id"):
-                # Versioned artifacts promise manifest identity. Corruption must
-                # fail closed instead of being persisted as an ambiguous trace.
-                RetrievedChunk.model_validate(chunk)
-            chunk.pop("content_hash", None)
-        normalized.append(
-            RetrievedChunk.model_validate(chunk).model_dump(exclude_none=True)
-        )
-    return normalized
-
-
-def _normalize_retrieval_targets(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    fields = RetrievalTargetTrace.model_fields
-    return [
-        RetrievalTargetTrace.model_validate(
-            {key: item[key] for key in fields if key in item}
-        ).model_dump()
-        for item in value
-        if isinstance(item, dict)
-    ]
-
-
-def _normalize_trace_fields(
-    trace: dict[str, Any], fields: Mapping[str, Any]
-) -> dict[str, Any]:
-    normalized = {key: trace[key] for key in fields if key in trace}
-    for key in (
-        "retrieved_chunks",
-        "initial_retrieved_chunks",
-        "rewrite_retrieved_chunks",
-        "hitl_targeted_retrieved_chunks",
-    ):
-        if key in normalized:
-            normalized[key] = _normalize_chunks(normalized[key])
-    if "retrieval_target_results" in normalized:
-        normalized["retrieval_target_results"] = _normalize_retrieval_targets(
-            normalized["retrieval_target_results"]
-        )
-    return normalized
-
-
 def normalize_rag_sub_trace(trace: dict | None) -> Optional[dict]:
-    if not isinstance(trace, dict) or not trace:
+    if not trace:
         return None
-    normalized = _normalize_trace_fields(trace, RagSubTrace.model_fields)
-    return RagSubTrace.model_validate(normalized).model_dump(exclude_none=True)
+    return RagSubTrace.model_validate(trace, extra="ignore").model_dump(
+        exclude_none=True
+    )
 
 
 def normalize_rag_trace(trace: dict | None) -> Optional[dict]:
-    if not isinstance(trace, dict) or not trace:
+    """只保留公开字段，引用的格式和文档版本由同一份契约校验。"""
+    if not trace:
         return None
-    normalized = _normalize_trace_fields(trace, RagTrace.model_fields)
-    if "sub_traces" in normalized:
-        sub_traces = (
-            normalized["sub_traces"]
-            if isinstance(normalized["sub_traces"], list)
-            else []
-        )
-        normalized["sub_traces"] = [
-            item
-            for item in (
-                normalize_rag_sub_trace(sub_trace)
-                for sub_trace in sub_traces
-                if isinstance(sub_trace, dict)
-            )
-            if item is not None
-        ]
-    return RagTrace.model_validate(normalized).model_dump(exclude_none=True)
+    return RagTrace.model_validate(trace, extra="ignore").model_dump(exclude_none=True)

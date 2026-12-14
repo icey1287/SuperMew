@@ -200,7 +200,8 @@ def test_dns_snapshot_contains_all_deduplicated_global_addresses() -> None:
         "8.8.8.8",
         "2606:4700:4700::1111",
     )
-    assert len(resolved.pin.fingerprint) == 64
+    assert resolved.pin.host == "public.research.dev"
+    assert resolved.pin.port == 443
 
 
 def test_system_resolver_uses_an_absolute_dns_name(monkeypatch) -> None:
@@ -341,7 +342,7 @@ def test_dns_pin_identity_is_stable_and_peer_must_match_snapshot() -> None:
         port=443,
         addresses=("8.8.8.8", "2606:4700:4700::1111"),
     )
-    assert first.fingerprint == second.fingerprint
+    assert first == second
 
     url_policy, _ = policy()
     resolved = url_policy.resolve("https://public.research.dev/")

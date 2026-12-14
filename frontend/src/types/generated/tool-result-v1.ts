@@ -13,7 +13,6 @@ export interface ToolArtifactV1 {
   media_type: string;
   uri?: string | null;
   size_bytes?: number | null;
-  sha256?: string | null;
   metadata?: Record<string, JsonValue>;
 }
 

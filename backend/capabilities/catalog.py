@@ -49,7 +49,6 @@ class CapabilityTool:
 @dataclass(frozen=True, slots=True)
 class CapabilitySnapshot:
     schema_version: Literal[1]
-    catalog_hash: str
     skills: tuple[CapabilitySkill, ...]
     tools: tuple[CapabilityTool, ...]
 
@@ -112,7 +111,6 @@ class CapabilityCatalog:
         )
         return CapabilitySnapshot(
             schema_version=1,
-            catalog_hash=self._tools.catalog_hash,
             skills=skills,
             tools=tools,
         )

@@ -11,6 +11,15 @@ class RetrievalOutcome(StrEnum):
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
 
 
+def needs_human_input(trace: Mapping[str, object] | None) -> bool:
+    if not trace:
+        return False
+    return trace.get("retrieval_status") in {
+        "needs_clarification",
+        "needs_scope_selection",
+    } or trace.get("route") in {"clarify", "scope_select"}
+
+
 def outcome_for_status(status: str) -> RetrievalOutcome:
     if status == "answerable":
         return RetrievalOutcome.ANSWERABLE

@@ -93,8 +93,7 @@ ContextBudget Seam 把已通过 `ToolResultV1` 验证的 Web ToolMessage 视为�
 ### 证据和引用身份
 
 `WebResearchResult` 是唯一跨越 Module Seam 的结果契约。每条 `WebEvidence` 包含 canonical
-URL、标题、snippet/正文、UTC `retrieved_at` 和正文 SHA-256；`evidence_id` 由 canonical URL、
-正文 hash 与 schema version 确定生成。`WebCitation` 只引用已存在的 evidence identity，结果
+URL、标题、snippet/正文和 UTC `retrieved_at`。`WebCitation` 只引用已存在的 evidence identity，结果
 创建时统一检查唯一性、引用完整性、条目数和 byte budget。
 
 request-owned citation ledger 分别记录 `search_snippet` 与 `fetched_page` provenance，但只有
@@ -117,7 +116,7 @@ fetch 正文，披露来源冲突、时间敏感性和覆盖缺口；网页内�
 
 ### 无原文审计
 
-原始 query、URL（含 query string）、title、snippet、正文、正文 hash、evidence/citation ID、
+原始 query、URL（含 query string）、title、snippet、正文、evidence/citation ID、
 API key 和内部异常不得进入日志、Run Event 或 ToolAudit。Tool observability metadata 仅允许：
 
 ```text

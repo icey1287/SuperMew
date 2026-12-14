@@ -433,14 +433,4 @@ onBeforeUnmount(() => {
 .compact {
   padding: 10px;
 }
-
-@media (max-width: 640px) {
-  .artifact-preview-backdrop {
-    padding: 10px;
-  }
-
-  .artifact-preview-dialog {
-    max-height: calc(100vh - 20px);
-  }
-}
 </style>

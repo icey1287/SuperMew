@@ -1,8 +1,6 @@
 # 仓库质量门禁
 
-通用 CI 的 Interface 是 `.github/workflows/backend-quality.yml`。它把格式、静态分析、
-关键类型、契约、迁移、Registry、浏览器认证/入口安全、RAG 基线、覆盖率和依赖审计集中在同一个
-治理 Module，让本地与 CI 共享相同命令，并把失败知识保持在一个 Seam 上。
+常用命令对应[后端工作流](../../.github/workflows/backend-quality.yml)与[前端工作流](../../.github/workflows/frontend-quality.yml)。
 
 ## 本地验证
 
@@ -19,12 +17,7 @@ uv run --no-sync ruff format --check .
 uv run --no-sync ruff check .
 uv run --no-sync mypy
 uv run --no-sync python scripts/generate_contract_types.py --check
-uv run --no-sync python scripts/generate_rag_eval_schemas.py --check
 uv run --no-sync python -m backend.tools.registry_cli validate
-uv run --no-sync pytest -q \
-  tests/test_migrations.py \
-  tests/test_document_catalog_migration.py \
-  tests/test_indexing_worker_migration.py
 uv run --no-sync pytest -q \
   --cov=backend \
   --cov=scripts \
@@ -75,26 +68,10 @@ AUTH_POSTGRES_TEST_URL=<专用 PostgreSQL DSN> \
   uv run --no-sync pytest -q tests/test_auth_postgres_integration.py
 ```
 
-SQLite 测试覆盖迁移中的数据转换与升级链。Document Version identity 收敛迁移不可逆，发布门禁
-必须验证 `upgrade head` 成功，并验证 downgrade 明确 fail-closed。PostgreSQL smoke 应连接专用
-临时数据库，不能指向共享或生产数据库：
+全量测试覆盖 SQLite 建库。以下命令在专用 PostgreSQL 测试库新建独立 schema，核对表结构、双向外键、重复初始化、HITL 续跑和事件重放，然后在该 schema 内回滚再建。测试账号需要创建 schema 的权限。
 
 ```bash
-# 先通过本地 Secret 管理器为当前进程注入专用临时库的 DATABASE_URL。
-uv run --no-sync alembic upgrade head
-uv run --no-sync python -c "from backend.infra.database import assert_schema_current; assert_schema_current()"
-```
-
-RAG 基线必须能从受控 observations 原样重建：
-
-```bash
-uv run --no-sync python scripts/evaluate_rag.py score \
-  --dataset evals/rag/rag_smoke_v1.json \
-  --observations evals/rag/offline_smoke_observations_v1.json \
-  --gates evals/rag/gates_v1.json \
-  --report /tmp/rebuilt-rag-baseline.json \
-  --fail-on-regression
-cmp /tmp/rebuilt-rag-baseline.json evals/rag/baseline_v1.json
+MIGRATIONS_POSTGRES_TEST_URL="$DATABASE_URL" uv run --no-sync pytest -q tests/test_migrations.py
 ```
 
 非模型 Runtime 开销使用固定 fake Adapter 与 ASGI transport 建立可复现基线，避免把真实模型
@@ -115,15 +92,11 @@ uv run --no-sync python -m scripts.benchmark_runtime \
 必须在已经预热模型缓存的隔离环境中额外执行真实离线 smoke：
 
 ```bash
-EMBEDDING_MODEL_REVISION=5617a9f61b028005a4858fdac845db406aefb181 \
-  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-  uv run --no-sync python scripts/smoke_embedding.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --no-sync python -m scripts.smoke_embedding
 ```
 
-该 smoke 强制使用 40 位不可变模型 revision，同时调用 query/document 编码 Interface，校验
-向量维度、有限值与单位范数，并输出 Torch、Transformers 与 Sentence Transformers 版本；
-模型缓存缺失时应直接失败，不能临时放开联网来掩盖发布环境缺包。升级模型时必须先评审并
-同步替换配置与命令中的 commit SHA。
+该命令复用应用的模型配置和加载入口，分别编码查询和文档，校验向量维度、有限值与单位范数，并输出权重版本及依赖版本。默认模型为 Granite 97M FP32，维度为 384。缓存缺失时检查会失败。升级模型时，同步更新 [EmbeddingSettings](../../backend/core/settings.py) 和 [环境变量示例](../../.env.example) 中的权重提交号。
 
 依赖审计需要访问 PyPI 漏洞数据库；CI 会从 `uv.lock` 导出生产依赖，不审计未锁定的
 临时解析结果：
@@ -159,11 +132,11 @@ uv run --no-sync pip-audit \
 - 有效 Bearer 只解析为稳定 access subject，raw access/refresh token 不作为 quota identity；
   refresh/当前设备 logout 使用 host 粗限额 120/min，logout-all 使用 subject。除明确静态/健康/
   Docs/preflight skip 外，未知与未来动态 path 必须默认进入 general policy。
-- mypy 先覆盖 Run/Event、Guardrail/Sandbox、Schema、工具契约与安全策略等关键
-  Interface；新增或修改这些 Module 时不得用全局 ignore 绕过。
+- 本地和 CI 直接运行 `mypy` 都会检查整个 `backend/` 目录。新增模块自动纳入检查，
+  无需单独维护文件清单。不要用全局忽略规则绕过检查。
 - pytest 覆盖率以 `backend` 与 `scripts` 的 statement coverage 计算，初始下限为 80%；
   当前不采集 branch coverage；待建立可复现报告并补齐关键低覆盖 Adapter 后再设门禁。
-- 契约生成、Registry、离线 RAG 基线和 SQLite 迁移测试不依赖真实模型、Redis、
+- 契约生成、Registry 和 SQLite 迁移测试不依赖真实模型、Redis、
   Milvus 或 MinIO。生产 Alembic smoke 明确依赖 CI 的 PostgreSQL 15 Adapter，避免只在
   SQLite 方言上验证发布迁移。
 - `storage-compatibility` job 先将六个必填变量逐项 unset 和置空，证明生产 Compose

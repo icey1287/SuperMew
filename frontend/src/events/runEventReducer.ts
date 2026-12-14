@@ -60,7 +60,6 @@ export interface RunArtifactState {
   mediaType: string;
   uri: string | null;
   sizeBytes: number | null;
-  sha256: string | null;
   toolName: string | null;
   toolCallId: string | null;
   sequence: number;
@@ -143,13 +142,9 @@ function toolTimelineId(data: UnknownRecord, sequence: number): string {
 }
 
 function replaceTimelineItem(next: RunEventState, item: RunTimelineItem): void {
-  const existingIndex = next.timeline.findIndex((candidate) => candidate.id === item.id);
-  if (existingIndex < 0) {
-    next.timeline = [...next.timeline, item];
-    return;
-  }
-  const timeline = [...next.timeline];
-  timeline[existingIndex] = { ...timeline[existingIndex], ...item };
+  // 同一行只展示最新状态。续跑产生的新进度必须排在本次 run.started 之后。
+  const timeline = next.timeline.filter((entry) => entry.id !== item.id);
+  timeline.push(item);
   next.timeline = timeline;
 }
 
@@ -161,9 +156,11 @@ function settleRunningTimelineItems(
   next: RunEventState,
   status: Extract<RunTimelineStatus, 'completed' | 'failed'>
 ): void {
-  next.timeline = next.timeline.map((item) =>
-    item.status === 'running' ? { ...item, status } : item
-  );
+  next.timeline = next.timeline.map((item) => {
+    if (item.status !== 'running') return item;
+    const title = item.eventType === 'tool.started' ? '已发起工具调用' : item.title;
+    return { ...item, status, title };
+  });
 }
 
 function baseTimelineItem(
@@ -171,11 +168,12 @@ function baseTimelineItem(
   data: UnknownRecord,
   values: Pick<RunTimelineItem, 'id' | 'kind' | 'status' | 'title'>
 ): RunTimelineItem {
+  const detail = timelineDetail(data);
   return {
     ...values,
     sequence: event.sequence,
     eventType: String(event.type),
-    detail: timelineDetail(data),
+    detail: detail === values.title ? null : detail,
     timestamp: event.timestamp,
     toolName: safeString(data.tool_name),
     toolCallId: safeString(data.tool_call_id),
@@ -198,7 +196,6 @@ function artifactState(event: RuntimeRunEvent, data: UnknownRecord): RunArtifact
     mediaType,
     uri: safeString(data.uri),
     sizeBytes: safeNonNegativeInteger(data.size_bytes),
-    sha256: safeString(data.sha256),
     toolName: safeString(data.tool_name),
     toolCallId: safeString(data.tool_call_id),
     sequence: event.sequence,
@@ -353,7 +350,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: `run:started:${event.sequence}`,
           kind: 'run',
           status: 'running',
-          title: '开始执行',
+          title: safeString(data.resume_checkpoint_id) ? '根据补充继续检索' : '开始执行',
         })
       );
       break;
@@ -484,7 +481,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
             id: toolTimelineId(data, event.sequence),
             kind: 'tool',
             status: 'running',
-            title: safeString(step.label) || `${safeString(data.tool_name) || '工具'}执行中`,
+            title: safeString(step.label) || '工具执行中',
           })
         );
       }
@@ -509,10 +506,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: event.type === 'tool.denied' ? 'denied' : 'failed',
-          title:
-            event.type === 'tool.denied'
-              ? `${safeString(data.tool_name) || '工具'}未获允许`
-              : `${safeString(data.tool_name) || '工具'}执行失败`,
+          title: event.type === 'tool.denied' ? '工具调用未获允许' : '工具执行失败',
         }),
         error: next.toolFailures[next.toolFailures.length - 1].error,
       });
@@ -546,7 +540,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: 'running',
-          title: `${safeString(data.tool_name) || '工具'}开始执行`,
+          title: '正在调用工具',
         })
       );
       break;
@@ -557,7 +551,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: toolTimelineId(data, event.sequence),
           kind: 'tool',
           status: 'completed',
-          title: `${safeString(data.tool_name) || '工具'}执行完成`,
+          title: '工具执行完成',
         })
       );
       break;

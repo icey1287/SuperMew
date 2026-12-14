@@ -8,7 +8,9 @@ import json
 import logging
 import signal
 from collections.abc import Sequence
+from contextlib import ExitStack
 from threading import Event
+from types import FrameType
 
 from backend.env import load_env
 
@@ -18,6 +20,7 @@ load_env()
 from backend.core.settings import get_settings
 from backend.documents.catalog import CleanupBuild, CleanupJobStatus, DocumentCatalog
 from backend.documents.worker import IndexingWorker
+from backend.indexing.milvus_client import get_milvus_store
 from backend.infra.database import init_db
 from backend.providers.runtime import provider_runtime
 
@@ -110,7 +113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     stop_event = Event()
 
-    def request_stop(signum, _frame) -> None:
+    def request_stop(signum: int, _frame: FrameType | None) -> None:
         logger.info("indexing worker draining", extra={"signal": signum})
         stop_event.set()
 
@@ -118,13 +121,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGINT, request_stop)
 
     settings.storage.upload_dir.mkdir(parents=True, exist_ok=True)
-    provider_runtime.start_sync()
-    worker = IndexingWorker()
-    try:
-        worker.run_forever(stop_event)
-        return 0
-    finally:
-        provider_runtime.close_sync()
+    with ExitStack() as resources:
+        provider_runtime.start_sync()
+        resources.callback(provider_runtime.close_sync)
+        resources.callback(get_milvus_store().close)
+        IndexingWorker().run_forever(stop_event)
+    return 0
 
 
 if __name__ == "__main__":

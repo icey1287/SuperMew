@@ -147,7 +147,7 @@ def test_web_search_registers_source_id_and_hides_server_only_fields() -> None:
     def cancelled() -> bool:
         return False
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-search")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-search")
     context.configure_provider_runtime(
         deadline_at=1234.5,
         cancellation_probe=cancelled,
@@ -228,7 +228,7 @@ def test_web_search_applies_visible_count_and_snippet_only_budgets() -> None:
         ):
             return server_result
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-budget")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-budget")
     registry = build_default_tool_registry(
         web_research_settings=settings,
         web_runtime=Runtime(),
@@ -303,7 +303,7 @@ def test_web_fetch_resolves_source_and_uses_original_query_when_omitted() -> Non
             )
             return fetched_result
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-fetch")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-fetch")
     context.configure_provider_runtime(
         deadline_at=55.0, cancellation_probe=lambda: False
     )
@@ -368,7 +368,7 @@ def test_web_fetch_prefers_explicit_query() -> None:
             observed_queries.append(query)
             return _result(content="specific chunk")
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-query")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-query")
     registry = build_default_tool_registry(
         web_research_settings=_settings(),
         web_runtime=Runtime(),
@@ -418,7 +418,7 @@ def test_web_search_does_not_consume_the_run_local_web_fetch_budget() -> None:
         fetch_response_max_bytes=1_400,
         fetch_run_total_max_bytes=2_800,
     )
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-fetch-budget")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-fetch-budget")
     registry = build_default_tool_registry(
         web_research_settings=settings,
         web_runtime=Runtime(),
@@ -463,7 +463,7 @@ def test_repeated_search_reuses_source_id_for_same_url() -> None:
         ):
             return server_result
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-reuse")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-reuse")
     registry = build_default_tool_registry(
         web_research_settings=_settings(),
         web_runtime=Runtime(),
@@ -500,7 +500,7 @@ def test_web_runtime_stable_error_is_preserved_without_sensitive_details() -> No
                 safe_details={"source_count": 0},
             )
 
-    context = RunRequestContext.for_sync(user_id="alice", thread_id="web-failure")
+    context = RunRequestContext.create(user_id="alice", thread_id="web-failure")
     registry = build_default_tool_registry(
         web_research_settings=_settings(),
         web_runtime=Runtime(),

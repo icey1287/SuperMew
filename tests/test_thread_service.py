@@ -8,12 +8,11 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.threads.repository import MessageAppend, ThreadRepository
+from backend.threads.repository import ThreadRepository
 from backend.core.errors import AppError, ErrorCode
-from backend.db.models import Base, Thread, Run, User
+from backend.db.models import Base, Message, Thread, Run, User
 from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
-from tests.support import static_model_control
 from backend.runs.state import RunStatus
 from backend.threads.contracts import THREAD_ID_PATTERN
 from backend.threads.service import ThreadService
@@ -79,16 +78,19 @@ def test_internal_explicit_identity_uses_shared_validation(thread_environment) -
 def test_recent_messages_start_from_latest_and_page_backwards(
     thread_environment,
 ) -> None:
-    _, _, conversations, threads, _ = thread_environment
+    _, session_factory, _, threads, _ = thread_environment
     threads.create_thread(username="alice", thread_id="thread_recent")
-    for index in range(1, 6):
-        conversations.append_message(
-            "alice",
-            "thread_recent",
-            MessageAppend(
-                role="human" if index % 2 else "ai",
+    with session_factory.begin() as db:
+        thread = db.query(Thread).filter(Thread.thread_id == "thread_recent").one()
+        db.add_all(
+            Message(
+                thread_ref_id=thread.id,
+                sequence=index,
+                message_type="human" if index % 2 else "ai",
                 content=str(index),
-            ),
+                status="completed",
+            )
+            for index in range(1, 6)
         )
 
     latest = threads.recent_messages(
@@ -138,7 +140,7 @@ def test_thread_list_aggregates_active_run_without_n_plus_one(
     engine, _, _, threads, run_repository = thread_environment
     threads.create_thread(username="alice", thread_id="thread_active")
     threads.create_thread(username="alice", thread_id="thread_idle")
-    RunService(run_repository, model_control=static_model_control).create_run(
+    RunService(run_repository).create_run(
         username="alice",
         thread_id="thread_active",
         message="question",
@@ -192,7 +194,6 @@ def test_delete_fails_closed_for_every_nonterminal_status(
                 user_id=user.id,
                 status=run_status,
                 idempotency_key=f"request-{run_status}",
-                request_hash="a" * 64,
             )
         )
 
@@ -223,7 +224,6 @@ def test_delete_is_owner_scoped_and_allows_terminal_history(
                 user_id=user.id,
                 status=RunStatus.SUCCEEDED.value,
                 idempotency_key="request-terminal",
-                request_hash="b" * 64,
             )
         )
 
@@ -234,7 +234,7 @@ def test_run_requires_owned_thread_and_versions_only_appended_messages(
     thread_environment,
 ) -> None:
     _, session_factory, _, threads, run_repository = thread_environment
-    runs = RunService(run_repository, model_control=static_model_control)
+    runs = RunService(run_repository)
 
     with pytest.raises(AppError) as missing:
         runs.create_run(

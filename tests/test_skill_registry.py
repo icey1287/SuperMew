@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-import hashlib
-import json
 import os
 from pathlib import Path
 
@@ -81,26 +79,7 @@ def test_load_catalog_activate_and_freeze_content(tmp_path: Path) -> None:
     assert first.pin == second.pin
     assert first.allowed_tools == frozenset({"query_data"})
 
-    canonical_manifest = json.dumps(
-        {
-            "allowed_tools": ["query_data"],
-            "description": "Analyze trusted data.",
-            "entrypoint": "SKILL.md",
-            "name": "analysis",
-            "required_roles": [],
-            "required_secrets": [],
-            "schema_version": 1,
-            "version": "1.2.3",
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
-    expected_hash = hashlib.sha256(
-        canonical_manifest + b"\x00# Analysis\nUse the approved query tool."
-    ).hexdigest()
-    assert first.pin.content_hash == expected_hash
-    assert first.pin.sha256 == expected_hash
+    assert asdict(first.pin) == {"name": "analysis", "version": "1.2.3"}
 
 
 def test_catalog_and_activation_enforce_roles_and_secret_names(tmp_path: Path) -> None:
@@ -164,7 +143,6 @@ def test_control_plane_catalog_explains_availability_without_secret_details(
     projection = asdict(available)
     assert "required_secrets" not in projection
     assert "content" not in projection
-    assert "content_hash" not in projection
     assert "DATABASE_DSN" not in str(projection)
 
 
@@ -189,7 +167,7 @@ def test_activation_requires_matching_immutable_pin(tmp_path: Path) -> None:
             "analysis",
             SkillAccess(),
             "replay",
-            expected_pin=SkillPin("analysis", "1.2.3", "0" * 64),
+            expected_pin=SkillPin("analysis", "1.2.4"),
         )
 
 
@@ -288,7 +266,7 @@ def test_session_describe_activates_and_context_uses_progressive_disclosure(
     active_context = session.active_context()
     assert activated.source == "describe_skill"
     assert "Never render before activation. &lt;unsafe&gt;&amp;" in active_context
-    assert activated.pin.content_hash in active_context
+    assert f'version="{activated.version}"' in active_context
     assert "required_secrets" not in active_context
 
 
@@ -342,6 +320,14 @@ def test_skill_version_and_activation_source_fit_the_run_snapshot(
     registry = SkillRegistry.load(valid_root, {"query_data"})
     with pytest.raises(SkillRegistryError, match="invalid skill activation source"):
         registry.activate("analysis", SkillAccess(), "s" * 33)
+
+
+def test_yaml_alias_cannot_supply_a_manifest_field(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path, description="&label Analysis", extra_manifest="alias: *label"
+    )
+    with pytest.raises(SkillRegistryError, match="invalid skill manifest YAML"):
+        SkillRegistry.load(tmp_path, {"query_data"})
 
 
 def test_manifest_rejects_extra_duplicate_and_unknown_tool(tmp_path: Path) -> None:
@@ -544,7 +530,7 @@ def test_concurrent_same_skill_activation_is_idempotent(tmp_path: Path) -> None:
             )
         )
 
-    assert len({item.pin.content_hash for item in activated}) == 1
+    assert len({item.pin for item in activated}) == 1
     assert len(callbacks) == 1
 
 
@@ -617,12 +603,10 @@ def test_registry_rejects_missing_skill_and_example_skill_loads() -> None:
             "sql_query",
             "web_search",
             "web_fetch",
-            "sandbox_execute",
         },
     )
     assert registry.names == (
         "knowledge-base",
-        "sandbox",
         "sql-assistant",
         "web-research",
     )

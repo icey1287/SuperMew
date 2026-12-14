@@ -73,7 +73,6 @@
           >
             {{ filter.label }}
           </button>
-          <span v-if="store.catalog">目录 {{ store.catalog.catalog_hash.slice(0, 8) }}</span>
         </div>
 
         <div
@@ -356,7 +355,6 @@ const selectSkill = (skillName: string | null) => {
 const toolIcon = (group: string) => {
   if (group.includes('web')) return 'fa-solid fa-globe';
   if (group === 'sql') return 'fa-solid fa-database';
-  if (group.includes('sandbox')) return 'fa-solid fa-terminal';
   if (group === 'knowledge') return 'fa-regular fa-bookmark';
   return 'fa-solid fa-screwdriver-wrench';
 };
@@ -387,7 +385,6 @@ const scopeLabel = (scope: string) => {
     none: '无额外资源',
     'public-web': '公开网页',
     'private-data-read': '私有数据只读',
-    'code-execution': '隔离代码执行',
     'knowledge-read': '知识库只读',
   };
   return labels[scope] || scope;
@@ -549,13 +546,6 @@ const rolesLabel = (roles: string[]) =>
 
 .capability-filter-row button {
   padding: 5px 9px;
-}
-
-.capability-filter-row > span {
-  margin-left: auto;
-  color: var(--muted-strong);
-  font-family: 'SFMono-Regular', Consolas, monospace;
-  font-size: var(--font-micro);
 }
 
 .capability-content {
@@ -835,44 +825,5 @@ const rolesLabel = (roles: string[]) =>
 
 .capability-state.is-compact {
   min-height: 220px;
-}
-
-@media (max-width: 760px) {
-  .capability-backdrop {
-    padding: 8px;
-  }
-
-  .capability-center {
-    height: calc(100vh - 16px);
-    border-radius: 18px;
-  }
-
-  .capability-center-header,
-  .capability-content {
-    padding-inline: 16px;
-  }
-
-  .capability-toolbar {
-    grid-template-columns: 1fr;
-    padding-inline: 16px;
-  }
-
-  .capability-filter-row {
-    padding-inline: 16px;
-  }
-
-  .skill-grid,
-  .tool-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .skill-card.is-general {
-    grid-template-columns: 38px minmax(0, 1fr);
-  }
-
-  .skill-card.is-general > button {
-    grid-column: 2;
-    justify-self: start;
-  }
 }
 </style>

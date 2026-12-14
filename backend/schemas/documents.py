@@ -10,18 +10,12 @@ class DocumentInfo(BaseModel):
     document_id: str | None = None
     current_version_id: str | None = None
     pending_version_id: str | None = None
-    version_number: int | None = None
     status: str = "pending"
     parent_chunk_count: int = 0
     size_bytes: int = 0
     uploaded_at: str | None = None
-    build_fingerprint: str | None = None
-    parser_version: str | None = None
-    chunker_version: str | None = None
-    embedding_model: str | None = None
     index_version: str | None = None
     vector_collection: str | None = None
-    error_code: str | None = None
 
 
 class DocumentListResponse(BaseModel):
@@ -34,7 +28,6 @@ class DocumentUploadStartResponse(BaseModel):
     message: str
     document_id: str | None = None
     document_version_id: str | None = None
-    version_number: int | None = None
     status: str = "pending"
 
 
@@ -46,7 +39,7 @@ class UploadStepInfo(BaseModel):
     message: str = ""
 
 
-class DocumentUploadJobResponse(BaseModel):
+class _DocumentJobResponse(BaseModel):
     job_id: str
     filename: str
     status: str
@@ -54,8 +47,6 @@ class DocumentUploadJobResponse(BaseModel):
     message: str
     document_id: str | None = None
     document_version_id: str | None = None
-    cleanup_job_id: str | None = None
-    dead_letter_job_ids: list[str] = Field(default_factory=list)
     total_chunks: int = 0
     processed_chunks: int = 0
     error: str | None = None
@@ -74,5 +65,12 @@ class DocumentDeleteStartResponse(BaseModel):
     message: str
 
 
-class DocumentDeleteJobResponse(DocumentUploadJobResponse):
-    pass
+class DocumentUploadJobResponse(_DocumentJobResponse):
+    encoded_chunks: int = 0
+    chunks_per_second: float | None = None
+    eta_seconds: int | None = None
+
+
+class DocumentDeleteJobResponse(_DocumentJobResponse):
+    cleanup_job_id: str | None = None
+    dead_letter_job_ids: list[str] = Field(default_factory=list)

@@ -5,16 +5,15 @@ from collections.abc import Iterable
 from functools import partial
 from typing import Annotated, Literal
 
-from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.core.settings import (
-    SandboxSettings,
     SqlAssistantSettings,
     WebResearchSettings,
 )
-from backend.tools.sandbox import SANDBOX_METADATA_KEYS
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
+from backend.tools.control import describe_skill, tool_search
+from backend.tools.knowledge import search_knowledge_base
 from backend.tools.registry import (
     ToolDescriptor,
     ToolExposure,
@@ -29,11 +28,11 @@ from backend.tools.sql import (
 )
 from backend.tools.web import (
     WEB_RESEARCH_METADATA_KEYS,
-    WebResearchRuntime,
     make_web_fetch,
     make_web_search,
 )
 from backend.tools.weather import make_weather_tool
+from backend.web_research.runtime import WebResearchRuntime
 
 
 class _StrictInput(BaseModel):
@@ -101,46 +100,19 @@ class WebFetchInput(_StrictInput):
     query: str | None = Field(default=None, min_length=1, max_length=16_384)
 
 
-class SandboxExecuteInput(_StrictInput):
-    language: Literal["python", "sh"]
-    source: str = Field(min_length=1, max_length=4_194_304)
-
-
 _STRING_OUTPUT_SCHEMA = {"type": "string"}
-
-
-def _control_placeholder(name: str):
-    def build(_request_context):
-        raise RuntimeError(f"control tool {name} requires a request-owned override")
-
-    return build
-
-
-def _knowledge_placeholder(_request_context):
-    @tool("search_knowledge_base")
-    def search_knowledge_base(query: str) -> str:
-        """Search the current Document Version Catalog."""
-
-        del query
-        raise RuntimeError(
-            "search_knowledge_base requires the Run-owned checkpoint Adapter"
-        )
-
-    return search_knowledge_base
 
 
 def build_default_tool_registry(
     *,
     sql_assistant_settings: SqlAssistantSettings | None = None,
     web_research_settings: WebResearchSettings | None = None,
-    sandbox_settings: SandboxSettings | None = None,
     sql_runtime: SqlAssistantRuntime | None = None,
     web_runtime: WebResearchRuntime | None = None,
     freeze: bool = True,
 ) -> ToolRegistry:
     sql_settings = sql_assistant_settings or SqlAssistantSettings()
     web_settings = web_research_settings or WebResearchSettings()
-    sandbox_config = sandbox_settings or SandboxSettings()
     web_search_schema = WebSearchInput.model_json_schema()
     web_search_schema["properties"]["query"]["maxLength"] = web_settings.max_query_bytes
     web_search_schema["properties"]["max_results"].update(
@@ -156,10 +128,6 @@ def build_default_tool_registry(
         + web_settings.search_model_visible_results
         * (web_settings.max_title_bytes + web_settings.max_url_bytes + 128)
         + 4_096
-    )
-    sandbox_schema = SandboxExecuteInput.model_json_schema()
-    sandbox_schema["properties"]["source"]["maxLength"] = (
-        sandbox_config.max_source_bytes
     )
     registry = ToolRegistry()
     registry.register(
@@ -180,7 +148,7 @@ def build_default_tool_registry(
             result_size_limit=524_288,
             resource_scope="knowledge-read",
         ),
-        _knowledge_placeholder,
+        lambda _: search_knowledge_base,
         exposure=ToolExposure.RESIDENT,
     )
     registry.register(
@@ -225,7 +193,7 @@ def build_default_tool_registry(
                 {"skill_name", "skill_version", "activation_source"}
             ),
         ),
-        _control_placeholder("describe_skill"),
+        lambda _: describe_skill,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(
@@ -247,7 +215,7 @@ def build_default_tool_registry(
             resource_scope="none",
             observability_metadata_keys=frozenset({"revealed_count"}),
         ),
-        _control_placeholder("tool_search"),
+        lambda _: tool_search,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(
@@ -373,35 +341,6 @@ def build_default_tool_registry(
         ),
         exposure=ToolExposure.DEFERRED,
     )
-    registry.register(
-        ToolDescriptor(
-            name="sandbox_execute",
-            description=(
-                "Execute bounded Python or shell source in a Run-owned, "
-                "network-disabled isolated Sandbox."
-            ),
-            group="sandbox-execution",
-            version="1.0.0",
-            input_schema=sandbox_schema,
-            output_schema=TOOL_RESULT_V1_SCHEMA,
-            timeout=(
-                sandbox_config.timeout_seconds
-                + sandbox_config.cleanup_timeout_seconds
-                + 1.0
-            ),
-            max_concurrency=sandbox_config.max_concurrency,
-            idempotent=False,
-            required_roles=frozenset({"admin"}),
-            required_secrets=frozenset({"SANDBOX_RUNTIME"}),
-            requires_approval=True,
-            network_policy="none",
-            result_size_limit=sandbox_config.max_output_bytes + 65_536,
-            resource_scope="code-execution",
-            observability_metadata_keys=SANDBOX_METADATA_KEYS,
-        ),
-        _control_placeholder("sandbox_execute"),
-        exposure=ToolExposure.DEFERRED,
-    )
     if freeze:
         registry.freeze()
     return registry
@@ -412,7 +351,6 @@ def configured_secret_names(
     *,
     sql_assistant_settings: SqlAssistantSettings | None = None,
     web_research_settings: WebResearchSettings | None = None,
-    sandbox_settings: SandboxSettings | None = None,
     additional_secret_names: Iterable[str] = (),
 ) -> frozenset[str]:
     required: set[str] = set()
@@ -433,11 +371,6 @@ def configured_secret_names(
         if name == "WEB_RESEARCH_RUNTIME":
             web_settings = web_research_settings or WebResearchSettings()
             if web_settings.enabled:
-                configured.add(name)
-            continue
-        if name == "SANDBOX_RUNTIME":
-            sandbox_config = sandbox_settings or SandboxSettings()
-            if sandbox_config.enabled and sandbox_config.docker_image:
                 configured.add(name)
             continue
         if os.getenv(name, "").strip():

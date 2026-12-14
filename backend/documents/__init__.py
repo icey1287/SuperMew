@@ -1,7 +1,5 @@
 from backend.documents.catalog import (
-    BuildProfile,
     CleanupBuild,
-    CleanupCandidate,
     CleanupJobExecution,
     CleanupJobRecord,
     CleanupJobStatus,
@@ -13,9 +11,7 @@ from backend.documents.catalog import (
     IndexJobExecution,
     IndexJobStatus,
     KnowledgeBaseRecord,
-    ManifestEntry,
     PublicationResult,
-    RetrievalCatalogSnapshot,
     RetirementResult,
     UploadReservation,
     VersionBuild,
@@ -25,8 +21,6 @@ from backend.documents.catalog import (
 from backend.documents.publication import (
     DocumentPublication,
     DocumentPublicationConfig,
-    DocumentRetirementOutcome,
-    PublicationOutcome,
 )
 from backend.documents.retrieval import (
     DocumentRetrievalScope,
@@ -36,16 +30,13 @@ from backend.documents.retrieval import (
 
 
 __all__ = [
-    "BuildProfile",
     "CleanupBuild",
-    "CleanupCandidate",
     "CleanupJobExecution",
     "CleanupJobRecord",
     "CleanupJobStatus",
     "DocumentCatalog",
     "DocumentPublication",
     "DocumentPublicationConfig",
-    "DocumentRetirementOutcome",
     "DocumentRecord",
     "DocumentRetrievalScope",
     "DocumentVersionRecord",
@@ -54,10 +45,7 @@ __all__ = [
     "IndexJobExecution",
     "IndexJobStatus",
     "KnowledgeBaseRecord",
-    "ManifestEntry",
     "PublicationResult",
-    "PublicationOutcome",
-    "RetrievalCatalogSnapshot",
     "RetrievalSnapshot",
     "RetrievalTarget",
     "RetirementResult",

@@ -100,7 +100,7 @@ uv run --no-sync python -m backend.tools.registry_cli validate
 
 - `web_fetch` schema 只有 `source_id` 与可选 `query`，没有 URL 或旧 Evidence identity；
 - 搜索投影每项只有 `source_id`、`title`、`source`、`snippet`，不含完整 URL、服务端 `content`、
-  hash、time、citations 或 Web Research schema version；
+  time、citations 或 Web Research schema version；
 - `web_fetch` 只发送 Tavily `/extract` POST，请求参数固定；
 - 三个以上或超过 500 字符的 chunks 被有界处理，不会退回整页；
 - 两个 Run 都可拥有自己的 `S1`，彼此不能解析；

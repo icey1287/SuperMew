@@ -1,7 +1,10 @@
-from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from pymilvus.exceptions import ErrorCode, MilvusException
 
+from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
+from backend.indexing import milvus_client
 from backend.providers import ProviderCode, ProviderError, ProviderExecutor
 from test_rag_latency_guards import load_utils
 
@@ -22,20 +25,17 @@ def _utils(**overrides):
 def _target(
     collection: str,
     *,
-    required: bool = True,
     filter_expr: str = "chunk_level == 3",
 ):
-    return SimpleNamespace(
+    return RetrievalTarget(
         collection_name=collection,
         filter_expr=filter_expr,
-        required=required,
     )
 
 
-def _snapshot(*targets, index_id="index-current", tenant_id="tenant-a"):
-    return SimpleNamespace(
+def _snapshot(*targets, tenant_id="tenant-a"):
+    return RetrievalSnapshot(
         tenant_id=tenant_id,
-        index_id=index_id,
         targets=tuple(targets),
     )
 
@@ -63,28 +63,16 @@ class Embedding:
 
 
 class TargetStore:
-    def __init__(self, *, exists=True, hybrid=None, hybrid_error=None, dense=None):
-        self.exists = exists
+    def __init__(self, *, hybrid=None, hybrid_error=None):
         self.hybrid = list(hybrid or [])
         self.hybrid_error = hybrid_error
-        self.dense = list(dense or [])
-        self.has_calls = 0
         self.hybrid_calls = []
-        self.dense_calls = []
-
-    def has_collection(self):
-        self.has_calls += 1
-        return self.exists
 
     def hybrid_retrieve(self, **kwargs):
         self.hybrid_calls.append(kwargs)
         if self.hybrid_error:
             raise self.hybrid_error
         return list(self.hybrid)
-
-    def dense_retrieve(self, **kwargs):
-        self.dense_calls.append(kwargs)
-        return list(self.dense)
 
 
 class RoutedStore:
@@ -107,13 +95,13 @@ def _doc(chunk_id, text, score=0.9):
     }
 
 
-def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
+def test_query_embedding_is_tenant_scoped_and_search_uses_exact_version_filter():
     utils = _utils()
     target = _target(
         "catalog_v1",
         filter_expr='tenant_id == "tenant-a" and document_version_id in ["v2"]',
     )
-    scope = Scope(_snapshot(target, index_id="manifest-fingerprint"))
+    scope = Scope(_snapshot(target))
     embedding = Embedding()
     store = TargetStore(hybrid=[_doc("v2::chunk-1", "versioned evidence")])
     utils._document_retrieval_scope = scope
@@ -132,17 +120,59 @@ def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
     ]
     embedding_scope = embedding.calls[0][1]["scope"]
     assert embedding_scope.tenant_id == "tenant-a"
-    assert embedding_scope.index_id == "manifest-fingerprint"
     assert store.hybrid_calls[0]["filter_expr"] == target.filter_expr
-    assert result["meta"]["retrieval_index_id"] == "manifest-fingerprint"
     assert result["meta"]["retrieval_target_count"] == 1
+
+
+def test_one_hybrid_call_per_target_without_existence_probe():
+    utils = _utils()
+    utils._milvus_manager = milvus_client.MilvusStore()
+    with patch.object(milvus_client, "MilvusClient") as connect:
+        client = connect.return_value
+        client.hybrid_search.return_value = [[]]
+        result = utils.retrieve_documents(
+            "question",
+            tenant_id="tenant-a",
+            retrieval_snapshot=_snapshot(_target("catalog_v1")),
+        )
+    connect.assert_called_once()
+    client.has_collection.assert_not_called()
+    client.hybrid_search.assert_called_once()
+    client.search.assert_not_called()
+    client.close.assert_not_called()
+    utils._milvus_manager.close()
+    client.close.assert_called_once()
+    assert result["meta"]["retrieval_mode"] == "hybrid"
+
+
+def test_index_not_found_is_an_explicit_failure_even_if_dense_search_would_succeed():
+    utils = _utils()
+    utils._milvus_manager = milvus_client.MilvusStore()
+    with patch.object(milvus_client, "MilvusClient") as connect:
+        client = connect.return_value
+        client.hybrid_search.side_effect = MilvusException(
+            code=ErrorCode.INDEX_NOT_FOUND, message="index missing"
+        )
+        client.search.return_value = [[]]
+        with pytest.raises(ProviderError) as raised:
+            utils.retrieve_documents(
+                "question",
+                tenant_id="tenant-a",
+                retrieval_snapshot=_snapshot(_target("catalog_v1")),
+            )
+    assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
+    client.search.assert_not_called()
+    connect.assert_called_once()
+    client.close.assert_not_called()
+    utils._milvus_manager.close()
+    client.close.assert_called_once()
 
 
 def test_pre_resolved_snapshot_skips_catalog_resolution():
     utils = _utils()
     target = _target("catalog_v1")
-    snapshot = _snapshot(target, index_id="request-snapshot")
-    scope = Scope(_snapshot(index_id="must-not-load"))
+    snapshot = _snapshot(target)
+    scope = Scope(_snapshot())
     utils._document_retrieval_scope = scope
     utils._embedding_service = Embedding()
     utils._milvus_manager = RoutedStore(
@@ -157,12 +187,12 @@ def test_pre_resolved_snapshot_skips_catalog_resolution():
     )
 
     assert scope.calls == []
-    assert result["meta"]["retrieval_index_id"] == "request-snapshot"
+    assert result["meta"]["retrieval_target_count"] == 1
 
 
 def test_retrieval_requires_an_explicit_nonempty_tenant_before_catalog_access():
     utils = _utils()
-    scope = Scope(_snapshot(index_id="unused"))
+    scope = Scope(_snapshot())
     utils._document_retrieval_scope = scope
 
     with pytest.raises(TypeError, match="tenant_id"):
@@ -175,7 +205,7 @@ def test_retrieval_requires_an_explicit_nonempty_tenant_before_catalog_access():
 
 def test_catalog_snapshot_cannot_switch_the_requested_tenant():
     utils = _utils()
-    scope = Scope(_snapshot(index_id="foreign-index", tenant_id="tenant-b"))
+    scope = Scope(_snapshot(tenant_id="tenant-b"))
     embedding = Embedding()
     utils._document_retrieval_scope = scope
     utils._embedding_service = embedding
@@ -190,7 +220,7 @@ def test_catalog_snapshot_cannot_switch_the_requested_tenant():
 def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
     utils = _utils()
     embedding = Embedding()
-    utils._document_retrieval_scope = Scope(_snapshot(index_id="empty-index"))
+    utils._document_retrieval_scope = Scope(_snapshot())
     utils._embedding_service = embedding
 
     class ForbiddenMilvus:
@@ -203,7 +233,6 @@ def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
 
     assert result["docs"] == []
     assert result["meta"]["retrieval_mode"] == "catalog_empty"
-    assert result["meta"]["retrieval_index_id"] == "empty-index"
     assert result["meta"]["retrieval_target_count"] == 0
     assert embedding.calls == []
 
@@ -211,7 +240,7 @@ def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
 def test_multiple_catalog_collections_are_routed_and_deduplicated():
     utils = _utils()
     primary = _target("catalog_v1")
-    archive = _target("archive_catalog_v1", required=False)
+    archive = _target("archive_catalog_v1")
     utils._document_retrieval_scope = Scope(_snapshot(primary, archive))
     utils._embedding_service = Embedding()
     utils._milvus_manager = RoutedStore(
@@ -238,89 +267,48 @@ def test_multiple_catalog_collections_are_routed_and_deduplicated():
         "archive-1",
         "shared",
     ]
+    assert [item["rrf_rank"] for item in result["docs"]] == [1, 1, 2]
+    assert [item["candidate_rank"] for item in result["docs"]] == [1, 2, 3]
     assert result["meta"]["recall_count"] == 4
     assert result["meta"]["deduplicated_recall_count"] == 3
-    assert result["meta"]["retrieval_optional_target_count"] == 1
-    assert result["meta"]["retrieval_optional_missing_count"] == 0
+    assert result["meta"]["retrieval_target_results"] == [
+        {"collection_name": "catalog_v1", "hit_count": 2},
+        {"collection_name": "archive_catalog_v1", "hit_count": 2},
+    ]
+    assert len(utils._embedding_service.calls) == 1
 
 
-def test_multi_collection_hybrid_fallback_is_isolated_to_one_target():
+def test_collection_scores_do_not_mutate_the_original_branch_or_reorder_shared_hits():
     utils = _utils()
-    first = _target("catalog_a")
-    second = _target("catalog_b")
-    first_store = TargetStore(hybrid=[_doc("a-1", "alpha")])
-    second_store = TargetStore(
-        hybrid_error=utils.HybridRetrievalUnsupported(),
-        dense=[_doc("b-1", "beta")],
-    )
-    utils._document_retrieval_scope = Scope(_snapshot(first, second))
-    utils._embedding_service = Embedding()
-    utils._milvus_manager = RoutedStore(
-        {"catalog_a": first_store, "catalog_b": second_store}
-    )
-
-    result = utils.retrieve_documents("question", top_k=3, tenant_id="tenant-a")
-
-    assert [item["chunk_id"] for item in result["docs"]] == ["a-1", "b-1"]
-    assert first_store.dense_calls == []
-    assert len(second_store.dense_calls) == 1
-    assert result["meta"]["retrieval_mode"] == "hybrid_dense_fusion"
-    assert result["meta"]["retrieval_degraded_code"] == ("HYBRID_RETRIEVAL_DEGRADED")
+    first = _doc("shared", "common", 0.02)
+    best = _doc("shared", "common", 0.03)
+    branches = [[first, _doc("last", "same text")], [_doc("other", "same text"), best]]
+    documents, total = utils.interleave_documents(branches)
+    assert total == 4
+    assert [d["chunk_id"] for d in documents] == ["shared", "other", "last"]
+    assert documents[0]["score"] == 0.03
+    documents[0]["score"] = 1.0
+    assert first["score"] == 0.02 and best["score"] == 0.03
 
 
-def test_multi_collection_requires_an_adapter_that_can_route_targets():
+def test_missing_collection_never_turns_partial_recall_into_a_success():
     utils = _utils()
-    utils._document_retrieval_scope = Scope(
-        _snapshot(_target("catalog_a"), _target("catalog_b"))
-    )
+    primary, archive = _target("current"), _target("archive")
+    utils._document_retrieval_scope = Scope(_snapshot(primary, archive))
     utils._embedding_service = Embedding()
-
-    class UnroutedStore:
-        calls = 0
-
-        def hybrid_retrieve(self, **_kwargs):
-            self.calls += 1
-            return []
-
-    store = UnroutedStore()
-    utils._milvus_manager = store
+    current = TargetStore(hybrid=[_doc("v2::hit", "evidence")])
+    missing = TargetStore(
+        hybrid_error=MilvusException(code=100, message="collection not found")
+    )
+    utils._milvus_manager = RoutedStore({"current": current, "archive": missing})
 
     with pytest.raises(ProviderError) as raised:
         utils.retrieve_documents("question", top_k=1, tenant_id="tenant-a")
 
     assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
-    assert store.calls == 0
-
-
-def test_required_missing_collection_is_typed_provider_failure():
-    utils = _utils()
-    utils._document_retrieval_scope = Scope(_snapshot(_target("required")))
-    utils._embedding_service = Embedding()
-    store = TargetStore(exists=False)
-    utils._milvus_manager = RoutedStore({"required": store})
-
-    with pytest.raises(ProviderError) as raised:
-        utils.retrieve_documents("question", top_k=1, tenant_id="tenant-a")
-
-    assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
-    assert store.has_calls == 2
-
-
-def test_optional_missing_catalog_collection_is_a_healthy_skip():
-    utils = _utils()
-    archive = _target("archive_catalog_v1", required=False)
-    utils._document_retrieval_scope = Scope(_snapshot(archive))
-    utils._embedding_service = Embedding()
-    utils._milvus_manager = RoutedStore(
-        {"archive_catalog_v1": TargetStore(exists=False)}
-    )
-
-    result = utils.retrieve_documents("question", top_k=1, tenant_id="tenant-a")
-
-    assert result["docs"] == []
-    assert result["meta"]["retrieval_mode"] == "catalog_empty"
-    assert result["meta"]["retrieval_optional_missing_count"] == 1
-    assert result["meta"]["retrieval_empty"] is True
+    assert len(current.hybrid_calls) == 1
+    assert len(missing.hybrid_calls) == 2
+    assert len(utils._embedding_service.calls) == 1
 
 
 def test_catalog_failure_is_typed_before_embedding_and_never_becomes_empty():

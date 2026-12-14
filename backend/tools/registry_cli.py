@@ -44,7 +44,7 @@ def _load_skills() -> SkillRegistry:
     )
 
 
-def _access(args) -> tuple[ToolAccess, SkillAccess]:
+def _access(args: argparse.Namespace) -> tuple[ToolAccess, SkillAccess]:
     roles = frozenset(args.role or ["user"])
     configured = configured_secret_names(tool_registry)
     requested = frozenset(args.secret_name)
@@ -68,12 +68,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     skills = _load_skills()
     tool_access, skill_access = _access(args)
 
+    payload: dict[str, object]
     if args.command == "validate":
         payload = {
             "valid": True,
             "tool_count": len(tool_registry.names),
             "skill_count": len(skills.names),
-            "tool_catalog_hash": tool_registry.catalog_hash,
         }
     elif args.command == "list-tools":
         payload = {
@@ -83,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "version": descriptor.version,
                     "group": descriptor.group,
                     "description": descriptor.description,
-                    "exposure": tool_registry.exposure(name).value,
+                    "exposure": tool_registry.exposure(name),
                 }
                 for name in tool_registry.names
                 if (descriptor := tool_registry.describe(name, tool_access)) is not None
@@ -113,7 +113,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "name": activated.name,
             "version": activated.version,
             "description": activated.description,
-            "content_hash": activated.pin.content_hash,
             "allowed_tools": sorted(activated.allowed_tools),
             "instructions": activated.instructions,
         }

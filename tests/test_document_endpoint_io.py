@@ -41,7 +41,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/documents/upload", status_by_path)
         self.assertNotIn("/documents/{filename}", status_by_path)
 
-    async def test_list_documents_runs_sync_milvus_work_off_event_loop(self):
+    async def test_list_documents_runs_catalog_query_off_event_loop(self):
         def slow_list():
             time.sleep(0.04)
             return []
@@ -59,14 +59,9 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
             media_type="application/pdf",
             chunk_count=5,
             parent_chunk_count=2,
-            version_number=1,
             size_bytes=123,
             published_at=now,
             created_at=now,
-            build_fingerprint="a" * 64,
-            parser_version="parser-v1",
-            chunker_version="chunker-v1",
-            embedding_model="embedding-v1",
             index_version="catalog-v1",
             vector_collection="embeddings_collection_catalog_v1",
             error_code=None,
@@ -86,16 +81,16 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[[record], []],
             ) as list_catalog,
             patch(
-                "backend.api.resources.milvus_manager.query",
+                "backend.indexing.milvus_client.MilvusStore.client",
                 side_effect=AssertionError("document list must not query Milvus"),
-            ) as query_milvus,
+            ) as open_client,
         ):
             response = await documents.list_documents(None)
 
         self.assertEqual("doc-1", response.documents[0].document_id)
         self.assertEqual(5, response.documents[0].chunk_count)
         list_catalog.assert_called_once()
-        query_milvus.assert_not_called()
+        open_client.assert_not_called()
 
     async def test_delete_document_submission_runs_off_event_loop(self):
         def slow_delete(filename):
@@ -104,9 +99,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(
                 document_id="doc-1",
                 retirement_job_id="retire-1",
-                chunks_deleted=3,
-                cleanup_required=False,
-                cleanup_error_code=None,
+                cleanup_version_ids=(),
             )
 
         with patch.object(
@@ -129,7 +122,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         reservation = SimpleNamespace(
             job=SimpleNamespace(id="job-1", status="pending"),
             document=SimpleNamespace(id="doc-1", canonical_name="manual.pdf"),
-            version=SimpleNamespace(id="version-1", version_number=1),
+            version=SimpleNamespace(id="version-1"),
             already_current=False,
         )
 
@@ -167,10 +160,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         outcome = SimpleNamespace(
             document_id="doc-1",
             retirement_job_id="retire-1",
-            chunks_deleted=0,
-            cleanup_required=True,
-            cleanup_step="pending",
-            cleanup_error_code="VECTOR_STORE_UNAVAILABLE",
+            cleanup_version_ids=("pending",),
         )
 
         with patch.object(

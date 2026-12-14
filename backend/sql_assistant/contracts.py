@@ -1,30 +1,16 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 
 
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _FUNCTION_PART_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _POSTGRES_FUNCTION_ALIASES = {
     "ceiling": "ceil",
     "date_trunc": "timestamp_trunc",
     "now": "current_timestamp",
 }
-
-
-def _canonical_fingerprint(payload: Any) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _identifier(value: str, *, field: str) -> str:
@@ -171,7 +157,6 @@ class SqlCatalogRelation:
     name: str
     columns: tuple[SqlCatalogColumn, ...]
     kind: SqlRelationKind = SqlRelationKind.TABLE
-    owner: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "schema", _identifier(self.schema, field="schema"))
@@ -184,11 +169,6 @@ class SqlCatalogRelation:
             raise ValueError("relation column names must be unique")
         object.__setattr__(self, "columns", columns)
         object.__setattr__(self, "kind", SqlRelationKind(self.kind))
-        object.__setattr__(
-            self,
-            "owner",
-            _optional_text(self.owner, field="relation owner", max_bytes=256),
-        )
 
     @property
     def qualified_name(self) -> str:
@@ -201,8 +181,6 @@ class SqlCatalogRelation:
 @dataclass(frozen=True, slots=True)
 class SqlCatalog:
     relations: tuple[SqlCatalogRelation, ...]
-    database: str | None = None
-    revision: str | None = None
 
     def __post_init__(self) -> None:
         relations = tuple(self.relations)
@@ -212,16 +190,6 @@ class SqlCatalog:
         if len(identities) != len(set(identities)):
             raise ValueError("catalog relation identities must be unique")
         object.__setattr__(self, "relations", relations)
-        object.__setattr__(
-            self,
-            "database",
-            _optional_text(self.database, field="catalog database", max_bytes=256),
-        )
-        object.__setattr__(
-            self,
-            "revision",
-            _optional_text(self.revision, field="catalog revision", max_bytes=512),
-        )
 
     def relation(self, schema: str, table: str) -> SqlCatalogRelation | None:
         return next(
@@ -231,34 +199,6 @@ class SqlCatalog:
                 if relation.schema == schema and relation.name == table
             ),
             None,
-        )
-
-    @property
-    def fingerprint(self) -> str:
-        relations = sorted(self.relations, key=lambda item: (item.schema, item.name))
-        return _canonical_fingerprint(
-            {
-                "database": self.database,
-                "revision": self.revision,
-                "relations": [
-                    {
-                        "schema": relation.schema,
-                        "name": relation.name,
-                        "kind": relation.kind.value,
-                        "owner": relation.owner,
-                        "columns": [
-                            {
-                                "name": column.name,
-                                "data_type": column.data_type,
-                                "nullable": column.nullable,
-                                "sensitive": column.sensitive,
-                            }
-                            for column in relation.columns
-                        ],
-                    }
-                    for relation in relations
-                ],
-            }
         )
 
 
@@ -321,21 +261,6 @@ class SqlPolicy:
     def is_sensitive(self, schema: str, table: str, column: str) -> bool:
         return f"{schema}.{table}.{column}" in self.sensitive_columns
 
-    @property
-    def fingerprint(self) -> str:
-        return _canonical_fingerprint(
-            {
-                "default_schema": self.default_schema,
-                "allowed_schemas": sorted(self.allowed_schemas),
-                "allowed_tables": sorted(self.allowed_tables),
-                "allowed_functions": sorted(self.allowed_functions),
-                "sensitive_columns": sorted(self.sensitive_columns),
-                "max_rows": self.max_rows,
-                "max_tables": self.max_tables,
-                "max_ast_nodes": self.max_ast_nodes,
-            }
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class SqlColumnReference:
@@ -378,10 +303,6 @@ class CompiledSqlQuery:
     masked_ordinals: tuple[int, ...]
     max_rows: int
     limit_applied: int
-    statement_fingerprint: str = field(repr=False)
-    shape_fingerprint: str
-    catalog_fingerprint: str
-    policy_fingerprint: str
 
     def __post_init__(self) -> None:
         if self.parameters:
@@ -393,14 +314,6 @@ class CompiledSqlQuery:
             raise ValueError("masked_ordinals must be sorted and unique")
         if any(index < 0 or index >= len(self.projections) for index in expected):
             raise ValueError("masked_ordinals must reference an output projection")
-        for value in (
-            self.statement_fingerprint,
-            self.shape_fingerprint,
-            self.catalog_fingerprint,
-            self.policy_fingerprint,
-        ):
-            if not _SHA256_RE.fullmatch(value):
-                raise ValueError("SQL fingerprints must be lowercase SHA-256 values")
 
 
 __all__ = [

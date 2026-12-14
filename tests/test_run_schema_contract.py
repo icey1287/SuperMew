@@ -16,7 +16,6 @@ class RunSchemaContractTests(unittest.TestCase):
             {
                 "skill_name",
                 "skill_version",
-                "skill_content_hash",
                 "skill_activation_source",
             }.issubset(run_schema["properties"])
         )

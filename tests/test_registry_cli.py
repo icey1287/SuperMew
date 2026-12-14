@@ -9,7 +9,7 @@ def test_registry_cli_validates_and_lists_safe_catalog(capsys):
     validation = json.loads(capsys.readouterr().out)
     assert validation["valid"] is True
     assert validation["tool_count"] >= 4
-    assert len(validation["tool_catalog_hash"]) == 64
+    assert set(validation) == {"valid", "skill_count", "tool_count"}
 
     assert main(["list-skills", "--role", "user"]) == 0
     catalog = json.loads(capsys.readouterr().out)
@@ -22,7 +22,7 @@ def test_registry_cli_describes_pinned_skill_without_secret_values(capsys):
     described = json.loads(capsys.readouterr().out)
 
     assert described["name"] == "knowledge-base"
-    assert len(described["content_hash"]) == 64
+    assert described["version"] == "1.0.0"
     assert "search_knowledge_base" in described["allowed_tools"]
     assert "# Knowledge Base" in described["instructions"]
 
@@ -37,6 +37,9 @@ def test_registry_cli_requires_explicit_private_data_policy(monkeypatch, capsys)
     assert main(["list-tools", "--role", "admin"]) == 0
     default_tools = json.loads(capsys.readouterr().out)["tools"]
     assert "sql_query" not in {item["name"] for item in default_tools}
+    exposure = {item["name"]: item["exposure"] for item in default_tools}
+    assert exposure["search_knowledge_base"] == "resident"
+    assert exposure["tool_search"] == "control"
 
     assert (
         main(

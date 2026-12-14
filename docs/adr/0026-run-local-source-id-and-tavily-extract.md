@@ -6,7 +6,7 @@
 
 ## 背景
 
-旧 Web Research 把搜索结果建模为带 hash、`evidence_id`、`citation_id`、时间、域名和 schema
+旧 Web Research 把搜索结果建模为带 `evidence_id`、`citation_id`、时间、域名和 schema
 字段的完整引用协议，又让 `web_fetch` 经过 Run-owned HMAC Destination Capability、Guardrail
 验证、DNS pin、redirect 复核和应用侧整页抓取。模型真正需要的是少量搜索摘要和一个可继续
 追问的来源引用；旧协议占用大量上下文，也使正常 fetch 因 capability 串联失败而被普通
@@ -30,7 +30,7 @@ web_search(query, max_results?, allowed_domains?)
 
 `web_search` 返回的服务端结果仍包含 URL 与 UTC `retrieved_at`，但模型投影只包含
 `source_id`、`title`、来源 hostname `source` 和搜索结果的简短 `snippet`。不向模型传递完整 URL、
-服务端 `content`、content hash、`evidence_id`、`citation_id`、`citation_token`、时间或 Web
+服务端 `content`、`evidence_id`、`citation_id`、`citation_token`、时间或 Web
 Research schema version。
 
 `RunRequestContext` 为首次出现的来源 URL 依次分配 `S1`、`S2`……；同一 Run 再次出现相同 URL

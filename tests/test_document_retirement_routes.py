@@ -18,7 +18,6 @@ def _operation(
     job_id: str,
     *version_ids: str,
     tenant_id: str | None = None,
-    error_code: str | None = None,
 ):
     return SimpleNamespace(
         id=job_id,
@@ -26,8 +25,8 @@ def _operation(
         tenant_id=tenant_id or documents.document_publication.config.tenant_id,
         canonical_name="guide.pdf",
         publication_fence=3,
+        cleanup_completed=0,
         cleanup_version_ids=tuple(version_ids),
-        error_code=error_code,
         created_at=_NOW,
         updated_at=_NOW,
     )
@@ -44,49 +43,39 @@ def _cleanup(
     attempts: int = 1,
 ):
     return SimpleNamespace(
-        job=SimpleNamespace(
-            id=job_id,
-            status=status,
-            current_step=current_step,
-            step_state=(
-                {"failed_step": failed_step} if failed_step is not None else {}
-            ),
-            error_code=error_code,
-            attempts=attempts,
-            max_attempts=3,
-            execution_fence=attempts,
-            next_retry_at=(
-                _NOW + timedelta(minutes=5)
-                if status == CleanupJobStatus.RETRY_WAIT
-                else None
-            ),
-            updated_at=_NOW + timedelta(seconds=attempts),
+        document_version_id=version_id,
+        id=job_id,
+        status=status,
+        current_step=current_step,
+        step_state=({"failed_step": failed_step} if failed_step is not None else {}),
+        error_code=error_code,
+        attempts=attempts,
+        max_attempts=3,
+        execution_fence=attempts,
+        next_retry_at=(
+            _NOW + timedelta(minutes=5)
+            if status == CleanupJobStatus.RETRY_WAIT
+            else None
         ),
-        version=SimpleNamespace(id=version_id),
+        updated_at=_NOW + timedelta(seconds=attempts),
     )
 
 
 class _RetirementCatalog:
     def __init__(self, operations, jobs_by_versions=None):
         self.operations = {item.id: item for item in operations}
-        self.jobs_by_versions = jobs_by_versions or {}
-        self.cleanup_queries: list[tuple[tuple[str, ...], str]] = []
+        for operation in operations:
+            operation.cleanup_jobs = tuple(
+                (jobs_by_versions or {}).get(operation.cleanup_version_ids, ())
+            )
+        self.detail_queries = []
 
     def get_retirement_job(self, *, job_id: str, tenant_id: str):
+        self.detail_queries.append(job_id)
         operation = self.operations.get(job_id)
         if operation is None or operation.tenant_id != tenant_id:
             raise AppError(ErrorCode.NOT_FOUND, "文档删除任务不存在", status_code=404)
         return operation
-
-    def list_cleanup_jobs_for_versions(
-        self,
-        *,
-        document_version_ids,
-        tenant_id: str,
-    ):
-        version_ids = tuple(document_version_ids)
-        self.cleanup_queries.append((version_ids, tenant_id))
-        return list(self.jobs_by_versions.get(version_ids, ()))
 
     def list_retirement_jobs(self, *, tenant_id: str, limit: int):
         return [
@@ -98,20 +87,9 @@ class _RetirementCatalog:
 
 @pytest.mark.asyncio
 async def test_delete_job_view_fails_closed_when_cleanup_ledger_is_missing():
-    operation = _operation("retire-missing", "version-present", "version-missing")
-    catalog = _RetirementCatalog(
-        [operation],
-        {
-            operation.cleanup_version_ids: [
-                _cleanup(
-                    "cleanup-present",
-                    "version-present",
-                    status=CleanupJobStatus.COMPLETED,
-                    current_step="completed",
-                )
-            ]
-        },
-    )
+    operation = _operation("retire-missing", "version-missing")
+    operation.cleanup_completed = 1
+    catalog = _RetirementCatalog([operation])
 
     with patch.object(documents, "document_catalog", catalog):
         response = await documents.get_delete_job(operation.id, None)
@@ -123,12 +101,6 @@ async def test_delete_job_view_fails_closed_when_cleanup_ledger_is_missing():
     assert response.processed_chunks == 1
     finalize = next(step for step in response.steps if step.key == "finalize")
     assert finalize.status == "failed"
-    assert catalog.cleanup_queries == [
-        (
-            operation.cleanup_version_ids,
-            documents.document_publication.config.tenant_id,
-        )
-    ]
 
 
 @pytest.mark.asyncio
@@ -225,23 +197,25 @@ async def test_delete_job_route_hides_a_foreign_tenant_retirement_operation():
         await documents.get_delete_job(foreign.id, None)
 
     assert hidden.value.code == ErrorCode.NOT_FOUND
-    assert catalog.cleanup_queries == []
+    assert catalog.detail_queries == [foreign.id]
 
 
 @pytest.mark.asyncio
 async def test_repeated_completed_retirements_keep_distinct_terminal_job_ids():
     first = _operation("retire-completed-1")
+    first.cleanup_completed = 2
     second = _operation("retire-completed-2")
     catalog = _RetirementCatalog([first, second])
 
     with patch.object(documents, "document_catalog", catalog):
         responses = await documents.list_delete_jobs(None)
 
+    assert catalog.detail_queries == []
     assert [response.job_id for response in responses] == [first.id, second.id]
     assert all(response.status == "completed" for response in responses)
     assert all(response.cleanup_job_id is None for response in responses)
     assert all(response.dead_letter_job_ids == [] for response in responses)
-    assert all(response.processed_chunks == 0 for response in responses)
+    assert [(r.processed_chunks, r.total_chunks) for r in responses] == [(2, 2), (0, 0)]
     assert all(
         all(
             step.status == "completed" and step.percent == 100

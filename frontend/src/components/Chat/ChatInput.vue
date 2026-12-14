@@ -82,23 +82,8 @@
         </button>
       </div>
 
-      <section v-if="isSandbox || quickPrompts.length" class="mode-composer-panel">
-        <div v-if="isSandbox" class="sandbox-language" aria-label="代码沙盒执行语言">
-          <span>执行语言</span>
-          <button
-            v-for="language in sandboxLanguages"
-            :key="language.value"
-            type="button"
-            :class="{ active: capabilityStore.sandboxLanguage === language.value }"
-            :disabled="chatStore.isInputLocked"
-            @click="capabilityStore.setSandboxLanguage(language.value)"
-          >
-            {{ language.label }}
-          </button>
-          <small><i class="fa-solid fa-wifi"></i> 无网络 · 无宿主挂载</small>
-        </div>
-
-        <div v-else-if="quickPrompts.length" class="mode-quick-prompts">
+      <section v-if="quickPrompts.length" class="mode-composer-panel">
+        <div class="mode-quick-prompts">
           <span>快速开始</span>
           <button
             v-for="prompt in quickPrompts"
@@ -128,10 +113,8 @@
         ref="textareaRef"
         v-model="chatStore.userInput"
         class="chat-input-textarea"
-        :class="{ 'is-code-input': isSandbox }"
         :placeholder="chatStore.inputPlaceholder"
         :disabled="chatStore.isInputLocked"
-        :spellcheck="!isSandbox"
         rows="1"
         @keydown="handleKeyDown"
         @compositionstart="handleCompositionStart"
@@ -180,19 +163,12 @@ import {
 } from '@/capabilities/skillPresentation';
 import { useChatStore } from '@/stores/chat';
 import { useCapabilityStore } from '@/stores/capabilities';
-import type { SandboxLanguage } from '@/types/capabilities';
 
 const chatStore = useChatStore();
 const capabilityStore = useCapabilityStore();
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const isComposing = ref(false);
 
-const sandboxLanguages: Array<{ value: SandboxLanguage; label: string }> = [
-  { value: 'python', label: 'Python' },
-  { value: 'sh', label: 'Shell' },
-];
-
-const isSandbox = computed(() => capabilityStore.selectedSkillName === 'sandbox');
 const selectedModeUnavailable = computed(() => capabilityStore.selectedModeUnavailableReason);
 
 const modeLabel = computed(() => {
@@ -235,7 +211,6 @@ const unavailableModeMessage = computed(() =>
 );
 
 const footerNotice = computed(() => {
-  if (isSandbox.value) return '代码将在隔离环境中执行；请勿提交密钥或私有文档正文。';
   if (capabilityStore.selectedSkillName === 'sql-assistant') {
     return '数据分析只允许受限的只读查询，结果仍需结合业务口径复核。';
   }
@@ -447,23 +422,20 @@ onUnmounted(() => window.removeEventListener('capability-selected', focusTextare
   background: var(--surface-soft);
 }
 
-.mode-quick-prompts,
-.sandbox-language {
+.mode-quick-prompts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
 }
 
-.mode-quick-prompts > span,
-.sandbox-language > span {
+.mode-quick-prompts > span {
   margin-right: 3px;
   color: var(--muted);
   font-size: var(--font-micro);
 }
 
-.mode-quick-prompts button,
-.sandbox-language button {
+.mode-quick-prompts button {
   padding: 4px 7px;
   border: 1px solid var(--line);
   border-radius: 7px;
@@ -471,34 +443,5 @@ onUnmounted(() => window.removeEventListener('capability-selected', focusTextare
   background: var(--surface);
   cursor: pointer;
   font-size: var(--font-micro);
-}
-
-.sandbox-language button.active {
-  border-color: rgba(168, 246, 209, 0.3);
-  color: var(--mint);
-  background: rgba(168, 246, 209, 0.06);
-}
-
-.sandbox-language small {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: var(--font-micro);
-}
-
-.chat-input-textarea.is-code-input {
-  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
-  tab-size: 2;
-}
-
-@media (max-width: 620px) {
-  .mode-trigger kbd,
-  .mode-center-link,
-  .sandbox-language small {
-    display: none;
-  }
-
-  .mode-trigger-copy small {
-    max-width: 190px;
-  }
 }
 </style>

@@ -10,11 +10,12 @@ from backend.providers.embedding import (
     EmbeddingReadiness,
     EmbeddingRuntime,
     EmbeddingService,
+    load_embedding_model,
 )
-from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_bridge
+from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
+    RerankResult,
     RerankerProvider,
 )
 
@@ -35,20 +36,18 @@ class ProviderRuntime:
         self,
         *,
         settings: AppSettings | None = None,
-        bridge: ProviderLoopBridge | None = None,
         reranker_factory: Callable[[RerankSettings], RerankerProvider] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.bridge = bridge or provider_loop_bridge
+        self.bridge = ProviderLoopBridge()
         embedding = self.settings.embedding
         self.embedding_runtime = EmbeddingRuntime(
-            model_name=embedding.model,
-            model_revision=embedding.revision,
-            device=embedding.device,
+            model_factory=lambda: load_embedding_model(embedding),
             provider_name=embedding.model.rsplit("/", 1)[-1] or "embedding-model",
             encoder_concurrency=embedding.max_concurrency,
             executor_workers=embedding.executor_workers,
             max_batch_size=embedding.query_max_batch_size,
+            max_document_batch_size=embedding.document_batch_size,
             max_queue_size=embedding.query_queue_size,
             cache_size=embedding.query_cache_size,
             microbatch_window_seconds=embedding.query_microbatch_ms / 1000,
@@ -72,7 +71,6 @@ class ProviderRuntime:
         async with self._get_lifecycle_lock():
             if self._closed:
                 raise RuntimeError("provider runtime is closed")
-            await asyncio.to_thread(self.bridge.start)
             try:
                 await self.bridge.call_async(self._start_on_owner_loop)
             except BaseException:
@@ -84,18 +82,35 @@ class ProviderRuntime:
             raise RuntimeError("provider runtime is closed")
         if self._started and self.bridge.running:
             return
-        self.bridge.start()
         try:
             self.bridge.call_sync(self._start_on_owner_loop)
         except BaseException:
             self.close_sync()
             raise
 
-    def get_reranker_sync(self) -> RerankerProvider:
+    def rerank_sync(
+        self,
+        *,
+        query: str,
+        documents: list[str],
+        top_n: int,
+        deadline: float,
+        cancellation: Callable[[], bool] | None,
+    ) -> RerankResult:
         self.start_sync()
-        if self._reranker is None:
-            raise RuntimeError("provider runtime did not create a reranker adapter")
-        return self._reranker
+        reranker = self._reranker
+        if reranker is None:
+            raise RuntimeError("reranker is not running")
+        return self.bridge.call_sync(
+            lambda: reranker.rerank(
+                query=query,
+                documents=documents,
+                top_n=top_n,
+                deadline=deadline,
+                cancellation=cancellation,
+            ),
+            cancellation=cancellation,
+        )
 
     async def aclose(self) -> None:
         async with self._get_lifecycle_lock():
@@ -117,8 +132,6 @@ class ProviderRuntime:
         if self._closed:
             return
         try:
-            if not self.bridge.running:
-                await asyncio.to_thread(self.bridge.start)
             await self.bridge.call_async(self._close_on_owner_loop)
         finally:
             await asyncio.to_thread(self.bridge.close)
@@ -129,7 +142,6 @@ class ProviderRuntime:
         if self._closed:
             return
         try:
-            self.bridge.start()
             self.bridge.call_sync(self._close_on_owner_loop)
         finally:
             self.bridge.close()
@@ -142,7 +154,7 @@ class ProviderRuntime:
             running=self._started and self.bridge.running and not self._closed,
             bridge_thread_ident=self.bridge.thread_ident,
             embedding=self.embedding_runtime.readiness(),
-            rerank_enabled=bool(reranker and reranker.enabled),
+            rerank_enabled=reranker is not None,
             rerank_model=(reranker.model or None) if reranker is not None else None,
         )
 
@@ -158,8 +170,11 @@ class ProviderRuntime:
                 rerank = self.settings.rerank
                 self._reranker = self._reranker_factory(rerank)
             if self.settings.embedding.warmup_on_start:
+                # 首次加载模型可能慢于一次查询，预热不占用用户的查询时限。
+                embedding = self.settings.embedding
                 await self.embedding_runtime.warmup(
-                    deadline=time.monotonic() + self.settings.embedding.timeout_seconds
+                    deadline=time.monotonic()
+                    + max(embedding.timeout_seconds, embedding.document_timeout_seconds)
                 )
             self._started = True
 
@@ -197,20 +212,10 @@ class ProviderRuntime:
         return self._lifecycle_lock
 
     @staticmethod
-    def _build_reranker(settings: RerankSettings) -> RerankerProvider:
+    def _build_reranker(settings: RerankSettings) -> RerankerProvider | None:
         if not settings.enabled:
-            return DisabledRerankerAdapter()
-        return HttpxRerankerAdapter(
-            endpoint=settings.endpoint,
-            model=settings.model,
-            api_key=settings.api_key.get_secret_value(),
-            timeout_seconds=settings.timeout_seconds,
-            max_concurrency=settings.max_concurrency,
-            max_connections=settings.max_connections,
-            max_keepalive_connections=settings.max_keepalive_connections,
-            circuit_failure_threshold=settings.circuit_failure_threshold,
-            circuit_reset_seconds=settings.circuit_reset_seconds,
-        )
+            return None
+        return HttpxRerankerAdapter(settings)
 
 
 provider_runtime = ProviderRuntime()

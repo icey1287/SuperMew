@@ -29,6 +29,7 @@ def _child(index: int, *, version_id: str = "version-a") -> dict:
         "document_version_id": version_id,
         "index_version": "v1",
         "score": 1.0 - index / 10,
+        "rrf_rank": index + 1,
     }
 
 
@@ -79,3 +80,5 @@ def test_parent_must_match_every_document_version_identity_field(monkeypatch):
     merged, count = _merge(monkeypatch, children, valid)
     assert count == 2
     assert len(merged) == 1
+    assert merged[0]["score"] == 1.0
+    assert merged[0]["rrf_rank"] == 1

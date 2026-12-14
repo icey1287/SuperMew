@@ -47,6 +47,22 @@ function retryMessage(message: string, nextRetryAt?: string | null): string {
   return `${message}；下次重试：${formatted}`;
 }
 
+function vectorProgressFor(job: UploadJob) {
+  const total = job.total_chunks;
+  if (job.current_step !== 'vector_store' || !total || job.status === 'completed') return null;
+  const written = job.processed_chunks;
+  const encoded = job.encoded_chunks;
+  const measuring = job.status === 'running' && encoded < total;
+  return {
+    encoded,
+    written,
+    total,
+    measuring,
+    speed: measuring ? job.chunks_per_second : null,
+    eta: measuring ? job.eta_seconds : null,
+  };
+}
+
 const jobTimestamp = (job: { updated_at?: string; created_at?: string }): number => {
   const value = Date.parse(job.created_at || job.updated_at || '');
   return Number.isFinite(value) ? value : 0;
@@ -76,6 +92,8 @@ export const useDocumentStore = defineStore('documents', {
     selectedFile: null as File | null,
     isUploading: false,
     uploadProgress: '',
+    uploadFilename: '',
+    vectorProgress: null as ReturnType<typeof vectorProgressFor>,
     uploadSteps: [] as UploadStep[],
     uploadProgressCollapsed: false,
     activeUploadJobId: '',
@@ -88,24 +106,30 @@ export const useDocumentStore = defineStore('documents', {
     createUploadSteps(): UploadStep[] {
       return [
         { key: 'upload', label: '文档上传', percent: 0, status: 'pending', message: '' },
-        { key: 'reserve', label: '候选版本准备', percent: 0, status: 'pending', message: '' },
-        { key: 'parse', label: '解析与版本化分块', percent: 0, status: 'pending', message: '' },
+        { key: 'reserve', label: '准备文件', percent: 0, status: 'pending', message: '' },
+        { key: 'parse', label: '解析与分块', percent: 0, status: 'pending', message: '' },
         {
           key: 'parent_store',
-          label: '候选父级分块写入',
+          label: '写入父级分块',
           percent: 0,
           status: 'pending',
           message: '',
         },
-        { key: 'vector_store', label: '候选向量写入', percent: 0, status: 'pending', message: '' },
+        {
+          key: 'vector_store',
+          label: '向量计算与写入',
+          percent: 0,
+          status: 'pending',
+          message: '',
+        },
         { key: 'verify', label: '索引一致性核验', percent: 0, status: 'pending', message: '' },
-        { key: 'publish', label: '原子发布新版本', percent: 0, status: 'pending', message: '' },
+        { key: 'publish', label: '发布文档', percent: 0, status: 'pending', message: '' },
       ];
     },
 
     createDeleteSteps(): DeleteStep[] {
       return [
-        { key: 'prepare', label: '原子撤销检索范围', percent: 0, status: 'pending', message: '' },
+        { key: 'prepare', label: '停止检索文档', percent: 0, status: 'pending', message: '' },
         { key: 'milvus', label: '清理向量索引', percent: 0, status: 'pending', message: '' },
         {
           key: 'parent_store',
@@ -114,7 +138,7 @@ export const useDocumentStore = defineStore('documents', {
           status: 'pending',
           message: '',
         },
-        { key: 'object_store', label: '清理版本对象', percent: 0, status: 'pending', message: '' },
+        { key: 'object_store', label: '删除文件', percent: 0, status: 'pending', message: '' },
         { key: 'finalize', label: '确认清理状态', percent: 0, status: 'pending', message: '' },
       ];
     },
@@ -188,16 +212,19 @@ export const useDocumentStore = defineStore('documents', {
 
     async restoreDurableUploadJob() {
       const response = await api.get('/documents/upload/jobs');
+      if (this.selectedFile || this.isUploading) return;
       const jobs = Array.isArray(response.data) ? (response.data as UploadJob[]) : [];
       const latestPerDocument = latestJobsByKey(jobs, (job) => job.filename || job.job_id);
-      const activeJob = latestPerDocument
-        .filter((job) => ACTIVE_UPLOAD_JOB_STATUSES.has(job.status))
-        .sort((left, right) => jobTimestamp(right) - jobTimestamp(left))[0];
-
-      if (!activeJob) return;
+      const activeJob = latestPerDocument.find((job) => ACTIVE_UPLOAD_JOB_STATUSES.has(job.status));
+      if (!activeJob) {
+        const latest = latestPerDocument[0];
+        if (latest?.status === 'failed' || latest?.status === 'dead_letter') {
+          this.syncUploadJob(latest);
+        }
+        return;
+      }
 
       this.isUploading = true;
-      this.selectedFile = null;
       this.uploadProgressCollapsed = false;
       this.syncUploadJob(activeJob);
       this.startUploadJobPolling(activeJob.job_id);
@@ -286,6 +313,7 @@ export const useDocumentStore = defineStore('documents', {
       }
 
       this.isUploading = true;
+      this.vectorProgress = null;
       this.uploadProgress = '正在上传...';
       this.uploadSteps = this.createUploadSteps();
       this.uploadProgressCollapsed = false;
@@ -322,16 +350,10 @@ export const useDocumentStore = defineStore('documents', {
 
     syncUploadJob(job: UploadJob) {
       this.activeUploadJobId = job.job_id;
+      this.uploadFilename = job.filename || '';
+      this.vectorProgress = vectorProgressFor(job);
       this.uploadProgress = retryMessage(job.message || '', job.next_retry_at);
-      if (Array.isArray(job.steps)) {
-        this.uploadSteps = job.steps.map((step: any) => ({
-          key: step.key,
-          label: step.label,
-          percent: step.percent,
-          status: step.status,
-          message: step.message || '',
-        }));
-      }
+      this.uploadSteps = job.steps;
       if (job.status === 'completed') {
         this.uploadProgressCollapsed = true;
       }
@@ -361,7 +383,7 @@ export const useDocumentStore = defineStore('documents', {
             } catch (error: any) {
               if (this.activeUploadJobId === jobId) {
                 const detail = error.message || '目录刷新失败';
-                this.uploadProgress = `${job.message || '文档版本已发布'}；目录刷新失败：${detail}`;
+                this.uploadProgress = `${job.message || '文档已发布'}；目录刷新失败：${detail}`;
               }
             }
           } else if (TERMINAL_UPLOAD_JOB_STATUSES.has(job.status)) {
@@ -371,6 +393,24 @@ export const useDocumentStore = defineStore('documents', {
         } catch (error: any) {
           if (this.activeUploadJobId !== jobId) return;
           const detail = error.response?.data?.detail || error.message || '网络不可用';
+          this.vectorProgress = null;
+          if (error.response?.status === 404) {
+            this.stopUploadJobPolling();
+            this.isUploading = false;
+            this.uploadSteps = [];
+            this.uploadProgress = '';
+            try {
+              await this.loadDocuments();
+              if (this.activeUploadJobId === jobId) {
+                this.workspaceNotice = '该上传任务已结束，记录已清理';
+              }
+            } catch (refreshError: any) {
+              if (this.activeUploadJobId === jobId) {
+                this.workspaceNotice = `该上传任务已结束，无法刷新目录。${refreshError.message}`;
+              }
+            }
+            return;
+          }
           this.uploadProgress = `进度连接中断：${detail}；后台任务仍在继续，1 秒后自动重试`;
         } finally {
           pollInFlight = false;

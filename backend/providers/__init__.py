@@ -17,12 +17,10 @@ from backend.providers.embedding import (
     EmbeddingScope,
     EmbeddingService,
 )
-from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_bridge
+from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
     RerankItem,
-    RerankProvider,
     RerankResult,
     RerankerProvider,
 )
@@ -43,13 +41,10 @@ __all__ = [
     "EmbeddingScope",
     "EmbeddingService",
     "ProviderLoopBridge",
-    "DisabledRerankerAdapter",
     "HttpxRerankerAdapter",
     "RerankItem",
-    "RerankProvider",
     "RerankResult",
     "RerankerProvider",
     "classify_provider_exception",
-    "provider_loop_bridge",
     "provider_executor",
 ]

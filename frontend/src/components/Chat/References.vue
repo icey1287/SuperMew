@@ -26,15 +26,15 @@
           </button>
           <div class="source-content">
             <div class="source-title-line">
-              <span class="source-file"
+              <span class="source-file" :title="chunk.filename"
                 ><i class="fa-regular fa-file-lines"></i>{{ chunk.filename }}</span
               >
-              <span v-if="chunk.page_number" class="source-page"
-                >第 {{ chunk.page_number }} 页</span
-              >
+              <span v-if="chunkLocation(chunk)" class="source-page">{{
+                chunkLocation(chunk)
+              }}</span>
             </div>
             <div class="source-meta-line">
-              <span>RRF #{{ chunk.rrf_rank || cIdx + 1 }}</span>
+              <span v-if="chunk.rrf_rank">RRF #{{ chunk.rrf_rank }}</span>
               <span v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined">
                 Rerank {{ Number(chunk.rerank_score).toFixed(4) }}
               </span>
@@ -50,6 +50,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import type { Message } from '@/types/chat';
+import { chunkLocation } from '@/utils/chunkLocation';
 
 const props = defineProps<{
   msg: Message;

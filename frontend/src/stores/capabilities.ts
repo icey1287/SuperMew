@@ -9,7 +9,6 @@ import type {
   CapabilityExecutionMessage,
   CapabilitySkill,
   CapabilityTool,
-  SandboxLanguage,
 } from '@/types/capabilities';
 import { getPublicError } from '@/utils/api';
 
@@ -72,7 +71,6 @@ export const useCapabilityStore = defineStore('capabilities', {
     selectedSkillName: null as string | null,
     activeThreadId: null as string | null,
     selectedSkillByThread: {} as Record<string, string | null>,
-    sandboxLanguage: 'python' as SandboxLanguage,
     pendingApprovalDraft: null as CapabilityApprovalDraft | null,
   }),
 
@@ -276,13 +274,6 @@ export const useCapabilityStore = defineStore('capabilities', {
       }
     },
 
-    setSandboxLanguage(language: SandboxLanguage) {
-      if (language !== 'python' && language !== 'sh') {
-        throw capabilityError('INVALID_REQUEST', 'Sandbox 只支持 python 或 sh。');
-      }
-      this.sandboxLanguage = language;
-    },
-
     confirmPendingApproval() {
       const selected = this.selectedSkill;
       const draft = this.pendingApprovalDraft;
@@ -329,16 +320,8 @@ export const useCapabilityStore = defineStore('capabilities', {
         throw capabilityError('PERMISSION_DENIED', '该能力需要先确认高风险工具审批。');
       }
 
-      const message =
-        selected.name === 'sandbox'
-          ? `/sandbox\n请调用 sandbox_execute，并严格使用以下 JSON 参数执行隔离代码：\n${JSON.stringify(
-              { language: this.sandboxLanguage, source },
-              null,
-              2
-            )}`
-          : `/${selected.name}\n${source}`;
       return {
-        message,
+        message: `/${selected.name}\n${source}`,
         approvedTools: [...this.selectedApprovedTools],
       };
     },

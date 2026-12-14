@@ -1,17 +1,12 @@
 """文档加载和分片服务"""
 
-import hashlib
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Dict, List
+from pathlib import Path
 
-from langchain_community.document_loaders import (
-    Docx2txtLoader,
-    PyPDFLoader,
-    UnstructuredExcelLoader,
-)
+from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from backend.core.settings import get_settings
@@ -43,18 +38,8 @@ def sanitize_text(text: str) -> str:
     text = _CONTROL_CHAR_RE.sub("", text)
     text = re.sub(r"[\ue000-\uf8ff]", "", text)
 
-    # 4. 彻底擦除孤立代理项 (Surrogates)，收敛至 100% 合规的 UTF-8 (对应 PostgreSQL 的 utf8mb4 标准)
-    try:
-        cleaned = text.encode("utf-8", "ignore").decode("utf-8", "ignore")
-    except Exception:
-        chars = []
-        for char in text:
-            if 0xD800 <= ord(char) <= 0xDFFF:
-                continue
-            chars.append(char)
-        cleaned = "".join(chars)
-
-    return cleaned
+    # 剥离孤立的 UTF-16 代理项。
+    return text.encode("utf-8", "ignore").decode("utf-8")
 
 
 def _normalize_metadata_text(value: object) -> str:
@@ -137,30 +122,11 @@ class DocumentLoader:
         self.max_page_characters = (
             max_page_characters or storage_settings.max_page_characters
         )
-        level_1_size = max(2000, chunk_size * 3)
-        level_1_overlap = max(400, chunk_overlap * 3)
-        level_2_size = max(1000, chunk_size * 2)
-        level_2_overlap = max(200, chunk_overlap * 2)
-        level_3_size = max(600, chunk_size)
-        level_3_overlap = max(100, chunk_overlap)
-
-        self._splitter_level_1 = RecursiveCharacterTextSplitter(
-            chunk_size=level_1_size,
-            chunk_overlap=level_1_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
-        )
-        self._splitter_level_2 = RecursiveCharacterTextSplitter(
-            chunk_size=level_2_size,
-            chunk_overlap=level_2_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
-        )
-        self._splitter_level_3 = RecursiveCharacterTextSplitter(
-            chunk_size=level_3_size,
-            chunk_overlap=level_3_overlap,
-            add_start_index=True,
-            separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
+        # 大段保留上下文，中段供自动合并，叶子参与向量与全文检索。
+        self._levels = (
+            (max(2000, chunk_size * 3), max(400, chunk_overlap * 3)),
+            (max(1000, chunk_size * 2), max(200, chunk_overlap * 2)),
+            (max(600, chunk_size), max(100, chunk_overlap)),
         )
 
     @staticmethod
@@ -175,10 +141,6 @@ class DocumentLoader:
         if not document_version_id:
             raise ValueError("document_version_id must not be empty")
         return f"{document_version_id}::{chunk_path}"
-
-    @staticmethod
-    def _content_hash(text: str) -> str:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _artifact_metadata_for_page(
@@ -211,151 +173,58 @@ class DocumentLoader:
         }
 
     def _split_page_to_three_levels(
-        self,
-        text: str,
-        base_doc: Dict,
-        page_global_chunk_idx: int,
-    ) -> List[Dict]:
-        if not text:
-            return []
-
-        root_chunks: List[Dict] = []
-        page_number = int(base_doc.get("page_number", 0))
-        filename = base_doc["filename"]
-        document_version_id = base_doc.get("document_version_id", "")
-
-        level_1_docs = self._splitter_level_1.create_documents([text], [base_doc])
-        level_1_counter = 0
-        level_2_counter = 0
-        level_3_counter = 0
-
-        for level_1_doc in level_1_docs:
-            level_1_text = (level_1_doc.page_content or "").strip()
-            if not level_1_text:
-                continue
-            level_1_id = self._build_chunk_id(
-                filename,
-                page_number,
-                1,
-                level_1_counter,
-                document_version_id,
-            )
-            level_1_counter += 1
-
-            level_1_chunk = {
-                **base_doc,
-                "text": level_1_text,
-                "chunk_id": level_1_id,
-                "parent_chunk_id": "",
-                "root_chunk_id": level_1_id,
-                "chunk_level": 1,
-                "chunk_idx": page_global_chunk_idx,
-                "content_hash": self._content_hash(level_1_text),
-            }
-            page_global_chunk_idx += 1
-            root_chunks.append(level_1_chunk)
-
-            level_2_docs = self._splitter_level_2.create_documents(
-                [level_1_text], [base_doc]
-            )
-            for level_2_doc in level_2_docs:
-                level_2_text = (level_2_doc.page_content or "").strip()
-                if not level_2_text:
-                    continue
-                level_2_id = self._build_chunk_id(
-                    filename,
-                    page_number,
-                    2,
-                    level_2_counter,
-                    document_version_id,
-                )
-                level_2_counter += 1
-
-                level_2_chunk = {
-                    **base_doc,
-                    "text": level_2_text,
-                    "chunk_id": level_2_id,
-                    "parent_chunk_id": level_1_id,
-                    "root_chunk_id": level_1_id,
-                    "chunk_level": 2,
-                    "chunk_idx": page_global_chunk_idx,
-                    "content_hash": self._content_hash(level_2_text),
-                }
-                page_global_chunk_idx += 1
-                root_chunks.append(level_2_chunk)
-
-                level_3_docs = self._splitter_level_3.create_documents(
-                    [level_2_text], [base_doc]
-                )
-                for level_3_doc in level_3_docs:
-                    level_3_text = (level_3_doc.page_content or "").strip()
-                    if not level_3_text:
-                        continue
-                    level_3_id = self._build_chunk_id(
-                        filename,
-                        page_number,
-                        3,
-                        level_3_counter,
-                        document_version_id,
-                    )
-                    level_3_counter += 1
-                    root_chunks.append(
-                        {
-                            **base_doc,
-                            "text": level_3_text,
-                            "chunk_id": level_3_id,
-                            "parent_chunk_id": level_2_id,
-                            "root_chunk_id": level_1_id,
-                            "chunk_level": 3,
-                            "chunk_idx": page_global_chunk_idx,
-                            "content_hash": self._content_hash(level_3_text),
-                        }
-                    )
-                    page_global_chunk_idx += 1
-
-        return root_chunks
-
-    def _load_from_langchain_docs(
-        self,
-        raw_docs: list,
-        file_path: str,
-        filename: str,
-        doc_type: str,
-        metadata: DocumentArtifactMetadata,
+        self, text: str, base_doc: dict, start_index: int, *, heading: str = ""
     ) -> list[dict]:
-        if len(raw_docs) > self.max_pages:
-            raise ValueError(f"文档页数超过限制（最多 {self.max_pages} 页）")
-        documents: list[dict] = []
-        page_global_chunk_idx = 0
-        for doc in raw_docs:
-            meta = getattr(doc, "metadata", None) or {}
-            page_num = meta.get("page", 0)
-            if page_num is None:
-                page_num = 0
-            try:
-                page_num = int(page_num)
-            except (TypeError, ValueError):
-                page_num = 0
-            page_content = sanitize_text((doc.page_content or "").strip())
-            if len(page_content) > self.max_page_characters:
-                raise ValueError(
-                    f"单页字符数超过限制（最多 {self.max_page_characters} 字符）"
-                )
-            base_doc = {
-                "filename": sanitize_text(filename),
-                "file_path": sanitize_text(file_path),
-                "file_type": sanitize_text(doc_type),
-                "page_number": page_num,
-                **self._artifact_metadata_for_page(meta, metadata, page_num),
-            }
-            page_chunks = self._split_page_to_three_levels(
-                text=page_content,
-                base_doc=base_doc,
-                page_global_chunk_idx=page_global_chunk_idx,
+        """按先父后子的顺序输出，ID 的序号逐页逐层计数，chunk_idx 在整份文件内连续。"""
+        # 标题和正文分开切，避免长章节切出只含标题的检索结果。
+        # 每层首块还原标题，确保正文步长至少有一个重叠区。超长标题按普通文本切分。
+        prefix = f"{heading}\n" if heading else ""
+        if not text.startswith(prefix) or any(
+            len(prefix) + 2 * overlap > size for size, overlap in self._levels
+        ):
+            prefix = ""
+        splitters = [
+            RecursiveCharacterTextSplitter(
+                chunk_size=size - len(prefix),
+                chunk_overlap=overlap,
+                separators=["\n\n", "。", "！", "？", "\n", "，", "、", " ", ""],
             )
-            page_global_chunk_idx += len(page_chunks)
-            documents.extend(page_chunks)
-        return documents
+            for size, overlap in self._levels
+        ]
+        chunks: list[dict] = []
+        counters = [0] * len(splitters)
+
+        def visit(source: str, depth: int, parent_id: str, root_id: str) -> None:
+            level = depth + 1
+            for part in splitters[depth].split_text(source):
+                part = part.strip()
+                if not part:
+                    continue
+                chunk_id = self._build_chunk_id(
+                    base_doc["filename"],
+                    base_doc["page_number"],
+                    level,
+                    counters[depth],
+                    base_doc["document_version_id"],
+                )
+                chunk_text = prefix + part if counters[depth] == 0 else part
+                counters[depth] += 1
+                chunks.append(
+                    {
+                        **base_doc,
+                        "text": chunk_text,
+                        "chunk_id": chunk_id,
+                        "parent_chunk_id": parent_id,
+                        "root_chunk_id": root_id or chunk_id,
+                        "chunk_level": level,
+                        "chunk_idx": start_index + len(chunks),
+                    }
+                )
+                if level < len(splitters):
+                    visit(part, depth + 1, chunk_id, root_id or chunk_id)
+
+        visit(text.removeprefix(prefix), 0, "", "")
+        return chunks
 
     def load_document(
         self,
@@ -364,40 +233,89 @@ class DocumentLoader:
         *,
         metadata: DocumentArtifactMetadata,
     ) -> list[dict]:
-        file_lower = filename.lower()
-
-        if file_lower.endswith(".pdf"):
-            doc_type = "PDF"
-            loader = PyPDFLoader(file_path)
-        elif file_lower.endswith((".docx", ".doc")):
-            doc_type = "Word"
-            loader = Docx2txtLoader(file_path)
-        elif file_lower.endswith((".xlsx", ".xls")):
-            doc_type = "Excel"
-            loader = UnstructuredExcelLoader(file_path)
-        elif file_lower.endswith((".html", ".htm")):
-            doc_type = "HTML"
-            from backend.indexing.html_processor import load_html_for_document_loader
-
-            raw_docs = load_html_for_document_loader(file_path, filename)
-            return self._load_from_langchain_docs(
-                raw_docs,
-                file_path,
-                filename,
-                doc_type,
-                metadata,
+        documents: list[dict] = []
+        for index, (kind, page) in enumerate(_read_pages(file_path, filename), start=1):
+            if index > self.max_pages:
+                raise ValueError(f"文档页数超过限制（最多 {self.max_pages} 页）")
+            content = sanitize_text(page.page_content.strip())
+            if len(content) > self.max_page_characters:
+                raise ValueError(
+                    f"单页字符数超过限制（最多 {self.max_page_characters} 字符）"
+                )
+            number = page.metadata.get("page", index)
+            base_doc = {
+                "filename": sanitize_text(filename),
+                "file_type": kind,
+                "page_number": number,
+                **self._artifact_metadata_for_page(page.metadata, metadata, number),
+            }
+            documents.extend(
+                self._split_page_to_three_levels(
+                    content,
+                    base_doc,
+                    len(documents),
+                    heading=sanitize_text(page.metadata.get("heading", "")),
+                )
             )
-        else:
-            raise ValueError(f"不支持的文件类型: {filename}")
+        return documents
 
-        try:
-            raw_docs = loader.load()
-            return self._load_from_langchain_docs(
-                raw_docs,
-                file_path,
-                filename,
-                doc_type,
-                metadata,
-            )
-        except Exception as e:
-            raise Exception(f"处理文档失败: {str(e)}") from e
+
+def _read_pages(file_path: str, filename: str) -> Iterator[tuple[str, Document]]:
+    """按需加载解析库。PDF 按可见页码，Excel 按工作表，HTML 按章节定位。"""
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".pdf":
+        from pypdf import PdfReader
+
+        with open(file_path, "rb") as source:
+            for page in PdfReader(source).pages:
+                yield "PDF", Document(page_content=page.extract_text() or "")
+    elif suffix == ".docx":
+        import docx2txt
+
+        yield (
+            "Word",
+            Document(page_content=docx2txt.process(file_path), metadata={"page": 0}),
+        )
+    elif suffix == ".doc":
+        from legacy_doc import extract_text
+
+        yield (
+            "Word",
+            Document(
+                page_content=extract_text(Path(file_path).read_bytes()).text,
+                metadata={"page": 0},
+            ),
+        )
+    elif suffix in {".xlsx", ".xls"}:
+        from python_calamine import CalamineWorkbook
+
+        with CalamineWorkbook.from_path(file_path) as book:
+            for name in book.sheet_names:
+                sheet = book.get_sheet_by_name(name)
+                rows = (
+                    "\t".join(_cell_text(cell) for cell in row).rstrip()
+                    for row in sheet.iter_rows()
+                )
+                body = "\n".join(row for row in rows if row)
+                yield (
+                    "Excel",
+                    Document(
+                        page_content=f"{name}\n{body}" if body else "",
+                        metadata={"section_title": name},
+                    ),
+                )
+    elif suffix in {".html", ".htm"}:
+        from backend.indexing.html_processor import load_html_for_document_loader
+
+        for section in load_html_for_document_loader(file_path, filename):
+            yield "HTML", section
+    else:
+        raise ValueError(f"不支持的文件类型: {filename}")
+
+
+def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)

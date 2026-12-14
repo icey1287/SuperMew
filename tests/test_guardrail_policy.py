@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import replace
 
 import pytest
@@ -70,26 +69,8 @@ def test_low_risk_skill_scoped_tool_is_allowed_with_stable_policy_identity() -> 
     assert first.decision is GuardrailDecision.ALLOW
     assert first.reason_code is GuardrailReasonCode.ALLOWED
     assert first.policy_version == "1.2.0"
-    assert re.fullmatch(r"[0-9a-f]{64}", first.policy_hash)
     assert first == second
     assert first.safe_metadata["context_complete"] is True
-
-
-def test_policy_hash_is_canonical_across_set_and_scope_order() -> None:
-    shuffled = replace(
-        DEFAULT_GUARDRAIL_POLICY,
-        known_channels=frozenset(
-            reversed(tuple(DEFAULT_GUARDRAIL_POLICY.known_channels))
-        ),
-        skill_scopes=tuple(reversed(DEFAULT_GUARDRAIL_POLICY.skill_scopes)),
-        resident_tools=frozenset(
-            reversed(tuple(DEFAULT_GUARDRAIL_POLICY.resident_tools))
-        ),
-    )
-    changed = replace(DEFAULT_GUARDRAIL_POLICY, version="1.0.1")
-
-    assert shuffled.policy_hash == DEFAULT_GUARDRAIL_POLICY.policy_hash
-    assert changed.policy_hash != DEFAULT_GUARDRAIL_POLICY.policy_hash
 
 
 @pytest.mark.parametrize(
@@ -127,6 +108,7 @@ def test_unavailable_argument_summary_is_incomplete_and_denied() -> None:
     cyclic: dict[str, object] = {}
     cyclic["payload"] = cyclic
     summary = ToolArgsSummary.from_mapping(cyclic)
+    assert ToolArgsSummary.from_mapping(None) == ToolArgsSummary.unavailable()
 
     assert summary.complete is False
     result = ToolGuardrail().evaluate(_request(tool_args_summary=summary))
@@ -219,11 +201,11 @@ def test_run_bound_approval_satisfies_descriptor_gate() -> None:
 def test_high_risk_groups_are_denied_by_default(tool_group: str) -> None:
     result = ToolGuardrail().evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_operation",
+            active_skill="file-manager",
+            tool_name="untrusted_operation",
             tool_group=tool_group,
             network_policy="none",
-            resource_scope="code-execution",
+            resource_scope="thread-write",
         )
     )
 
@@ -249,8 +231,8 @@ def test_file_write_requires_approval_by_default() -> None:
 def test_descriptor_approval_cannot_widen_a_hard_denied_tool_group() -> None:
     result = ToolGuardrail().evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_shell",
+            active_skill="file-manager",
+            tool_name="untrusted_shell",
             tool_group="shell",
             network_policy="none",
             resource_scope="process",
@@ -262,13 +244,13 @@ def test_descriptor_approval_cannot_widen_a_hard_denied_tool_group() -> None:
     assert result.reason_code is GuardrailReasonCode.HIGH_RISK_TOOL_DENIED
 
 
-def test_sandbox_execution_requires_a_run_bound_approval() -> None:
+def test_custom_tool_requires_a_run_bound_approval() -> None:
     request = _request(
-        active_skill="sandbox",
-        tool_name="sandbox_execute",
-        tool_group="sandbox-execution",
+        active_skill="file-manager",
+        tool_name="export_report",
+        tool_group="file-write",
         network_policy="none",
-        resource_scope="code-execution",
+        resource_scope="thread-write",
         descriptor_requires_approval=True,
     )
 
@@ -394,8 +376,8 @@ def test_policy_provider_cannot_widen_a_deterministic_denial() -> None:
     provider = PermissiveProvider()
     result = ToolGuardrail(provider=provider).evaluate(
         _request(
-            active_skill="sandbox",
-            tool_name="sandbox_shell",
+            active_skill="file-manager",
+            tool_name="untrusted_shell",
             tool_group="shell",
             network_policy="none",
             resource_scope="process",
@@ -467,7 +449,6 @@ def test_tool_argument_secrets_and_bodies_never_enter_repr_or_metadata() -> None
     assert body not in rendered
     assert "authorization" not in rendered
     assert "tool_args" not in result.safe_metadata
-    assert "shape_hash" not in result.safe_metadata
 
 
 def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
@@ -476,7 +457,6 @@ def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
             decision=GuardrailDecision.ALLOW,
             reason_code=GuardrailReasonCode.ALLOWED,
             policy_version="1.0.0",
-            policy_hash="a" * 64,
             safe_metadata={"tool_name": "Bearer private-token"},
         )
 
@@ -485,7 +465,6 @@ def test_guardrail_result_rejects_metadata_that_only_looks_audit_safe() -> None:
             decision=GuardrailDecision.ALLOW,
             reason_code=GuardrailReasonCode.ALLOWED,
             policy_version="1.0.0",
-            policy_hash="a" * 64,
             safe_metadata={"role_count": 10_000},
         )
 

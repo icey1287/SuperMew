@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.core.settings import get_settings
-from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.runtime import ProviderRuntime
 
 
@@ -78,13 +78,57 @@ class _FakeReranker:
 
 
 class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closing_one_runtime_does_not_stop_another(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.embedding.warmup_on_start = False
+        settings.rerank.model = ""
+        first = ProviderRuntime(settings=settings)
+        second = ProviderRuntime(settings=settings)
+        for runtime in (first, second):
+            await runtime.start()
+            self.addAsyncCleanup(runtime.aclose)
+        await first.aclose()
+        self.assertTrue(second.readiness().running)
+
+    async def test_startup_allows_cold_model_load_without_extending_queries(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.rerank.model = ""
+        settings.embedding.warmup_on_start = True
+        settings.embedding.timeout_seconds = 15
+        settings.embedding.document_timeout_seconds = 120
+        runtime = ProviderRuntime(settings=settings)
+        with patch.object(runtime.embedding_runtime, "warmup") as warmup:
+            started = time.monotonic()
+            try:
+                await runtime.start()
+                self.assertGreaterEqual(
+                    warmup.await_args.kwargs["deadline"], started + 120
+                )
+                self.assertEqual(settings.embedding.timeout_seconds, 15)
+            finally:
+                await runtime.aclose()
+
+    async def test_disabled_rerank_creates_no_http_client(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.embedding.warmup_on_start = False
+        settings.rerank.model = ""
+        runtime = ProviderRuntime(settings=settings)
+
+        with patch("backend.providers.rerank.httpx.AsyncClient") as client:
+            try:
+                await runtime.start()
+                self.assertFalse(runtime.readiness().rerank_enabled)
+                self.assertIsNone(runtime.readiness().rerank_model)
+                client.assert_not_called()
+            finally:
+                await runtime.aclose()
+
     async def test_resources_are_created_and_closed_on_the_bridge_owner_loop(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
         settings.rerank.model = "fake-reranker"
         settings.rerank.binding_host = "https://rerank.example.test"
         settings.rerank.api_key = settings.models.api_key
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-test")
         created: list[tuple[int, _FakeReranker]] = []
 
         def factory(_):
@@ -94,17 +138,16 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=factory,
         )
         self.assertFalse(runtime.embedding_runtime.readiness().model_loaded)
-        self.assertFalse(bridge.running)
+        self.assertFalse(runtime.bridge.running)
 
         await runtime.start()
         await runtime.start()
 
         self.assertEqual(1, len(created))
-        self.assertEqual(bridge.thread_ident, created[0][0])
+        self.assertEqual(runtime.bridge.thread_ident, created[0][0])
         self.assertTrue(runtime.readiness().running)
         self.assertFalse(runtime.embedding_runtime.readiness().model_loaded)
 
@@ -113,16 +156,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, created[0][1].close_calls)
         self.assertEqual(created[0][0], created[0][1].close_thread)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_concurrent_close_calls_cleanup_resources_once(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-concurrent-close")
         reranker = _FakeReranker(close_delay=0.02)
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -131,16 +172,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_embedding_is_closed_even_when_reranker_close_fails(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-failed-close")
         reranker = _FakeReranker(close_error=RuntimeError("reranker close failed"))
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -150,16 +189,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_cancelled_close_caller_waits_for_runtime_cleanup(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-cancelled-close")
         reranker = _FakeReranker(close_delay=0.04)
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -173,7 +210,7 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
 
 class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -195,13 +232,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
             async def close(self):
                 events.append("runs.close")
-
-        class SandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-
-            def close(self):
-                events.append("sandbox.close")
 
         class Publisher:
             async def run(self, stop_event):
@@ -226,7 +256,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ),
             sql_assistant=SimpleNamespace(enabled=True),
             web_research=SimpleNamespace(enabled=True),
-            sandbox=SimpleNamespace(enabled=True),
             validate_startup=lambda: events.append("settings.validate"),
         )
 
@@ -244,30 +273,10 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db", side_effect=init_db),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
             patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=SandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-            patch.object(
-                app_module,
-                "clear_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.clear"),
-            ),
             patch.object(app_module, "run_agent_executor", Executor()),
             patch.object(app_module, "default_publisher", Publisher()),
             patch.object(app_module, "cancellation_registry", Cancellation()),
@@ -289,20 +298,10 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertLess(
                     events.index("web.install"),
-                    events.index("sandbox.start"),
-                )
-                self.assertLess(
-                    events.index("sandbox.start"),
-                    events.index("sandbox.install"),
-                )
-                self.assertLess(
-                    events.index("sandbox.install"),
                     events.index("runs.start"),
                 )
 
-        self.assertLess(events.index("runs.close"), events.index("sandbox.clear"))
-        self.assertLess(events.index("sandbox.clear"), events.index("sandbox.close"))
-        self.assertLess(events.index("sandbox.close"), events.index("web.clear"))
+        self.assertLess(events.index("runs.close"), events.index("web.clear"))
         self.assertLess(events.index("web.clear"), events.index("web.close"))
         self.assertLess(events.index("web.close"), events.index("sql.close"))
         self.assertLess(events.index("sql.close"), events.index("provider.close"))
@@ -332,19 +331,11 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             async def close(self):
                 events.append("runs.close")
 
-        class SandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-
-            def close(self):
-                events.append("sandbox.close")
-
         settings = SimpleNamespace(
             security=SimpleNamespace(
                 cors_origins=["http://localhost:5173"],
                 cors_allow_credentials=True,
             ),
-            sandbox=SimpleNamespace(enabled=True),
             validate_startup=lambda: None,
         )
         runtime = _CapabilityRuntime(settings, start=lambda: None, close=lambda: None)
@@ -354,30 +345,10 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db"),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
             patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=SandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-            patch.object(
-                app_module,
-                "clear_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.clear"),
-            ),
             patch.object(app_module, "run_agent_executor", FailingExecutor()),
         ):
             app = app_module.create_app()
@@ -388,12 +359,8 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [
                 "provider.start",
-                "sandbox.start",
-                "sandbox.install",
                 "runs.start",
                 "runs.close",
-                "sandbox.clear",
-                "sandbox.close",
                 "provider.close",
             ],
             events,
@@ -433,11 +400,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(app_module, "get_settings", return_value=settings),
             patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
             patch.object(
                 app_module,
                 "capability_control_service",
@@ -491,11 +453,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(app_module, "init_db"),
             patch.object(
                 app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
                 "capability_control_service",
                 _CapabilityControl(runtime),
             ),
@@ -508,90 +465,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             ["provider.start", "web.start", "web.close", "provider.close"],
-            events,
-        )
-
-    async def test_partial_sandbox_start_closes_all_started_runtimes_in_reverse_order(
-        self,
-    ):
-        import backend.app as app_module
-
-        events: list[str] = []
-
-        class Provider:
-            async def start(self):
-                events.append("provider.start")
-
-            async def aclose(self):
-                events.append("provider.close")
-
-        class FailingSandboxRuntime:
-            def start(self):
-                events.append("sandbox.start")
-                raise RuntimeError("sandbox startup failed")
-
-            def close(self):
-                events.append("sandbox.close")
-
-        settings = SimpleNamespace(
-            security=SimpleNamespace(
-                cors_origins=["http://localhost:5173"],
-                cors_allow_credentials=True,
-            ),
-            sql_assistant=SimpleNamespace(enabled=True),
-            web_research=SimpleNamespace(enabled=True),
-            sandbox=SimpleNamespace(enabled=True),
-            validate_startup=lambda: None,
-        )
-        runtime = _CapabilityRuntime(
-            settings,
-            start=lambda: events.extend(["sql.start", "web.start", "web.install"]),
-            close=lambda: events.extend(["web.clear", "web.close", "sql.close"]),
-        )
-
-        with (
-            patch.object(app_module, "get_settings", return_value=settings),
-            patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
-            patch.object(
-                app_module,
-                "capability_control_service",
-                _CapabilityControl(runtime),
-            ),
-            patch.object(app_module, "provider_runtime", Provider()),
-            patch.object(
-                app_module,
-                "build_sandbox_runtime",
-                return_value=FailingSandboxRuntime(),
-            ),
-            patch.object(
-                app_module,
-                "install_sandbox_runtime",
-                side_effect=lambda _runtime: events.append("sandbox.install"),
-            ),
-        ):
-            app = app_module.create_app()
-            with self.assertRaisesRegex(RuntimeError, "sandbox startup failed"):
-                async with app.router.lifespan_context(app):
-                    self.fail("lifespan should not yield after failed Sandbox startup")
-
-        self.assertEqual(
-            [
-                "provider.start",
-                "sql.start",
-                "web.start",
-                "web.install",
-                "sandbox.start",
-                "sandbox.close",
-                "web.clear",
-                "web.close",
-                "sql.close",
-                "provider.close",
-            ],
             events,
         )
 
@@ -641,11 +514,6 @@ class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(app_module, "get_settings", return_value=settings),
             patch.object(app_module, "init_db"),
-            patch.object(
-                app_module,
-                "model_control_service",
-                SimpleNamespace(ensure_environment_defaults=lambda: None),
-            ),
             patch.object(
                 app_module,
                 "capability_control_service",

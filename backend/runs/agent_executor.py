@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
 import re
 import socket
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, aclosing
 from datetime import UTC, datetime
-from typing import Iterator, cast
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from backend.agent.factory import AgentRuntimeFactory
+from backend.tools.registry import ToolRegistry
 from backend.agent.runtime import AgentRuntimeInput, AgentRuntimeResult
 from backend.capabilities.control_service import capability_control_service
 from backend.runs.request_context import RunRequestContext
@@ -50,7 +49,6 @@ from backend.runs.service import RunService, service
 from backend.runs.state import RunStatus
 from backend.skills import ActivatedSkill, SkillPin
 from backend.tools.contracts import ToolArtifactV1
-from backend.tools.knowledge import make_checkpointed_search_knowledge_base
 
 
 logger = logging.getLogger(__name__)
@@ -65,7 +63,6 @@ _TRACE_EVENT_TYPES = {
 _WARNING_TRACE_STAGES = {
     "context.trimmed",
     "model.failed",
-    "terminal.fallback",
     "tool.loop_blocked",
     "web.source_citation_rejected",
     "web.context_rejected",
@@ -179,7 +176,6 @@ _PUBLIC_ARTIFACT_FIELDS = frozenset(
         "media_type",
         "uri",
         "size_bytes",
-        "sha256",
     }
 )
 
@@ -279,7 +275,6 @@ def _pinned_skill(run: RunRecord) -> SkillPin | None:
     values = (
         run.skill_name,
         run.skill_version,
-        run.skill_content_hash,
         run.skill_activation_source,
     )
     if not any(values):
@@ -289,7 +284,6 @@ def _pinned_skill(run: RunRecord) -> SkillPin | None:
     return SkillPin(
         name=str(run.skill_name),
         version=str(run.skill_version),
-        content_hash=str(run.skill_content_hash),
     )
 
 
@@ -301,7 +295,6 @@ def _resume_access_state(snapshot: RunExecutionSnapshot) -> ResumeAccessState:
         role=snapshot.role,
         skill_name=run.skill_name,
         skill_version=run.skill_version,
-        skill_content_hash=run.skill_content_hash,
         skill_activation_source=run.skill_activation_source,
     )
 
@@ -317,7 +310,7 @@ def _resume_answer_prompt(result: dict, answer: str) -> str | None:
     original_question = result.get("original_question") or result.get("question") or ""
     evidence_instruction = partial_evidence_instruction(result)
     return (
-        "请只根据下面的检索片段回答原始问题，并使用 [1]、[2] 形式引用。"
+        "请只根据下面的检索片段回答原始问题，引用时沿用片段的方括号编号，跳号也不要重排。"
         "不要再次调用工具，也不要提及内部 HITL 或 RAG 实现。\n\n"
         f"证据约束：{evidence_instruction or '检索证据覆盖完整。'}\n\n"
         f"原始问题：\n{original_question}\n\n"
@@ -333,8 +326,7 @@ class RunAgentExecutor:
         self,
         *,
         run_service: RunService = service,
-        runtime_builder: AgentRuntimeFactory
-        | Callable[[], AbstractContextManager[AgentRuntimeFactory]] = (
+        runtime_builder: Callable[[], AbstractContextManager[AgentRuntimeFactory]] = (
             capability_control_service.acquire_factory
         ),
         events: PersistentEventBus = event_bus,
@@ -366,21 +358,6 @@ class RunAgentExecutor:
         self._closing = False
         self._dispatcher_stop = asyncio.Event()
         self._dispatcher_task: asyncio.Task[None] | None = None
-
-    @contextmanager
-    def _runtime_scope(self) -> Iterator[AgentRuntimeFactory]:
-        if hasattr(self.runtime_builder, "create"):
-            yield cast(AgentRuntimeFactory, self.runtime_builder)
-            return
-        with self.runtime_builder() as runtime_factory:
-            yield runtime_factory
-
-    @staticmethod
-    def _runtime_tool_ceiling(runtime_factory: AgentRuntimeFactory) -> frozenset[str]:
-        ceiling: object = getattr(runtime_factory, "tool_ceiling", frozenset())
-        if isinstance(ceiling, (set, frozenset, tuple, list)):
-            return frozenset(str(name) for name in ceiling)
-        return frozenset()
 
     async def spawn_once(
         self,
@@ -480,7 +457,7 @@ class RunAgentExecutor:
             raise
 
         async def runner(token: CancellationToken) -> RunExecutionOutcome:
-            with self._runtime_scope() as runtime_factory:
+            with self.runtime_builder() as runtime_factory:
                 snapshot = await self._load_execution_snapshot(
                     username=username,
                     run_id=claimed.id,
@@ -504,7 +481,7 @@ class RunAgentExecutor:
         answer: str,
         idempotency_key: str,
     ) -> None:
-        with self._runtime_scope() as runtime_factory:
+        with self.runtime_builder() as runtime_factory:
             consumed = await asyncio.to_thread(
                 self.checkpoint_runner.checkpoints.consume_resume,
                 username=username,
@@ -573,6 +550,23 @@ class RunAgentExecutor:
             fencing_token=fencing_token,
         )
 
+    @staticmethod
+    def _request_context(
+        snapshot: RunExecutionSnapshot,
+        token: CancellationToken,
+    ) -> RunRequestContext:
+        context = RunRequestContext.create(
+            user_id=snapshot.username,
+            thread_id=snapshot.run.thread_id,
+            tenant_id=snapshot.tenant_id,
+        )
+        remaining = _remaining_deadline(snapshot.run.deadline_at)
+        context.configure_provider_runtime(
+            deadline_at=time.monotonic() + remaining if remaining is not None else None,
+            cancellation_probe=lambda: token.cancelled,
+        )
+        return context
+
     async def _resume_checkpoint(
         self,
         *,
@@ -580,46 +574,22 @@ class RunAgentExecutor:
         consumed: ConsumedResume,
         token: CancellationToken,
     ) -> RagRunOutcome:
-        output_queue: asyncio.Queue = asyncio.Queue()
-        context = RunRequestContext.for_stream(
-            user_id=snapshot.username,
-            thread_id=snapshot.run.thread_id,
-            output_queue=output_queue,
-            model_snapshot=snapshot.model_snapshot,
-            tenant_id=snapshot.tenant_id,
-        )
-        remaining_deadline = _remaining_deadline(snapshot.run.deadline_at)
-        context.configure_provider_runtime(
-            deadline_at=(
-                time.monotonic() + remaining_deadline
-                if remaining_deadline is not None
-                else None
-            ),
-            cancellation_probe=lambda: token.cancelled,
-        )
-        pump_stop = asyncio.Event()
-        pump_error = asyncio.Event()
-        pump_task = asyncio.create_task(
-            self._pump_rag_steps(
-                snapshot.run,
-                output_queue,
-                pump_stop,
-                pump_error,
-            ),
-            name=f"run-rag-resume-events:{snapshot.run.id}",
-        )
+        context = self._request_context(snapshot, token)
+
+        async def on_progress(item: dict) -> None:
+            await token.checkpoint()
+            await self._publish_rag_progress(snapshot.run, item)
+
         try:
-            return await asyncio.to_thread(
-                self.checkpoint_runner.resume_consumed,
+            return await self.checkpoint_runner.resume_consumed(
                 run_id=snapshot.run.id,
                 consumed=consumed,
                 context=context,
                 worker_id=self.worker_id,
+                on_progress=on_progress,
             )
         finally:
             context.close()
-            pump_stop.set()
-            await pump_task
 
     async def _execute_claimed(self, run: RunOwnership, runner: Runner) -> None:
         heartbeat_stop = asyncio.Event()
@@ -688,35 +658,9 @@ class RunAgentExecutor:
         disable_tools: bool = False,
         initial_rag_trace: dict | None = None,
     ) -> RunExecutionOutcome:
-        output_queue: asyncio.Queue = asyncio.Queue()
-        trace_queue: asyncio.Queue = asyncio.Queue()
-        request_context = RunRequestContext.for_stream(
-            user_id=snapshot.username,
-            thread_id=snapshot.run.thread_id,
-            output_queue=output_queue,
-            model_snapshot=snapshot.model_snapshot,
-            tenant_id=snapshot.tenant_id,
-        )
-        remaining_deadline = _remaining_deadline(snapshot.run.deadline_at)
-        request_context.configure_provider_runtime(
-            deadline_at=(
-                time.monotonic() + remaining_deadline
-                if remaining_deadline is not None
-                else None
-            ),
-            cancellation_probe=lambda: token.cancelled,
-        )
+        request_context = self._request_context(snapshot, token)
         if initial_rag_trace:
             request_context.store_rag_trace(initial_rag_trace)
-        knowledge_tool = None
-        if not disable_tools:
-            knowledge_tool = make_checkpointed_search_knowledge_base(
-                request_context,
-                run_id=snapshot.run.id,
-                worker_id=self.worker_id,
-                fencing_token=snapshot.run.fencing_token,
-                runner=self.checkpoint_runner,
-            )
 
         def pin_skill(activated: ActivatedSkill) -> None:
             self.repository.pin_skill_activation(
@@ -725,13 +669,12 @@ class RunAgentExecutor:
                 fencing_token=snapshot.run.fencing_token,
                 name=activated.name,
                 version=activated.version,
-                content_hash=activated.pin.content_hash,
                 source=activated.source,
             )
 
         pinned_skill = _pinned_skill(snapshot.run)
         effective_user_text = user_text or snapshot.user_text
-        tool_ceiling = self._runtime_tool_ceiling(runtime_factory)
+        tool_ceiling = runtime_factory.tool_ceiling
         routed_skill = None
         if not disable_tools and pinned_skill is None and "web_search" in tool_ceiling:
             routed_skill = _routed_skill_for_user_text(effective_user_text)
@@ -745,7 +688,7 @@ class RunAgentExecutor:
             channel=snapshot.channel,
             run_id=snapshot.run.id,
             allowed_tools=(frozenset() if disable_tools else tool_ceiling),
-            deadline_seconds=remaining_deadline,
+            deadline_seconds=_remaining_deadline(snapshot.run.deadline_at),
             approval_grant=(
                 RunToolApprovalGrant(
                     user_id=snapshot.username,
@@ -757,28 +700,14 @@ class RunAgentExecutor:
                 if snapshot.approved_tools
                 else None
             ),
-            tool_overrides=(
-                {"search_knowledge_base": knowledge_tool}
-                if knowledge_tool is not None
-                else None
-            ),
             pinned_skill=pinned_skill,
             pinned_skill_source=snapshot.run.skill_activation_source,
             routed_skill=routed_skill,
             on_skill_activate=pin_skill,
-            trace_queue=trace_queue,
-            model_snapshot=snapshot.model_snapshot,
         )
         result: AgentRuntimeResult | None = None
-        pump_stop = asyncio.Event()
-        pump_error = asyncio.Event()
 
         async def publish_delta(content: str) -> None:
-            await self._flush_event_queues(
-                output_queue,
-                trace_queue,
-                pump_error,
-            )
             await self._publish_owned(
                 snapshot.run,
                 event_type=RunEventType.MESSAGE_DELTA,
@@ -792,187 +721,130 @@ class RunAgentExecutor:
             run_id=snapshot.run.id,
             publish=publish_delta,
         )
-        pump_task = asyncio.create_task(
-            self._pump_rag_steps(
-                snapshot.run,
-                output_queue,
-                pump_stop,
-                pump_error,
-            ),
-            name=f"run-rag-events:{snapshot.run.id}",
-        )
-        trace_pump_task = asyncio.create_task(
-            self._pump_runtime_trace(
-                snapshot.run,
-                trace_queue,
-                pump_stop,
-                pump_error,
-                getattr(runtime_factory, "tools", None),
-            ),
-            name=f"run-trace-events:{snapshot.run.id}",
+        request = AgentRuntimeInput(
+            history=_history_messages(snapshot),
+            user_text=effective_user_text,
         )
         try:
-            async for runtime_event in runtime.astream(
-                AgentRuntimeInput(
-                    history=_history_messages(snapshot),
-                    user_text=effective_user_text,
-                )
-            ):
-                await token.checkpoint()
-                if runtime_event.type == "content" and runtime_event.content:
-                    token.append_partial(runtime_event.content)
-                    delta_batcher.append(runtime_event.content)
-                    await asyncio.sleep(0)
-                elif runtime_event.result is not None:
-                    result = runtime_event.result
-            if result is None:
-                raise RuntimeError("AgentRuntime did not produce a completed result")
-            if result.checkpoint_pause is not None:
-                return RunExecutionOutcome(
-                    kind="waiting_input",
-                    fencing_token=snapshot.run.fencing_token,
-                )
-            return RunExecutionOutcome(
-                kind="completed",
-                content=result.content,
-                rag_trace=result.rag_trace,
-            )
+            async with aclosing(runtime.astream(request)) as stream:
+                async for runtime_event in stream:
+                    await token.checkpoint()
+                    if runtime_event.type == "custom":
+                        item = runtime_event.data
+                        if item["type"] == "trace":
+                            await self._record_runtime_trace(
+                                snapshot.run, item["trace"], runtime_factory.tools
+                            )
+                        else:
+                            await self._publish_rag_progress(snapshot.run, item)
+                    elif runtime_event.type == "content" and runtime_event.content:
+                        token.append_partial(runtime_event.content)
+                        delta_batcher.append(runtime_event.content)
+                        await asyncio.sleep(0)
+                    elif runtime_event.result is not None:
+                        result = runtime_event.result
         finally:
             request_context.close()
-            pump_stop.set()
             try:
-                await asyncio.gather(pump_task, trace_pump_task)
-            finally:
-                try:
-                    await delta_batcher.close()
-                except AppError as exc:
-                    if not (
-                        exc.code == ErrorCode.RUN_STATE_CONFLICT
-                        and token.reason == "ownership_lost"
-                    ):
-                        raise
+                await delta_batcher.close()
+            except AppError as exc:
+                if not (
+                    exc.code == ErrorCode.RUN_STATE_CONFLICT
+                    and token.reason == "ownership_lost"
+                ):
+                    raise
 
-    async def _pump_rag_steps(
+        if result is None:
+            raise RuntimeError("AgentRuntime did not produce a completed result")
+        if result.pending_clarification is not None:
+            await token.checkpoint()
+            await asyncio.to_thread(
+                self.checkpoint_runner.record_result,
+                result=result.pending_clarification,
+                run_id=snapshot.run.id,
+                worker_id=self.worker_id,
+                fencing_token=snapshot.run.fencing_token,
+            )
+            return RunExecutionOutcome(
+                kind="waiting_input",
+                fencing_token=snapshot.run.fencing_token,
+            )
+        return RunExecutionOutcome(
+            kind="completed",
+            content=result.content,
+            rag_trace=result.rag_trace,
+        )
+
+    async def _publish_rag_progress(self, run: RunRecord, item: dict) -> None:
+        if item["type"] == "rag_warning":
+            await self._publish_owned(
+                run,
+                event_type=RunEventType.WARNING_CREATED,
+                data=item["warning"],
+            )
+        elif item["type"] == "rag_step":
+            await self._publish_owned(
+                run,
+                event_type=RunEventType.TOOL_PROGRESS,
+                data={"tool_name": "search_knowledge_base", "step": item["step"]},
+            )
+
+    async def _record_runtime_trace(
         self,
         run: RunRecord,
-        output_queue: asyncio.Queue,
-        stop_event: asyncio.Event,
-        error_event: asyncio.Event,
+        item: dict,
+        registry: ToolRegistry,
     ) -> None:
-        while True:
-            try:
-                item = await asyncio.wait_for(output_queue.get(), timeout=0.1)
-            except TimeoutError:
-                if stop_event.is_set() and output_queue.empty():
-                    return
-                continue
-            try:
-                if item.get("type") == "rag_warning":
+        stage = item["stage"]
+        event_type = _TRACE_EVENT_TYPES.get(stage)
+        if stage in {"tool.completed", "tool.failed", "tool.denied"}:
+            if not (
+                stage == "tool.failed"
+                and item.get("error_code") == "TOOL_POLICY_DENIED"
+            ):
+                await self._record_tool_audit(run, stage, item, registry)
+        if event_type is not None:
+            public_item = _public_tool_event_data(stage, item)
+            await self._publish_owned(
+                run,
+                event_type=event_type,
+                data=public_item,
+            )
+            if stage in {"tool.completed", "tool.failed"}:
+                for artifact in _public_artifact_descriptors(item.get("artifacts")):
+                    artifact_event = dict(artifact)
+                    for field in ("tool_name", "tool_call_id"):
+                        if field in public_item:
+                            artifact_event[field] = public_item[field]
                     await self._publish_owned(
                         run,
-                        event_type=RunEventType.WARNING_CREATED,
-                        data=dict(item.get("warning") or {}),
+                        event_type=RunEventType.ARTIFACT_CREATED,
+                        data=artifact_event,
                     )
-                    continue
-                if item.get("type") != "rag_step":
-                    continue
-                await self._publish_owned(
-                    run,
-                    event_type=RunEventType.TOOL_PROGRESS,
-                    data={
-                        "tool_name": "search_knowledge_base",
-                        "step": item.get("step") or {},
-                    },
-                )
-            except AppError as exc:
-                if exc.code == ErrorCode.RUN_STATE_CONFLICT:
-                    error_event.set()
-                    return
-                raise
-            finally:
-                output_queue.task_done()
-
-    async def _pump_runtime_trace(
-        self,
-        run: RunRecord,
-        trace_queue: asyncio.Queue,
-        stop_event: asyncio.Event,
-        error_event: asyncio.Event,
-        registry: object | None,
-    ) -> None:
-        while True:
-            try:
-                item = await asyncio.wait_for(trace_queue.get(), timeout=0.1)
-            except TimeoutError:
-                if stop_event.is_set() and trace_queue.empty():
-                    return
-                continue
-            stage = str(item.get("stage") or "")
-            event_type = _TRACE_EVENT_TYPES.get(stage)
-            try:
-                if stage in {"tool.completed", "tool.failed", "tool.denied"}:
-                    if not (
-                        stage == "tool.failed"
-                        and item.get("error_code") == "TOOL_POLICY_DENIED"
-                    ):
-                        await self._record_tool_audit(run, stage, item, registry)
-                if event_type is not None:
-                    public_item = _public_tool_event_data(stage, item)
-                    await self._publish_owned(
-                        run,
-                        event_type=event_type,
-                        data=public_item,
-                    )
-                    if stage in {"tool.completed", "tool.failed"}:
-                        for artifact in _public_artifact_descriptors(
-                            item.get("artifacts")
-                        ):
-                            artifact_event = dict(artifact)
-                            for field in ("tool_name", "tool_call_id"):
-                                if field in public_item:
-                                    artifact_event[field] = public_item[field]
-                            await self._publish_owned(
-                                run,
-                                event_type=RunEventType.ARTIFACT_CREATED,
-                                data=artifact_event,
-                            )
-                elif stage in _WARNING_TRACE_STAGES:
-                    await self._publish_owned(
-                        run,
-                        event_type=RunEventType.WARNING_CREATED,
-                        data={
-                            "code": item.get("error_code")
-                            or stage.upper().replace(".", "_"),
-                            **item,
-                        },
-                    )
-            except AppError as exc:
-                if exc.code == ErrorCode.RUN_STATE_CONFLICT:
-                    error_event.set()
-                    return
-                raise
-            finally:
-                trace_queue.task_done()
+        elif stage in _WARNING_TRACE_STAGES:
+            await self._publish_owned(
+                run,
+                event_type=RunEventType.WARNING_CREATED,
+                data={
+                    "code": item.get("error_code") or stage.upper().replace(".", "_"),
+                    **item,
+                },
+            )
 
     async def _record_tool_audit(
         self,
         run: RunRecord,
         stage: str,
         item: dict,
-        registry: object | None,
+        registry: ToolRegistry,
     ) -> None:
         tool_name = str(item.get("tool_name") or "unknown")
-        descriptor = (
-            registry.descriptor(tool_name)
-            if registry is not None and hasattr(registry, "descriptor")
-            else None
-        )
-        metadata = {
-            "tool_version": getattr(descriptor, "version", ""),
-            "tool_group": getattr(descriptor, "group", ""),
+        descriptor = registry.descriptor(tool_name)
+        metadata: dict[str, object] = {
+            "tool_version": (descriptor.version if descriptor is not None else ""),
+            "tool_group": (descriptor.group if descriptor is not None else ""),
             "skill_name": run.skill_name or "",
             "skill_version": run.skill_version or "",
-            "tool_catalog_hash": getattr(registry, "catalog_hash", ""),
         }
         audit_metadata = item.get("audit_metadata")
         if isinstance(audit_metadata, dict):
@@ -983,23 +855,14 @@ class RunAgentExecutor:
         guardrail_metadata = guardrail_audit.get("safe_metadata")
         if isinstance(guardrail_metadata, dict):
             metadata["guardrail_context"] = dict(guardrail_metadata)
-        audit_key = str(item.get("tool_audit_key") or "")
-        if len(audit_key) != 64:
-            audit_key = hashlib.sha256(
-                (
-                    f"{run.id}\x00{run.fencing_token}\x00{stage}\x00"
-                    f"{tool_name}\x00{item.get('tool_call_id') or ''}"
-                ).encode("utf-8")
-            ).hexdigest()
         await asyncio.to_thread(
             self.repository.record_tool_audit,
             run_id=run.id,
             worker_id=self.worker_id,
             fencing_token=run.fencing_token,
-            audit_key=audit_key,
-            tool_call_id=str(item.get("tool_call_id") or "") or None,
+            tool_call_id=str(item.get("tool_call_id") or "unknown"),
             tool_name=tool_name,
-            tool_version=str(getattr(descriptor, "version", "")),
+            tool_version=descriptor.version if descriptor is not None else "",
             decision=str(
                 guardrail_audit.get("decision")
                 or ("DENY" if stage == "tool.denied" else "ALLOW")
@@ -1009,7 +872,6 @@ class RunAgentExecutor:
                 or ("REGISTRY_POLICY_DENIED" if stage == "tool.denied" else "ALLOWED")
             ),
             policy_version=(str(guardrail_audit.get("policy_version") or "") or None),
-            policy_hash=(str(guardrail_audit.get("policy_hash") or "") or None),
             success=stage == "tool.completed",
             error_code=(
                 str(item.get("error_code") or "TOOL_POLICY_DENIED")
@@ -1020,36 +882,6 @@ class RunAgentExecutor:
             result_size=int(item.get("result_size") or 0),
             metadata=metadata,
         )
-
-    @staticmethod
-    async def _flush_event_queues(
-        output_queue: asyncio.Queue,
-        trace_queue: asyncio.Queue,
-        error_event: asyncio.Event,
-    ) -> None:
-        async def wait_for_queues() -> None:
-            await asyncio.gather(output_queue.join(), trace_queue.join())
-
-        async def wait_for_error() -> None:
-            await error_event.wait()
-
-        joins = asyncio.create_task(wait_for_queues())
-        failed = asyncio.create_task(wait_for_error())
-        done, _ = await asyncio.wait(
-            {joins, failed},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if failed in done and error_event.is_set():
-            joins.cancel()
-            await asyncio.gather(joins, return_exceptions=True)
-            raise AppError(
-                ErrorCode.RUN_STATE_CONFLICT,
-                "当前 worker 已失去运行事件写权限",
-                status_code=409,
-            )
-        failed.cancel()
-        await asyncio.gather(failed, return_exceptions=True)
-        await joins
 
     async def _publish_owned(
         self,

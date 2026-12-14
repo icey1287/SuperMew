@@ -27,7 +27,6 @@ def _row(
         "text": text,
         "filename": "smoke.txt",
         "file_type": "txt",
-        "file_path": "smoke/smoke.txt",
         "page_number": 1,
         "chunk_idx": index,
         "chunk_id": chunk_id,
@@ -41,7 +40,6 @@ def _row(
         "section_id": f"section-{index}",
         "acl_tags": ["public"],
         "index_version": "index-smoke",
-        "content_hash": ("a" if index == 0 else "b") * 64,
     }
 
 
@@ -61,8 +59,8 @@ def main() -> int:
             timeout=30.0,
         )
     )
-    store.drop_collection()
     try:
+        store.drop_collection()
         store.init_versioned_collection(dense_dim=4)
         inserted = store.insert(
             [
@@ -104,9 +102,11 @@ def main() -> int:
         if not verification.exact:
             raise AssertionError(verification)
 
-        with store.session() as client:
-            client.flush(collection_name=collection)
-            client.load_collection(collection_name=collection)
+        client = store.client()
+        client.flush(collection_name=collection)
+        if store.with_collection(collection).client() is not client:
+            raise AssertionError("collection views must reuse the worker connection")
+        client.load_collection(collection_name=collection)
 
         retrieval_filter = and_filter(
             version_scope_filter(
@@ -118,21 +118,23 @@ def main() -> int:
             ),
             eq_filter("chunk_level", 3),
         )
-        dense = store.dense_retrieve(
-            [1.0, 0.0, 0.0, 0.0],
-            top_k=2,
-            filter_expr=retrieval_filter,
+        # 保持向量不变。无词项命中时应选 beta，给出 alpha 的精确词项后由 BM25 扭转排名。
+        beta_vector = [0.0, 1.0, 0.0, 0.0]
+        vector_match = store.hybrid_retrieve(
+            beta_vector, "unmatchedlexeme", top_k=2, filter_expr=retrieval_filter
         )
         hybrid = store.hybrid_retrieve(
-            [1.0, 0.0, 0.0, 0.0],
-            "alpha architecture",
-            top_k=2,
-            filter_expr=retrieval_filter,
+            beta_vector, "alpha architecture", top_k=2, filter_expr=retrieval_filter
         )
-        if not dense or dense[0]["chunk_id"] != "chunk-alpha":
-            raise AssertionError(f"unexpected dense result: {dense!r}")
+        if not vector_match or vector_match[0]["chunk_id"] != "chunk-beta":
+            raise AssertionError(f"unexpected vector ranking: {vector_match!r}")
         if not hybrid or hybrid[0]["chunk_id"] != "chunk-alpha":
             raise AssertionError(f"unexpected hybrid result: {hybrid!r}")
+        for hits in (vector_match, hybrid):
+            if {hit["chunk_id"] for hit in hits} != {"chunk-alpha", "chunk-beta"}:
+                raise AssertionError("unexpected cross-tenant or incomplete results")
+        if any(hit["acl_tags"] != ["public"] for hit in hybrid):
+            raise AssertionError("Milvus ARRAY tags were lost")
 
         deleted = store.delete_by_version(
             tenant_id="default",
@@ -141,25 +143,26 @@ def main() -> int:
             document_version_id="version-smoke",
             index_version="index-smoke",
         )
-        with store.session() as client:
-            client.flush(collection_name=collection)
-            client.release_collection(collection_name=collection)
-            client.load_collection(collection_name=collection)
-        remaining = store.query_version_chunk_ids(
+        client.flush(collection_name=collection)
+        client.release_collection(collection_name=collection)
+        client.load_collection(collection_name=collection)
+        remaining = store.verify_version(
+            expected_chunk_ids=[],
             tenant_id="default",
             knowledge_base_id="kb-smoke",
             document_id="doc-smoke",
             document_version_id="version-smoke",
             index_version="index-smoke",
         )
-        cross_tenant = store.query_version_chunk_ids(
+        cross_tenant = store.verify_version(
+            expected_chunk_ids=["chunk-cross-tenant"],
             tenant_id="other-tenant",
             knowledge_base_id="kb-smoke",
             document_id="doc-smoke",
             document_version_id="other-version",
             index_version="index-smoke",
         )
-        if deleted != 2 or remaining or cross_tenant != ["chunk-cross-tenant"]:
+        if deleted != 2 or not remaining.exact or not cross_tenant.exact:
             raise AssertionError(
                 {
                     "cross_tenant": cross_tenant,
@@ -173,7 +176,7 @@ def main() -> int:
                 {
                     "client": f"pymilvus:{pymilvus.__version__}",
                     "deleted": deleted,
-                    "dense_top": dense[0]["chunk_id"],
+                    "vector_match_top": vector_match[0]["chunk_id"],
                     "hybrid_top": hybrid[0]["chunk_id"],
                     "insert_count": inserted["insert_count"],
                 },
@@ -183,7 +186,10 @@ def main() -> int:
         )
         return 0
     finally:
-        store.drop_collection()
+        try:
+            store.drop_collection()
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

@@ -93,8 +93,8 @@ body,
 }
 
 body {
-  min-width: 320px;
-  overflow: hidden;
+  min-width: 1120px;
+  overflow: auto;
   color: var(--text);
   background: var(--page-bg);
 }
@@ -168,7 +168,8 @@ textarea:disabled {
     radial-gradient(circle at 7% 2%, rgba(122, 85, 255, 0.24), transparent 30%),
     radial-gradient(circle at 94% 8%, rgba(51, 218, 178, 0.19), transparent 29%),
     radial-gradient(circle at 70% 96%, rgba(241, 112, 180, 0.12), transparent 31%), var(--page-bg);
-  overflow: hidden;
+  /* 引用卡片滚入视口时，背景光斑不应带动整个桌面横向滚动。 */
+  overflow: clip;
   transition: background 320ms ease;
 }
 
@@ -1982,22 +1983,26 @@ html[data-theme='light'] .knowledge-context {
   align-items: center;
   gap: 5px;
   padding: 5px 8px;
-  border: 1px solid rgba(168, 246, 209, 0.14);
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
   border-radius: 999px;
-  color: var(--mint);
-  background: rgba(168, 246, 209, 0.05);
+  color: var(--muted);
+  background: color-mix(in srgb, currentColor 7%, transparent);
   font-size: 7px;
 }
 
-html[data-theme='light'] .context-status {
-  border-color: rgba(36, 133, 104, 0.14);
-  background: rgba(36, 133, 104, 0.07);
+.context-status.completed {
+  color: var(--mint);
 }
 
-.context-status.running {
+.context-status.running,
+.context-status.cancelling,
+.context-status.waiting_input,
+.context-status.incomplete {
   color: var(--warning);
-  border-color: rgba(244, 199, 109, 0.18);
-  background: var(--warning-soft);
+}
+
+.context-status.failed {
+  color: var(--danger);
 }
 
 .context-empty {
@@ -2277,6 +2282,7 @@ html[data-theme='light'] .context-source-card:hover {
 }
 
 .context-source-copy small {
+  overflow-wrap: anywhere;
   margin-top: 3px;
   color: var(--muted);
   font-size: 7px;
@@ -2388,7 +2394,7 @@ html[data-theme='light'] .context-source-card:hover {
 
 .source-item {
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
   padding: 10px;
   border: 1px solid var(--line);
@@ -2397,6 +2403,10 @@ html[data-theme='light'] .context-source-card:hover {
   transition:
     border-color 180ms ease,
     background 180ms ease;
+}
+
+.references-list > .source-item {
+  grid-template-columns: 24px minmax(0, 1fr);
 }
 
 .source-item.highlight-chunk {
@@ -2450,6 +2460,7 @@ html[data-theme='light'] .context-source-card:hover {
 
 .source-page,
 .source-meta-line {
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 7px;
 }
@@ -2460,9 +2471,12 @@ html[data-theme='light'] .context-source-card:hover {
 
 .source-excerpt {
   margin-top: 8px;
+  white-space: pre-wrap;
+  tab-size: 4;
   color: var(--muted);
   font-size: 8px;
   line-height: 1.58;
+  overflow-wrap: anywhere;
 }
 
 .reasoning-content {
@@ -3265,6 +3279,7 @@ html[data-theme='light'] .btn-primary {
 }
 
 .upload-progress-header small {
+  font-variant-numeric: tabular-nums;
   margin-top: 3px;
   color: var(--muted);
   font-size: 7px;
@@ -3324,6 +3339,7 @@ html[data-theme='light'] .btn-primary {
   color: var(--mint);
 }
 
+.upload-progress-header .upload-error,
 .upload-step-failed .upload-step-label,
 .upload-step-failed .upload-step-message {
   color: var(--danger);
@@ -3738,337 +3754,6 @@ span.cite-ref,
   }
   to {
     box-shadow: 0 0 0 0 transparent;
-  }
-}
-
-/* Responsive */
-
-@media (max-width: 1180px) {
-  .chat-workspace {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .knowledge-context {
-    display: none;
-  }
-
-  .auth-feature-list {
-    grid-template-columns: 1fr;
-    max-width: 390px;
-  }
-
-  .settings-grid {
-    grid-template-columns: minmax(0, 1fr) 290px;
-  }
-}
-
-@media (max-width: 920px) {
-  .app-wrapper {
-    grid-template-columns: 76px minmax(0, 1fr);
-  }
-
-  .sidebar {
-    align-items: center;
-    padding-inline: 9px;
-  }
-
-  .sidebar-header {
-    padding-inline: 0;
-  }
-
-  .brand-copy,
-  .workspace-copy,
-  .workspace-switcher > i,
-  .nav-btn > span,
-  .sidebar-section-label,
-  .sidebar-recents,
-  .theme-control-label,
-  .user-copy,
-  .user-actions {
-    display: none;
-  }
-
-  .workspace-switcher {
-    width: 44px;
-    justify-content: center;
-    padding: 8px;
-  }
-
-  .nav-btn {
-    width: 44px;
-    justify-content: center;
-    padding: 11px;
-  }
-
-  .nav-count {
-    position: absolute;
-    top: 2px;
-    right: 1px;
-    min-width: 14px;
-    padding: 2px 4px;
-  }
-
-  .nav-shortcut {
-    display: none;
-  }
-
-  .sidebar-bottom {
-    width: 100%;
-    margin-top: auto;
-  }
-
-  .theme-control {
-    justify-content: center;
-    padding-inline: 0;
-  }
-
-  .user-panel {
-    justify-content: center;
-    padding-inline: 0;
-  }
-
-  .auth-page {
-    grid-template-columns: 1fr;
-  }
-
-  .auth-showcase {
-    display: none;
-  }
-
-  .settings-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .settings-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .upload-pipeline-note {
-    margin-top: 15px;
-  }
-}
-
-@media (max-width: 720px) {
-  .app-page {
-    padding: 8px;
-  }
-
-  .app-wrapper {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 62px minmax(0, 1fr);
-    border-radius: 22px;
-  }
-
-  .sidebar {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    padding: 7px 9px;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    overflow: visible;
-  }
-
-  .sidebar-header {
-    margin: 0;
-    padding: 0;
-  }
-
-  .logo-icon {
-    width: 39px;
-    height: 39px;
-    border-radius: 13px;
-  }
-
-  .workspace-switcher,
-  .sidebar-section-label,
-  .sidebar-recents,
-  .user-panel {
-    display: none;
-  }
-
-  .sidebar-nav {
-    display: flex;
-    min-width: 0;
-    justify-content: flex-start;
-    gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .sidebar-nav::-webkit-scrollbar {
-    display: none;
-  }
-
-  .nav-btn {
-    width: 40px;
-    min-height: 40px;
-    padding: 10px;
-  }
-
-  .nav-btn:hover {
-    transform: none;
-  }
-
-  .sidebar-bottom {
-    width: auto;
-    margin: 0;
-  }
-
-  .theme-control {
-    padding: 0;
-    border: 0;
-  }
-
-  .theme-toggle {
-    width: 54px;
-  }
-
-  .main-content {
-    min-height: 0;
-  }
-
-  .chat-header {
-    min-height: 64px;
-    padding-inline: 13px;
-  }
-
-  .chat-container {
-    padding: 20px 14px 18px;
-  }
-
-  .input-area-wrapper {
-    padding: 8px 12px 13px;
-  }
-
-  .input-footer > span:last-child {
-    display: none;
-  }
-
-  .message-avatar {
-    width: 30px;
-    height: 30px;
-    border-radius: 10px;
-    font-size: 14px;
-  }
-
-  .message {
-    gap: 9px;
-  }
-
-  .message-column {
-    max-width: calc(100% - 39px);
-  }
-
-  .user-message .message-column {
-    max-width: 92%;
-  }
-
-  .thinking-content {
-    min-width: 0;
-  }
-
-  .settings-panel {
-    padding: 17px 13px;
-  }
-
-  .settings-header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .settings-refresh-btn {
-    align-self: stretch;
-  }
-
-  .document-table-head,
-  .document-row {
-    grid-template-columns: minmax(0, 1fr) 70px 34px;
-  }
-
-  .document-table-head > span:nth-child(3),
-  .document-status {
-    display: none;
-  }
-
-  .history-sidebar {
-    width: 100%;
-  }
-}
-
-@media (max-width: 480px) {
-  .app-page {
-    padding: 0;
-  }
-
-  .app-wrapper {
-    border: 0;
-    border-radius: 0;
-  }
-
-  .chat-header-actions button {
-    width: 32px;
-  }
-
-  .header-status-line > span:last-child,
-  .header-status-line > span:nth-last-child(2) {
-    display: none;
-  }
-
-  .welcome-screen {
-    padding-block: 12px;
-  }
-
-  .welcome-screen h2 {
-    font-size: 28px;
-  }
-
-  .welcome-capabilities {
-    display: none;
-  }
-
-  .message-content {
-    font-size: var(--font-ui);
-  }
-
-  .input-footer {
-    justify-content: center;
-    text-align: center;
-  }
-
-  .settings-stats {
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .settings-stats article {
-    padding: 12px;
-  }
-
-  .documents-section-head {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .document-search {
-    width: 100%;
-  }
-
-  .document-table-head,
-  .document-row {
-    grid-template-columns: minmax(0, 1fr) 34px;
-  }
-
-  .document-table-head > span:nth-child(2),
-  .document-chunks {
-    display: none;
-  }
-
-  .selected-file {
-    grid-template-columns: 32px minmax(0, 1fr);
-  }
-
-  .selected-file .btn-primary {
-    grid-column: 1 / -1;
   }
 }
 

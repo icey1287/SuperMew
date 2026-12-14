@@ -10,7 +10,6 @@ decision by itself.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import math
 import threading
@@ -22,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from decimal import Decimal
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Never
 
 import psycopg
 from psycopg import IsolationLevel, sql as pg_sql
@@ -35,6 +34,7 @@ from backend.sql_assistant.contracts import (
     SqlCatalog,
     SqlCatalogColumn,
     SqlCatalogRelation,
+    SqlRelationKind,
 )
 
 
@@ -42,9 +42,9 @@ CancellationProbe = Callable[[], bool]
 PoolFactory = Callable[..., Any]
 
 _ALLOWED_RELKINDS = {
-    "r": "table",
-    "p": "partitioned_table",
-    "v": "view",
+    "r": SqlRelationKind.TABLE,
+    "p": SqlRelationKind.PARTITIONED_TABLE,
+    "v": SqlRelationKind.VIEW,
 }
 _DISCOVERED_RELKINDS = tuple(sorted({*_ALLOWED_RELKINDS, "m", "f", "S"}))
 _MASKED_VALUE = "***"
@@ -110,7 +110,6 @@ class SqlQueryResult:
     result_bytes: int
     estimate: SqlPlanEstimate
     masked_column_count: int
-    query_fingerprint: str
     limit_applied: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -124,7 +123,6 @@ class SqlQueryResult:
     @property
     def observability_metadata(self) -> dict[str, Any]:
         return {
-            "query_fingerprint": self.query_fingerprint,
             "row_count": self.row_count,
             "column_count": len(self.columns),
             "result_bytes": self.result_bytes,
@@ -180,7 +178,7 @@ def _raise(
     code: SqlAssistantErrorCode,
     *,
     retryable: bool = False,
-) -> None:
+) -> Never:
     raise SqlAssistantError(code, retryable=retryable)
 
 
@@ -459,23 +457,17 @@ class PostgresSqlAssistantAdapter:
                     deadline_at=deadline_at,
                     cancellation_probe=cancellation_probe,
                 ):
-                    database_name = self._database_name(cursor)
                     relations = self._load_relation_records(cursor)
                     catalog_relations = self._load_catalog_relations(
                         cursor,
                         relations,
                     )
-                    revision = self._catalog_revision(catalog_relations)
                 if state.reason is not None:
                     _raise(
                         state.reason,
                         retryable=(state.reason is SqlAssistantErrorCode.QUERY_TIMEOUT),
                     )
-                return SqlCatalog(
-                    relations=tuple(catalog_relations),
-                    database=database_name,
-                    revision=revision,
-                )
+                return SqlCatalog(relations=tuple(catalog_relations))
         except SqlAssistantError:
             raise
         except PoolTimeout:
@@ -486,10 +478,11 @@ class PostgresSqlAssistantAdapter:
                     state.reason,
                     retryable=state.reason is SqlAssistantErrorCode.QUERY_TIMEOUT,
                 )
-            self._raise_cancel_or_timeout(
+            _guard_cancelled(
                 deadline_at=deadline_at,
                 cancellation_probe=cancellation_probe,
             )
+            _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
         except Exception:
             if state.reason is not None:
                 _raise(
@@ -758,14 +751,6 @@ class PostgresSqlAssistantAdapter:
         if any(row[0] in expected_schemas and not bool(row[1]) for row in schema_rows):
             _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
 
-    @staticmethod
-    def _database_name(cursor: Any) -> str:
-        cursor.execute("SELECT current_database()")
-        row = cursor.fetchone()
-        if not row or not isinstance(row[0], str) or not row[0]:
-            _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
-        return row[0]
-
     def _is_allowed_relation(self, schema: str, name: str) -> bool:
         qualified = f"{schema}.{name}"
         return any(
@@ -940,7 +925,6 @@ class PostgresSqlAssistantAdapter:
                     name=record.name,
                     columns=tuple(columns),
                     kind=_ALLOWED_RELKINDS[record.relkind],
-                    owner=record.owner,
                 )
             )
         return catalog_relations
@@ -952,28 +936,6 @@ class PostgresSqlAssistantAdapter:
         # only PostgreSQL's built-in base (including built-in array) types.
         if namespace != "pg_catalog" or type_kind != "b":
             _raise(SqlAssistantErrorCode.SECURITY_CHECK_FAILED)
-
-    @staticmethod
-    def _catalog_revision(relations: Sequence[SqlCatalogRelation]) -> str:
-        projection = [
-            {
-                "schema": relation.schema,
-                "name": relation.name,
-                "kind": relation.kind,
-                "owner": relation.owner,
-                "columns": [
-                    {
-                        "name": column.name,
-                        "data_type": column.data_type,
-                        "nullable": column.nullable,
-                        "sensitive": column.sensitive,
-                    }
-                    for column in relation.columns
-                ],
-            }
-            for relation in relations
-        ]
-        return hashlib.sha256(_json_bytes(projection)).hexdigest()
 
     @staticmethod
     def _compiled_relations(compiled: CompiledSqlQuery) -> tuple[str, ...]:
@@ -1105,7 +1067,6 @@ class PostgresSqlAssistantAdapter:
                 result_bytes=result_bytes,
                 estimate=estimate,
                 masked_column_count=len(masked_ordinals),
-                query_fingerprint=compiled.shape_fingerprint,
                 limit_applied=compiled.limit_applied,
             )
 
@@ -1159,23 +1120,6 @@ class PostgresSqlAssistantAdapter:
         finally:
             stop.set()
             watcher.join(timeout=0.2)
-
-    @staticmethod
-    def _raise_cancel_or_timeout(
-        *,
-        deadline_at: float | None,
-        cancellation_probe: CancellationProbe | None,
-    ) -> None:
-        try:
-            if cancellation_probe is not None and cancellation_probe():
-                _raise(SqlAssistantErrorCode.QUERY_CANCELLED)
-        except SqlAssistantError:
-            raise
-        except Exception:
-            _raise(SqlAssistantErrorCode.QUERY_CANCELLED)
-        if deadline_at is not None and time.monotonic() >= deadline_at:
-            _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
-        _raise(SqlAssistantErrorCode.QUERY_TIMEOUT, retryable=True)
 
 
 __all__ = [

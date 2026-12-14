@@ -2,7 +2,7 @@
 
 ## 两种来源与生效方式
 
-四个仓库内 Skill（`knowledge-base`、`sql-assistant`、`web-research`、`sandbox`）在控制面首次
+三个仓库内 Skill（`knowledge-base`、`sql-assistant`、`web-research`）在控制面首次
 初始化时写入数据库，之后由数据库记录作为目标配置。管理员可在前端侧栏 **Skill / Tool**：
 
 - 编辑或停用内建 Skill；内建 Skill 不可删除；
@@ -35,7 +35,7 @@ uv run --frozen python -m backend.tools.registry_cli describe-skill knowledge-ba
 
 1. 在 `skills/<kebab-name>/` 创建 `skill.yaml` 和 UTF-8 entrypoint。
 2. `allowed_tools` 只能引用已注册 Tool；role 与 Secret 使用符号名。
-3. 版本使用 SemVer。修改正文时必须升级版本，避免相同版本产生新的 content hash。
+3. 版本使用 SemVer。通过能力中心编辑会自动更新补丁版本。手动修改内置 Skill 时同步升级版本，以便暂停中的任务识别指令变化。
 4. 运行 registry validate、Skill/Tool 测试和 contract generator check。
 5. 部署代码。新环境启动时只会写入数据库中尚不存在的默认 Skill。
 
@@ -68,4 +68,4 @@ Tool 名称不能覆盖内建 Tool。已启用 Skill 引用某 Tool 时不能停
 - 未授权 Tool 不得出现在 Skill catalog、模型 schema、`tool_search` 结果或执行结果中。
 - `requires_approval=true` 的 Tool 在 Guardrail/approval 未提供前默认不可用。
 - `network_policy` 只表达 Registry 授权；网络目的地址的强制校验由对应 Adapter 和
-  Guardrail/Sandbox 共同负责。
+  Guardrail 共同负责。

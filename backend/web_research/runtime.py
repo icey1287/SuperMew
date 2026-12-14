@@ -6,13 +6,13 @@ import asyncio
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from itertools import islice
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
@@ -23,6 +23,10 @@ from backend.web_research.contracts import (
     WebResearchLimits,
     WebResearchResult,
 )
+
+
+if TYPE_CHECKING:
+    from backend.core.settings import WebResearchSettings
 
 
 CancellationProbe = Callable[[], bool]
@@ -120,23 +124,6 @@ class WebResearchProvider(Protocol):
     ) -> WebExtractResult: ...
 
 
-class WebResearchSettingsLike(Protocol):
-    enabled: bool
-    request_timeout_seconds: float
-    max_query_bytes: int
-    max_url_bytes: int
-    max_title_bytes: int
-    provider_response_max_bytes: int
-    search_provider_max_results: int
-    fetch_chunks_per_source: int
-    max_concurrency: int
-    user_agent: str
-
-
-class AppWebResearchSettingsLike(Protocol):
-    web_research: WebResearchSettingsLike
-
-
 @dataclass(frozen=True, slots=True)
 class WebResearchRuntimeConfig:
     enabled: bool = True
@@ -187,6 +174,10 @@ class WebResearchRuntimeConfig:
         object.__setattr__(self, "user_agent", user_agent)
         if not isinstance(self.limits, WebResearchLimits):
             raise TypeError("limits must be WebResearchLimits")
+
+
+def _text_or(value: object, default: str = "") -> str:
+    return value if isinstance(value, str) else default
 
 
 class TavilyKeylessProvider:
@@ -252,13 +243,14 @@ class TavilyKeylessProvider:
                 break
             if not isinstance(raw, dict):
                 continue
-            url = raw.get("url")
-            if not isinstance(url, str) or not url.strip():
-                continue
-            title = raw.get("title") if isinstance(raw.get("title"), str) else ""
-            snippet = raw.get("content") if isinstance(raw.get("content"), str) else ""
             try:
-                results.append(WebSearchHit(url=url, title=title, snippet=snippet))
+                results.append(
+                    WebSearchHit(
+                        url=raw.get("url", ""),
+                        title=_text_or(raw.get("title")),
+                        snippet=_text_or(raw.get("content")),
+                    )
+                )
             except (TypeError, ValueError):
                 continue
         return tuple(results)
@@ -302,19 +294,19 @@ class TavilyKeylessProvider:
         raw_content = first.get("raw_content")
         if isinstance(raw_content, str):
             chunks = (raw_content,)
-        elif isinstance(raw_content, list) and all(
-            isinstance(chunk, str) for chunk in raw_content
-        ):
+        elif isinstance(raw_content, list):
             chunks = tuple(raw_content)
         else:
             raise WebResearchError(
                 WebResearchErrorCode.INVALID_EXTRACT_RESPONSE,
                 retryable=True,
             )
-        result_url = first.get("url") if isinstance(first.get("url"), str) else url
-        title = first.get("title") if isinstance(first.get("title"), str) else ""
         try:
-            return WebExtractResult(url=result_url, chunks=chunks, title=title)
+            return WebExtractResult(
+                url=_text_or(first.get("url"), url),
+                chunks=chunks,
+                title=_text_or(first.get("title")),
+            )
         except (TypeError, ValueError) as exc:
             raise WebResearchError(
                 WebResearchErrorCode.INVALID_EXTRACT_RESPONSE,
@@ -651,7 +643,7 @@ class WebResearchRuntime:
         *,
         deadline_at: float,
         cancellation_probe: CancellationProbe | None,
-    ):
+    ) -> Iterator[None]:
         acquired = False
         while not acquired:
             self._guard(
@@ -697,22 +689,21 @@ class WebResearchRuntime:
 
 
 def build_web_research_runtime(
-    settings: WebResearchSettingsLike | AppWebResearchSettingsLike,
+    settings: WebResearchSettings,
 ) -> WebResearchRuntime:
-    source = getattr(settings, "web_research", settings)
     limits = WebResearchLimits(
-        max_query_bytes=getattr(source, "max_query_bytes"),
-        max_url_bytes=getattr(source, "max_url_bytes"),
-        max_title_bytes=getattr(source, "max_title_bytes"),
-        max_evidence_items=getattr(source, "search_provider_max_results"),
+        max_query_bytes=settings.max_query_bytes,
+        max_url_bytes=settings.max_url_bytes,
+        max_title_bytes=settings.max_title_bytes,
+        max_evidence_items=settings.search_provider_max_results,
     )
     config = WebResearchRuntimeConfig(
-        enabled=getattr(source, "enabled"),
-        request_timeout_seconds=getattr(source, "request_timeout_seconds"),
-        provider_response_max_bytes=getattr(source, "provider_response_max_bytes"),
-        fetch_chunks_per_source=getattr(source, "fetch_chunks_per_source"),
-        max_concurrency=getattr(source, "max_concurrency"),
-        user_agent=getattr(source, "user_agent"),
+        enabled=settings.enabled,
+        request_timeout_seconds=settings.request_timeout_seconds,
+        provider_response_max_bytes=settings.provider_response_max_bytes,
+        fetch_chunks_per_source=settings.fetch_chunks_per_source,
+        max_concurrency=settings.max_concurrency,
+        user_agent=settings.user_agent,
         limits=limits,
     )
     return WebResearchRuntime(config=config)
@@ -779,7 +770,6 @@ def _bounded_extract_chunks(
 
 
 __all__ = [
-    "AppWebResearchSettingsLike",
     "CancellationProbe",
     "TavilyKeylessProvider",
     "WebExtractResult",
@@ -788,7 +778,6 @@ __all__ = [
     "WebResearchProvider",
     "WebResearchRuntime",
     "WebResearchRuntimeConfig",
-    "WebResearchSettingsLike",
     "WebSearchHit",
     "build_web_research_runtime",
 ]

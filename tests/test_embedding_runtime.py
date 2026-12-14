@@ -1,14 +1,19 @@
 import asyncio
 import math
+import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from backend.core.settings import EmbeddingSettings
 from backend.providers.core import ProviderCode, ProviderError, ProviderPolicy
 from backend.providers.embedding import (
     EmbeddingRuntime,
     EmbeddingScope,
     EmbeddingService,
+    load_embedding_model,
 )
 from backend.providers.loop_bridge import ProviderLoopBridge
 
@@ -54,6 +59,45 @@ class InvalidVectorModel(RecordingModel):
 
 
 class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_granite_uses_pinned_weights_and_fp32_on_every_device(self):
+        settings = EmbeddingSettings(_env_file=None)
+        self.assertEqual(
+            "ibm-granite/granite-embedding-97m-multilingual-r2", settings.model
+        )
+        self.assertEqual("d0638e6c9b1f30388df3fd3187951b547c422883", settings.revision)
+        self.assertEqual(384, settings.dimension)
+        for device in ("cpu", "mps", "cuda"):
+            with self.subTest(device=device):
+                model = Mock(return_value=RecordingModel())
+                config = settings.model_copy(update={"device": device})
+                runtime = EmbeddingRuntime(
+                    model_factory=lambda: load_embedding_model(config)
+                )
+                self.addAsyncCleanup(runtime.close)
+                with patch.dict(
+                    sys.modules,
+                    sentence_transformers=SimpleNamespace(SentenceTransformer=model),
+                ):
+                    await runtime.embed_documents(["中文文档"])
+                    await runtime.embed_query("中文查询")
+                options = {
+                    "normalize_embeddings": True,
+                    "convert_to_numpy": True,
+                    "show_progress_bar": False,
+                }
+                self.assertEqual(
+                    [(["中文文档"], options)], model.return_value.document_calls
+                )
+                self.assertEqual(
+                    [(["中文查询"], options)], model.return_value.query_calls
+                )
+                model.assert_called_once_with(
+                    settings.model,
+                    revision=settings.revision,
+                    device=device,
+                    model_kwargs={"dtype": "float32"},
+                )
+
     async def test_lazy_query_encoding_normalizes_text_and_keeps_loop_responsive(self):
         model = RecordingModel(delay=0.05)
         factory_threads = []
@@ -80,7 +124,6 @@ class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(ticks, 3)
         self.assertEqual(RecordingModel._vector("A B"), vector)
         self.assertEqual(["A B"], model.query_calls[0][0])
-        self.assertTrue(model.query_calls[0][1]["normalize_embeddings"])
         self.assertNotEqual(threading.get_ident(), factory_threads[0])
         self.assertTrue(runtime.readiness().ready)
         self.assertEqual(3, runtime.readiness().dimension)
@@ -142,6 +185,22 @@ class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
             [text for call, _ in model.document_calls for text in call],
         )
         await runtime.close()
+
+    async def test_document_batches_are_independent_of_query_batch_limit(self):
+        model = RecordingModel()
+        runtime = EmbeddingRuntime(
+            model_factory=lambda: model,
+            max_batch_size=1,
+            max_document_batch_size=3,
+            microbatch_window_seconds=0,
+        )
+        try:
+            await runtime.embed_documents(["a", "b", "c", "d"])
+            await asyncio.gather(runtime.embed_query("a"), runtime.embed_query("b"))
+            self.assertEqual([3, 1], [len(texts) for texts, _ in model.document_calls])
+            self.assertEqual([1, 1], [len(texts) for texts, _ in model.query_calls])
+        finally:
+            await runtime.close()
 
     async def test_document_indexing_does_not_evict_query_lru_entries(self):
         model = RecordingModel()
@@ -325,7 +384,7 @@ class EmbeddingServiceTests(unittest.TestCase):
         bridge = ProviderLoopBridge()
         service = EmbeddingService(runtime=runtime, bridge=bridge)
         try:
-            first = service.get_embeddings(["document"])
+            first = service.embed_documents(["document"])
             loop_thread = bridge.thread_ident
             second = service.embed_query("query")
 

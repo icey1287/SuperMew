@@ -53,7 +53,7 @@ import type { CapabilitySkill } from '@/types/capabilities';
 import superMewMascot from '@/assets/images/supermew-mascot.webp';
 
 const capabilityStore = useCapabilityStore();
-const featuredNames = ['knowledge-base', 'web-research', 'sql-assistant', 'sandbox'];
+const featuredNames = ['knowledge-base', 'web-research', 'sql-assistant'];
 const featuredSkills = computed(() =>
   featuredNames
     .map((name) => capabilityStore.skills.find((skill) => skill.name === name))
@@ -72,7 +72,7 @@ const unavailableLabel = (skill: CapabilitySkill) =>
 <style scoped>
 .welcome-mode-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-top: 20px;
 }
@@ -142,11 +142,5 @@ const unavailableLabel = (skill: CapabilitySkill) =>
   background: transparent;
   cursor: pointer;
   font-size: var(--font-caption);
-}
-
-@media (max-width: 720px) {
-  .welcome-mode-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 </style>

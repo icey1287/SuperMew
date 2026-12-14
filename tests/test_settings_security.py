@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from pydantic import SecretStr, ValidationError
 
@@ -15,7 +16,6 @@ from backend.core.settings import (
     RateLimitSettings,
     RerankSettings,
     RunSettings,
-    SandboxSettings,
     SecuritySettings,
     SkillSettings,
     SqlAssistantSettings,
@@ -69,6 +69,14 @@ def make_settings(
 
 
 class SettingsSecurityTests(unittest.TestCase):
+    def test_fast_and_grade_models_cannot_replace_the_required_answer_model(self):
+        settings = make_settings(secret="x" * 40)
+        settings.models = ModelSettings(
+            _env_file=None, MODEL=" ", FAST_MODEL="fast", GRADE_MODEL="grade"
+        )
+        with self.assertRaisesRegex(ValueError, "MODEL"):
+            settings.validate_startup()
+
     def test_agent_model_call_budget_defaults_to_five_calls(self):
         self.assertEqual(5, AgentSettings(_env_file=None).max_model_calls)
 
@@ -219,15 +227,6 @@ class SettingsSecurityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "必须使用 PostgreSQL"):
             settings.validate_startup()
 
-    def test_redacted_dict_does_not_expose_secrets(self):
-        settings = make_settings(secret="x" * 40)
-        settings.rerank.api_key = SecretStr("rerank-secret")
-        dumped = str(settings.redacted_dict())
-        self.assertNotIn("x" * 40, dumped)
-        self.assertNotIn("app:strong", dumped)
-        self.assertNotIn("rerank-secret", dumped)
-        self.assertNotIn("r" * 40, dumped)
-
     def test_agent_budget_relationships_are_validated_at_startup(self):
         settings = make_settings(secret="x" * 40)
         settings.agent.response_reserve_tokens = settings.agent.max_context_tokens
@@ -235,9 +234,13 @@ class SettingsSecurityTests(unittest.TestCase):
             settings.validate_startup()
 
         settings = make_settings(secret="x" * 40)
-        settings.agent.recursion_limit = 8
+        settings.agent.max_model_calls = 5
+        settings.agent.max_tool_calls = 6
+        settings.agent.recursion_limit = 31
         with self.assertRaisesRegex(ValueError, "RECURSION_LIMIT"):
             settings.validate_startup()
+        settings.agent.recursion_limit = 32
+        settings.validate_startup()
 
     def test_rerank_connection_pool_relationship_is_validated(self):
         settings = make_settings(secret="x" * 40)
@@ -301,6 +304,7 @@ class SettingsSecurityTests(unittest.TestCase):
             storage.upload_dir,
         )
 
+    @patch.dict("os.environ", {}, clear=True)
     def test_sql_assistant_is_disabled_and_secretless_by_default(self):
         sql = SqlAssistantSettings(_env_file=None)
 
@@ -430,17 +434,6 @@ class SettingsSecurityTests(unittest.TestCase):
                 SQL_ASSISTANT_SENSITIVE_COLUMNS="public.users.email;drop table x",
             )
 
-    def test_sql_assistant_dsn_is_redacted_from_settings_dump(self):
-        settings = make_settings(secret="x" * 40)
-        settings.sql_assistant.dsn = SecretStr(
-            "postgresql://sql_reader:sql-password@db/analytics"
-        )
-
-        dumped = str(settings.redacted_dict())
-
-        self.assertNotIn("sql-password", dumped)
-        self.assertIn("sql_reader:***@db", dumped)
-
     def test_web_research_is_disabled_and_keyless_by_default(self):
         web = WebResearchSettings(_env_file=None)
 
@@ -486,52 +479,6 @@ class SettingsSecurityTests(unittest.TestCase):
                 _env_file=None,
                 WEB_RESEARCH_USER_AGENT="safe\r\nX-Leak: value",
             )
-
-    def test_sandbox_is_disabled_without_touching_docker_by_default(self):
-        sandbox = SandboxSettings(_env_file=None)
-
-        self.assertFalse(sandbox.enabled)
-        self.assertEqual("", sandbox.docker_image)
-        self.assertEqual("docker", sandbox.adapter)
-        make_settings(secret="x" * 40).validate_startup()
-
-    def test_enabled_sandbox_requires_an_immutable_image(self):
-        settings = make_settings(secret="x" * 40)
-        settings.sandbox.enabled = True
-
-        with self.assertRaisesRegex(ValueError, "SANDBOX_DOCKER_IMAGE"):
-            settings.validate_startup()
-
-        with self.assertRaises(ValidationError):
-            SandboxSettings(
-                _env_file=None,
-                SANDBOX_ENABLED=True,
-                SANDBOX_DOCKER_IMAGE="python:3.12",
-            )
-
-        settings.sandbox.docker_image = "sha256:" + ("a" * 64)
-        settings.validate_startup()
-
-    def test_sandbox_budget_relationships_are_validated(self):
-        settings = make_settings(secret="x" * 40)
-        settings.sandbox.max_file_bytes = 20
-        settings.sandbox.max_total_file_bytes = 10
-        with self.assertRaisesRegex(ValueError, "MAX_FILE_BYTES"):
-            settings.validate_startup()
-
-        settings = make_settings(secret="x" * 40)
-        settings.sandbox.max_total_file_bytes = settings.sandbox.workspace_bytes + 1
-        with self.assertRaisesRegex(ValueError, "MAX_TOTAL_FILE_BYTES"):
-            settings.validate_startup()
-
-    def test_production_sandbox_requires_rootless_daemon(self):
-        settings = make_settings(secret="x" * 40, environment="production")
-        settings.sandbox.enabled = True
-        settings.sandbox.docker_image = "sha256:" + ("b" * 64)
-        settings.sandbox.require_rootless = False
-
-        with self.assertRaisesRegex(ValueError, "rootless"):
-            settings.validate_startup()
 
 
 if __name__ == "__main__":

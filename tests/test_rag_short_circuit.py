@@ -1,13 +1,14 @@
+import asyncio
 import importlib.util
-import hashlib
 import inspect
-import sys
 import types
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from threading import Barrier, Lock
+from unittest.mock import AsyncMock, Mock
 
-from backend.core.errors import AppError, ErrorCode
+from langgraph.runtime import Runtime
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
 
@@ -33,20 +34,17 @@ class FakeStructuredModel:
     def __init__(self, handler):
         self.handler = handler
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, *, method):
         return FakeStructuredInvoker(schema, self.handler)
 
 
-def _dedupe_documents(docs):
-    seen = set()
-    out = []
-    for doc in docs:
-        key = doc.get("chunk_id") or doc.get("text")
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(doc)
-    return out
+class ScriptedModels:
+    def __init__(self):
+        self.roles = []
+
+    def get(self, role):
+        self.roles.append(role.value)
+        return getattr(self, role.value)()
 
 
 def load_pipeline(
@@ -55,22 +53,15 @@ def load_pipeline(
     rewrite_query_once=None,
     resolve_retrieval_snapshot=None,
 ):
-    # Keep LangGraph's contextvars and exception classes stable after patch.dict
-    # restores sys.modules. Otherwise interrupt() can observe a second module copy.
-    for dependency_name in (
-        "langgraph.checkpoint.memory",
-        "langgraph.config",
-        "langgraph.errors",
-        "langgraph.graph",
-        "langgraph.types",
-    ):
-        importlib.import_module(dependency_name)
-
-    fake_rag = types.ModuleType("backend.rag")
-    fake_rag.__path__ = []
-
-    fake_utils = types.ModuleType("backend.rag.utils")
-    fake_utils.RETRIEVAL_TOP_K = 5
+    module_name = f"rag_pipeline_under_test_{id(retrieve_documents)}"
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        REPO_ROOT / "backend" / "rag" / "pipeline.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.model_registry = ScriptedModels()
+    module.RETRIEVAL_TOP_K = 5
     retrieve_parameters = inspect.signature(retrieve_documents).parameters
     accepts_kwargs = any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -89,8 +80,8 @@ def load_pipeline(
         )
         return retrieve_documents(query, top_k=top_k, **forwarded)
 
-    fake_utils.retrieve_documents = fake_retrieve_documents
-    fake_utils.resolve_retrieval_snapshot = resolve_retrieval_snapshot or (
+    module.retrieve_documents = fake_retrieve_documents
+    module.resolve_retrieval_snapshot = resolve_retrieval_snapshot or (
         lambda **_kwargs: object()
     )
     rewrite_impl = rewrite_query_once or (
@@ -101,47 +92,8 @@ def load_pipeline(
             "rewritten_query": f"rewritten {query}",
         }
     )
-    fake_utils.rewrite_query_once = lambda query, **kwargs: rewrite_impl(query)
-    fake_utils.dedupe_documents = _dedupe_documents
-    fake_utils.retrieval_trace_fields = lambda meta: dict(meta)
-
-    module_name = f"rag_pipeline_under_test_{id(retrieve_documents)}"
-    spec = importlib.util.spec_from_file_location(
-        module_name,
-        REPO_ROOT / "backend" / "rag" / "pipeline.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    runtime_spec = importlib.util.spec_from_file_location(
-        "backend.rag.runtime_context",
-        REPO_ROOT / "backend" / "rag" / "runtime_context.py",
-    )
-    runtime_module = importlib.util.module_from_spec(runtime_spec)
-    outcomes_spec = importlib.util.spec_from_file_location(
-        "backend.rag.outcomes",
-        REPO_ROOT / "backend" / "rag" / "outcomes.py",
-    )
-    outcomes_module = importlib.util.module_from_spec(outcomes_spec)
-    evidence_spec = importlib.util.spec_from_file_location(
-        "backend.rag.evidence",
-        REPO_ROOT / "backend" / "rag" / "evidence.py",
-    )
-    evidence_module = importlib.util.module_from_spec(evidence_spec)
-
-    with patch.dict(
-        sys.modules,
-        {
-            "backend.rag": fake_rag,
-            "backend.rag.utils": fake_utils,
-            "backend.rag.runtime_context": runtime_module,
-            "backend.rag.outcomes": outcomes_module,
-            "backend.rag.evidence": evidence_module,
-        },
-    ):
-        runtime_spec.loader.exec_module(runtime_module)
-        outcomes_spec.loader.exec_module(outcomes_module)
-        evidence_spec.loader.exec_module(evidence_module)
-        spec.loader.exec_module(module)
-
+    module.rewrite_query_once = lambda query, ctx: rewrite_impl(query)
+    module.retrieval_trace_fields = dict
     return module
 
 
@@ -155,7 +107,6 @@ def _doc(text, chunk_id="chunk-1", filename="doc.md"):
         "document_version_id": "version-1",
         "section_id": "section-1",
         "index_version": "catalog-v1",
-        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
@@ -171,8 +122,13 @@ def _meta(count):
 
 
 class RagShortCircuitTests(unittest.TestCase):
+    def setUp(self):
+        context = self._ctx()
+        self.addCleanup(context.close)
+        self.runtime = Runtime(context=context)
+
     def _ctx(self):
-        return RunRequestContext.for_sync(
+        return RunRequestContext.create(
             user_id="u",
             thread_id="s",
             tenant_id="tenant-a",
@@ -190,10 +146,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -205,7 +161,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
         results = {}
         for tenant_id in ("tenant-a", "tenant-b"):
-            ctx = RunRequestContext.for_sync(
+            ctx = RunRequestContext.create(
                 user_id="u",
                 thread_id=f"thread-{tenant_id}",
                 tenant_id=tenant_id,
@@ -232,7 +188,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 (query, top_k, kwargs)
             )
         )
-        ctx = RunRequestContext.for_sync(user_id="u", thread_id="tenantless")
+        ctx = RunRequestContext.create(user_id="u", thread_id="tenantless")
         try:
             with self.assertRaisesRegex(ValueError, "tenant_id"):
                 pipeline.run_rag_graph("scoped question", ctx)
@@ -241,7 +197,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
         self.assertEqual([], calls)
 
-    def test_hitl_resume_rejects_a_context_from_another_tenant(self):
+    def test_hitl_resume_targets_the_original_tenant(self):
         seen_tenants = []
         grade_calls = 0
 
@@ -276,40 +232,31 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
-        ctx_a = RunRequestContext.for_sync(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
+        ctx_a = RunRequestContext.create(
             user_id="u",
             thread_id="thread-a",
             tenant_id="tenant-a",
         )
-        ctx_b = RunRequestContext.for_sync(
-            user_id="u",
-            thread_id="thread-b",
-            tenant_id="tenant-b",
-        )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
-            with self.assertRaises(AppError) as raised:
-                pipeline.resume_rag_from_hitl(
-                    paused["hitl_resume_state"],
-                    "丹瑾",
-                    ctx_b,
+            resumed = asyncio.run(
+                pipeline.resume_rag_state(
+                    paused, "丹瑾", ctx_a, on_progress=AsyncMock()
                 )
-            resumed = pipeline.resume_rag_from_hitl(
-                paused["hitl_resume_state"],
-                "丹瑾",
-                ctx_a,
             )
         finally:
             ctx_a.close()
-            ctx_b.close()
 
-        self.assertEqual(ErrorCode.RUN_STATE_CONFLICT, raised.exception.code)
         self.assertEqual("answerable", resumed["retrieval_status"])
         self.assertEqual(["tenant-a", "tenant-a"], seen_tenants)
+        trace = resumed["rag_trace"]
+        self.assertEqual("hitl_targeted_retrieval", trace["retrieval_stage"])
+        self.assertEqual(resumed["docs"], trace["hitl_targeted_retrieved_chunks"])
+        self.assertTrue(trace["hitl_resumed"])
 
     def test_simple_no_retrieval_short_circuits_without_rewrite(self):
         calls = {"retrieve": 0, "step_back": 0}
@@ -330,10 +277,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=step_back
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -372,8 +319,8 @@ class RagShortCircuitTests(unittest.TestCase):
                 lambda schema, prompt: {"complexity": "simple", "reason": "model"}
             )
         )
-        pipeline._get_complexity_model = complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -385,7 +332,7 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual("simple", result.get("complexity"))
         self.assertIn("fast_path", result.get("complexity_reason", ""))
 
-    def test_entity_version_attribute_query_skips_complexity_model(self):
+    def test_keyword_query_uses_complexity_model_even_when_short(self):
         def retrieve(query, top_k=5):
             return {"docs": [_doc("Orion V2 外壳规格")], "meta": _meta(1)}
 
@@ -395,8 +342,8 @@ class RagShortCircuitTests(unittest.TestCase):
                 lambda schema, prompt: {"complexity": "simple", "reason": "model"}
             )
         )
-        pipeline._get_complexity_model = complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -412,9 +359,58 @@ class RagShortCircuitTests(unittest.TestCase):
         finally:
             ctx.close()
 
-        complexity_model.assert_not_called()
+        complexity_model.assert_called_once()
         self.assertEqual("simple", result.get("complexity"))
-        self.assertIn("fast_path", result.get("complexity_reason", ""))
+        self.assertEqual("model", result.get("complexity_reason"))
+
+    def test_single_fact_routing_does_not_depend_on_domain_vocabulary(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        pipeline.model_registry.fast = Mock(
+            side_effect=AssertionError("single fact should skip planner")
+        )
+        for question in (
+            "武器技能是什么？",
+            "报销币种是什么？",
+            "样本批号是什么？",
+            "设备量程是多少？",
+        ):
+            with self.subTest(question=question):
+                result = pipeline.classify_complexity(
+                    {"question": question}, self.runtime
+                )
+                self.assertEqual("simple", result["complexity"])
+                self.assertIn("fast_path", result["complexity_reason"])
+        pipeline.model_registry.fast.assert_not_called()
+
+    def test_keyword_and_list_queries_are_planned_across_domains(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        for question, sub_questions in (
+            ("丹瑾属性武器", ["丹瑾属性", "丹瑾武器"]),
+            ("发票税率币种", ["发票税率", "发票币种"]),
+            ("样本批号浓度", ["样本批号", "样本浓度"]),
+            ("设备量程精度", ["设备量程", "设备精度"]),
+            ("发票税率，币种是多少？", ["发票税率", "发票币种"]),
+            ("invoice currency, tax rate", ["invoice currency", "invoice tax rate"]),
+        ):
+            with self.subTest(question=question):
+
+                def plan(schema, prompt):
+                    self.assertIn(question, prompt)
+                    return {
+                        "complexity": "complex",
+                        "reason": "multiple requested facts",
+                        "sub_questions": sub_questions,
+                    }
+
+                pipeline.model_registry.fast = Mock(
+                    return_value=FakeStructuredModel(plan)
+                )
+                result = pipeline.classify_complexity(
+                    {"question": question}, self.runtime
+                )
+                pipeline.model_registry.fast.assert_called_once()
+                self.assertEqual("complex", result["complexity"])
+                self.assertEqual(sub_questions, result["sub_questions"])
 
     def test_multi_dimension_keyword_query_still_uses_complexity_model(self):
         def retrieve(query, top_k=5):
@@ -443,8 +439,8 @@ class RagShortCircuitTests(unittest.TestCase):
             complexity_model_calls["count"] += 1
             return FakeStructuredModel(complexity)
 
-        pipeline._get_complexity_model = get_complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = get_complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -483,8 +479,8 @@ class RagShortCircuitTests(unittest.TestCase):
             complexity_model_calls["count"] += 1
             return FakeStructuredModel(complexity)
 
-        pipeline._get_complexity_model = get_complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = get_complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -524,14 +520,14 @@ class RagShortCircuitTests(unittest.TestCase):
             retrieve_documents=retrieve,
             resolve_retrieval_snapshot=resolve_snapshot,
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "complexity": "complex",
                 "reason": "comparison",
                 "sub_questions": ["question-a", "question-b", "question-c"],
             }
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -553,6 +549,94 @@ class RagShortCircuitTests(unittest.TestCase):
             catalog_calls,
         )
         self.assertEqual([snapshot, snapshot, snapshot], retrieval_snapshots)
+
+    def test_repeated_or_excess_sub_questions_share_the_configured_budget(self):
+        active = peak = 0
+        calls = []
+        lock = Lock()
+
+        def retrieve(query, top_k=5):
+            nonlocal active, peak
+            with lock:
+                calls.append(query)
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return {"docs": [], "meta": _meta(0)}
+
+        pipeline = load_pipeline(retrieve_documents=retrieve)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
+            lambda *_: {
+                "complexity": "complex",
+                "sub_questions": [" A ", "A", "B", "C"],
+            }
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(
+            update={"max_subqueries": 2, "max_concurrent_subqueries": 1}
+        )
+        pipeline.get_settings = lambda: types.SimpleNamespace(
+            rag=rag, models=settings.models
+        )
+        ctx = self._ctx()
+        try:
+            result = pipeline.run_rag_graph("compare all three", ctx)
+        finally:
+            ctx.close()
+        self.assertEqual(["A", "B\nC"], calls)
+        self.assertEqual(calls, result["sub_questions"])
+        self.assertEqual(1, peak)
+
+    def test_single_query_budget_preserves_the_whole_question_without_a_planner_call(
+        self,
+    ):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        pipeline.model_registry.fast = Mock(
+            side_effect=AssertionError("one query cannot be split")
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(update={"max_subqueries": 1})
+        pipeline.get_settings = lambda: types.SimpleNamespace(rag=rag)
+        planned = pipeline.classify_complexity(
+            {"question": "比较两款投影仪的续航和充电功率"}, self.runtime
+        )
+        self.assertEqual("simple", planned["complexity"])
+        self.assertEqual([], planned["sub_questions"])
+        pipeline.model_registry.fast.assert_not_called()
+
+    def test_one_distinct_subquery_does_not_replace_the_original_question(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": ["续航", " 续航 "]}
+        )
+        planned = pipeline.classify_complexity(
+            {"question": "比较两款投影仪的续航和功率"}, self.runtime
+        )
+        self.assertEqual("simple", planned["complexity"])
+        self.assertEqual([], planned["sub_questions"])
+
+    def test_planner_can_request_more_than_four_sub_questions(self):
+        queries = [f"query {i}" for i in range(5)]
+        pipeline = load_pipeline(
+            retrieve_documents=lambda query, top_k=5: {"docs": [], "meta": _meta(0)}
+        )
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
+            lambda *_: {"complexity": "complex", "sub_questions": queries}
+        )
+        settings = pipeline.get_settings()
+        rag = settings.rag.model_copy(update={"max_subqueries": 5})
+        pipeline.get_settings = lambda: types.SimpleNamespace(
+            rag=rag, models=settings.models
+        )
+        ctx = self._ctx()
+        try:
+            result = pipeline.run_rag_graph("compare five options", ctx)
+        finally:
+            ctx.close()
+        self.assertEqual(queries, result["sub_questions"])
+        self.assertEqual(5, result["rag_trace"]["sub_agent_count"])
 
     def test_complexity_plan_includes_child_queries(self):
         model_schemas = []
@@ -578,8 +662,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(plan)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(plan)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -612,10 +696,10 @@ class RagShortCircuitTests(unittest.TestCase):
                 calls.__setitem__("step_back", calls["step_back"] + 1) or {}
             ),
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -654,10 +738,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(retrieve_documents=retrieve)
         pipeline.grader_evidence_character_budget = lambda: 1600
         pipeline.grader_max_document_character_budget = lambda: 500
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -666,7 +750,10 @@ class RagShortCircuitTests(unittest.TestCase):
             ctx.close()
 
         trace = result.get("rag_trace", {})
-        self.assertGreater(len(result.get("context", "")), 8000)
+        self.assertNotIn("context", result)
+        self.assertEqual(documents, result["docs"])
+        self.assertEqual(documents, trace["retrieved_chunks"])
+        self.assertGreater(sum(len(doc["text"]) for doc in result["docs"]), 8000)
         self.assertLessEqual(trace["grader_evidence_characters"], 1600)
         self.assertGreater(trace["grader_evidence_omitted_count"], 0)
         self.assertGreater(trace["grader_evidence_truncated_count"], 0)
@@ -707,10 +794,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=step_back
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -722,6 +809,10 @@ class RagShortCircuitTests(unittest.TestCase):
             ["weak question", "rewritten weak question"], calls["retrieve"]
         )
         self.assertEqual(1, calls["step_back"])
+        trace = result["rag_trace"]
+        self.assertEqual("weak question", trace["query"])
+        self.assertEqual("chunk-1", trace["initial_retrieved_chunks"][0]["chunk_id"])
+        self.assertEqual("chunk-2", trace["rewrite_retrieved_chunks"][0]["chunk_id"])
         self.assertEqual("needs_clarification", result.get("retrieval_status"))
         self.assertEqual([], result.get("docs"))
 
@@ -762,10 +853,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=rewrite
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -819,10 +910,10 @@ class RagShortCircuitTests(unittest.TestCase):
                         calls.__setitem__("step_back", calls["step_back"] + 1) or {}
                     ),
                 )
-                pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+                pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
                     lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
                 )
-                pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+                pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
                 ctx = self._ctx()
                 try:
@@ -835,7 +926,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 self.assertEqual(1, calls["retrieve"])
                 self.assertEqual(0, calls["step_back"])
 
-    def test_hitl_result_includes_only_current_resume_state(self):
+    def test_clarification_returns_the_prompt_without_a_second_checkpoint(self):
         def retrieve(query, top_k=5):
             return {
                 "docs": [_doc("丹瑾和丹恒都可能相关", "candidate")],
@@ -855,10 +946,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -866,29 +957,12 @@ class RagShortCircuitTests(unittest.TestCase):
         finally:
             ctx.close()
 
-        resume_state = result.get("hitl_resume_state")
-        self.assertIsInstance(resume_state, dict)
-        self.assertEqual("这个角色的属性是什么？", resume_state.get("question"))
-        self.assertEqual("clarify", result.get("route"))
-        self.assertEqual("needs_clarification", resume_state.get("retrieval_status"))
-        self.assertEqual(
-            {
-                "question",
-                "route",
-                "retrieval_status",
-                "rewrite_count",
-                "complexity",
-                "complexity_reason",
-                "sub_questions",
-                "checkpoint_thread_id",
-                "checkpoint_id",
-                "interrupt_id",
-            },
-            set(resume_state),
-        )
-        self.assertTrue(resume_state["checkpoint_thread_id"].startswith("rag_"))
-        self.assertTrue(resume_state["checkpoint_id"])
-        self.assertTrue(resume_state["interrupt_id"])
+        self.assertEqual("clarify", result["route"])
+        self.assertEqual("needs_clarification", result["retrieval_status"])
+        self.assertEqual("请补充角色名", result["hitl_prompt"])
+        self.assertEqual(["丹瑾", "丹恒"], result["hitl_options"])
+        self.assertNotIn("hitl_resume_state", result)
+        self.assertIsNone(ctx.take_pending_clarification())
 
     def test_explicit_version_question_with_options_uses_scope_select(self):
         def retrieve(query, top_k=5):
@@ -902,7 +976,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 "relevance": "strong",
                 "answerability": "partial",
                 "ambiguity": "missing_slot",
-                "route": "clarify",
+                "route": "scope_select",
                 "confidence": 0.8,
                 "missing_slots": ["版本"],
                 "hitl_prompt": "请选择版本",
@@ -910,10 +984,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -927,10 +1001,132 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual("scope_select", result.get("route"))
         self.assertEqual("needs_scope_selection", result.get("retrieval_status"))
 
+    def test_hitl_routing_uses_grade_instead_of_scope_keyword_list(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        for question, slot in (
+            ("请按当前版本回答", "版本"),
+            ("请按样本批号回答", "批号"),
+            ("请按结算币种回答", "币种"),
+        ):
+            for route in ("clarify", "scope_select"):
+                with self.subTest(question=question, route=route):
+                    grade = pipeline.EvidenceGrade(
+                        relevance="strong",
+                        answerability="partial",
+                        ambiguity="missing_slot",
+                        route=route,
+                        missing_slots=[slot],
+                        hitl_options=["A", "B"],
+                    )
+                    self.assertEqual(
+                        route,
+                        pipeline._resolve_route(
+                            grade, {"question": question, "docs": [_doc("A / B")]}
+                        ),
+                    )
+
+    def test_grader_receives_current_domain_without_fixed_slot_examples(self):
+        pipeline = load_pipeline(retrieve_documents=lambda *_: {})
+        for question, evidence, slot in (
+            ("这个样本的浓度是多少？", "样本有甲、乙两个批号。", "样本批号"),
+            ("这张发票的税率是多少？", "发票有甲、乙两个税目。", "发票税目"),
+        ):
+            with self.subTest(question=question):
+
+                def grade(schema, prompt):
+                    self.assertIn(question, prompt)
+                    self.assertIn(evidence, prompt)
+                    for fixed_example in ("角色名", "武器", "技能", "产品线", "模块名"):
+                        self.assertNotIn(fixed_example, prompt)
+                    return {
+                        "relevance": "strong",
+                        "answerability": "partial",
+                        "ambiguity": "missing_slot",
+                        "route": "clarify",
+                        "missing_slots": [slot],
+                    }
+
+                pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
+                result = pipeline.grade_documents_node(
+                    {"question": question, "docs": [_doc(evidence)]}, self.runtime
+                )
+                self.assertEqual("clarify", result["route"])
+                self.assertEqual([slot], result["missing_slots"])
+                self.assertIn(slot, result["hitl_prompt"])
+
+    def test_synthesis_keeps_the_winning_branch_scores_together_on_partial_rerank_failure(
+        self,
+    ):
+        pipeline = load_pipeline(retrieve_documents=Mock())
+        first = {**_doc("same"), "score": 0.025, "rerank_score": 0.002}
+        fallback = {**_doc("same"), "score": 0.032}
+        higher = {**_doc("same"), "score": 0.021, "rerank_score": 0.004}
+        branches = [
+            {"question": f"part {i}", "docs": [doc], "retrieval_status": "answerable"}
+            for i, doc in enumerate([first, fallback, higher])
+        ]
+        result = pipeline.synthesis(
+            {"question": "compare", "sub_results": branches}, self.runtime
+        )
+        (merged,) = result["docs"]
+        self.assertEqual(0.004, merged["rerank_score"])
+        self.assertEqual(0.021, merged["score"])
+        self.assertEqual(0.002, first["rerank_score"])
+        self.assertNotIn("rerank_score", fallback)
+
+    def test_synthesis_shares_context_across_branches_without_changing_source_ranks(
+        self,
+    ):
+        from backend.rag.evidence import pack_evidence
+
+        pipeline = load_pipeline(retrieve_documents=Mock())
+        branches = []
+        for topic in ("A", "B", "C"):
+            docs = [
+                {
+                    **_doc(topic * 100, f"{topic}{i}"),
+                    "rrf_rank": i,
+                    "candidate_rank": 4 - i,
+                }
+                for i in (1, 2, 3)
+            ]
+            branches.append(
+                {
+                    "question": topic,
+                    "retrieval_status": "answerable",
+                    "docs": docs,
+                    "rag_trace": {"query": topic, "retrieved_chunks": docs},
+                }
+            )
+
+        result = pipeline.synthesis(
+            {"question": "compare", "sub_results": branches}, self.runtime
+        )
+        pack = pack_evidence(result["docs"], maximum_characters=410)
+        self.assertEqual(["A1", "B1", "C1"], [d["chunk_id"] for d in pack.documents])
+        self.assertEqual(
+            [1, 1, 1, 2, 2, 2, 3, 3, 3], [d["rrf_rank"] for d in result["docs"]]
+        )
+        self.assertEqual(
+            [3, 3, 3, 2, 2, 2, 1, 1, 1], [d["candidate_rank"] for d in result["docs"]]
+        )
+        self.assertIn("[3]", pack.text)
+        for trace in result["rag_trace"]["sub_traces"]:
+            self.assertEqual(
+                [3, 2, 1], [d["candidate_rank"] for d in trace["retrieved_chunks"]]
+            )
+            self.assertEqual(
+                [1, 2, 3], [d["rrf_rank"] for d in trace["retrieved_chunks"]]
+            )
+
     def test_complex_sub_agents_keep_partial_docs_without_rewrite(self):
         calls = {"retrieve": [], "step_back": 0}
+        snapshot = object()
+        both_running = Barrier(2, timeout=5)
 
-        def retrieve(query, top_k=5):
+        def retrieve(query, top_k=5, *, retrieval_snapshot):
+            both_running.wait()
+            self.assertIs(snapshot, retrieval_snapshot)
             calls["retrieve"].append(query)
             if query == "known sub":
                 return {
@@ -957,12 +1153,13 @@ class RagShortCircuitTests(unittest.TestCase):
 
         pipeline = load_pipeline(
             retrieve_documents=retrieve,
+            resolve_retrieval_snapshot=lambda **_: snapshot,
             rewrite_query_once=lambda query: (
                 calls.__setitem__("step_back", calls["step_back"] + 1) or {}
             ),
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1002,8 +1199,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1034,8 +1231,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1077,8 +1274,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1111,8 +1308,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1146,8 +1343,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1159,6 +1356,21 @@ class RagShortCircuitTests(unittest.TestCase):
             ctx.close()
 
         self.assertEqual(ProviderCode.EMBEDDING_UNAVAILABLE, raised.exception.code)
+
+    def test_sub_agent_emits_only_its_own_result_without_mutating_input(self):
+        pipeline = load_pipeline(
+            retrieve_documents=lambda query, top_k: {"docs": [], "meta": _meta(0)}
+        )
+        state = pipeline._initial_state(
+            "子问题", tenant_id="tenant-a", is_sub_agent=True
+        )
+        state["sub_results"] = [{"question": "另一分支"}]
+        update = pipeline.rag_sub_agent(state, self.runtime)
+
+        self.assertEqual({"sub_results"}, set(update))
+        self.assertEqual(["子问题"], [row["question"] for row in update["sub_results"]])
+        self.assertEqual([{"question": "另一分支"}], state["sub_results"])
+        self.assertIsNone(state["rag_trace"])
 
     def test_complex_preserves_sub_agent_hitl_when_no_docs_can_be_synthesized(self):
         def retrieve(query, top_k=5):
@@ -1186,8 +1398,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1198,7 +1410,8 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual([], result.get("docs"))
         self.assertEqual("needs_clarification", result.get("retrieval_status"))
         self.assertEqual("clarify", result.get("route"))
-        self.assertIn("具体指什么", result.get("hitl_prompt", ""))
+        self.assertEqual("请说明你说的它具体指什么。", result["hitl_prompt"])
+        self.assertEqual(2, len(result["sub_results"]))
 
 
 if __name__ == "__main__":

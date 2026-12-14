@@ -38,13 +38,6 @@ TOOL_RESULT_V1_SCHEMA: dict[str, object] = json.loads(
           "minLength": 1,
           "type": "string"
         },
-        "sha256": {
-          "pattern": "^[a-f0-9]{64}$",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "size_bytes": {
           "minimum": 0,
           "type": [
@@ -175,7 +168,6 @@ class ToolArtifactV1(BaseModel):
         max_length=200,
     )
     size_bytes: int | None = Field(default=None, ge=0)
-    sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 

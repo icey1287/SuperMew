@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import asyncio
+import json
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
+
+from langgraph.types import StreamWriter
 
 from backend.runs.request_context import RunRequestContext
 from backend.guardrails import RunToolApprovalGrant, ToolGuardrail, ToolGuardrailResult
@@ -50,19 +52,19 @@ class AgentRuntimeContext:
     approval_grant: RunToolApprovalGrant | None = None
     tool_session: ToolSession | None = None
     skill_session: SkillActivationSession | None = None
+    direct_knowledge_search: bool = False
     guardrail: ToolGuardrail | None = None
-    tool_catalog_hash: str = ""
     deadline_at: float | None = None
     current_date: str = field(
         default_factory=lambda: datetime.now(UTC).date().isoformat()
     )
     trace_events: list[dict[str, object]] = field(default_factory=list)
-    trace_queue: asyncio.Queue[dict[str, object]] | None = None
-    trace_loop: asyncio.AbstractEventLoop | None = None
+    stream_writer: StreamWriter | None = field(default=None, repr=False)
     trimmed_message_count: int = 0
-    _tool_fingerprint_counts: dict[str, int] = field(default_factory=dict)
-    _tool_fingerprint_history: list[str] = field(default_factory=list)
-    _guardrail_results: dict[str, ToolGuardrailResult] = field(default_factory=dict)
+    _tool_calls: list[tuple[str, str]] = field(default_factory=list, repr=False)
+    _guardrail_results: dict[tuple[str, str], ToolGuardrailResult] = field(
+        default_factory=dict
+    )
     _security_lock: threading.RLock = field(
         default_factory=threading.RLock,
         repr=False,
@@ -84,18 +86,24 @@ class AgentRuntimeContext:
             **data,
         }
         self.trace_events.append(event)
-        if (
-            self.trace_queue is not None
-            and self.trace_loop is not None
-            and not self.trace_loop.is_closed()
-        ):
-            self.trace_loop.call_soon_threadsafe(self.trace_queue.put_nowait, event)
+        if self.stream_writer is not None:
+            self.stream_writer({"type": "trace", "trace": event})
 
-    def register_tool_fingerprint(self, fingerprint: str) -> tuple[int, bool]:
-        count = self._tool_fingerprint_counts.get(fingerprint, 0) + 1
-        self._tool_fingerprint_counts[fingerprint] = count
-        self._tool_fingerprint_history.append(fingerprint)
-        history = self._tool_fingerprint_history
+    def register_tool_call(self, name: str, arguments: object) -> tuple[int, bool]:
+        # 调用次数受本轮预算限制。参数仅在请求内用于识别重复和交替调用。
+        call = (
+            name,
+            json.dumps(
+                arguments,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+                separators=(",", ":"),
+            ),
+        )
+        history = self._tool_calls
+        history.append(call)
+        count = history.count(call)
         alternating = (
             len(history) >= 4
             and history[-4] == history[-2]
@@ -143,17 +151,17 @@ class AgentRuntimeContext:
 
     def record_guardrail_result(
         self,
-        audit_key: str,
+        call: tuple[str, str],
         result: ToolGuardrailResult,
     ) -> None:
         if not isinstance(result, ToolGuardrailResult):
             raise TypeError("result must be ToolGuardrailResult")
         with self._security_lock:
-            self._guardrail_results[audit_key] = result
+            self._guardrail_results[call] = result
 
-    def guardrail_result(self, audit_key: str) -> ToolGuardrailResult | None:
+    def guardrail_result(self, call: tuple[str, str]) -> ToolGuardrailResult | None:
         with self._security_lock:
-            return self._guardrail_results.get(audit_key)
+            return self._guardrail_results.get(call)
 
     def prepare_user_text(self, user_text: str) -> str:
         if self.skill_session is None:

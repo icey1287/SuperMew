@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -8,9 +9,10 @@ from backend.env import PROJECT_ROOT, load_env
 
 load_env()
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.api.router import router
 from backend.auth.access import resolve_access_token_subject
@@ -22,18 +24,13 @@ from backend.capabilities.control_service import capability_control_service
 from backend.core.errors import install_exception_handlers
 from backend.core.settings import get_settings
 from backend.events.outbox import default_publisher
+from backend.indexing.milvus_client import get_milvus_store
 from backend.infra.database import init_db
-from backend.model_control import model_control_service
 from backend.providers.runtime import provider_runtime
 from backend.rate_limits.http import RateLimitMiddleware
 from backend.rate_limits.runtime import build_rate_limiter
 from backend.runs.agent_executor import run_agent_executor
 from backend.runs.cancellation import cancellation_registry
-from backend.sandbox import (
-    build_sandbox_runtime,
-    clear_sandbox_runtime,
-    install_sandbox_runtime,
-)
 from backend.security.headers import SecurityHeadersMiddleware
 
 FRONTEND_DIR = PROJECT_ROOT / "frontend" / "dist"
@@ -44,13 +41,10 @@ def create_app() -> FastAPI:
     rate_limiter = build_rate_limiter(settings)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         provider_started = False
         capability_runtime = None
         capability_applied = False
-        sandbox_start_attempted = False
-        sandbox_runtime = None
-        sandbox_installed = False
         executor_start_attempted = False
         stop_event: asyncio.Event | None = None
         publisher_task: asyncio.Task | None = None
@@ -58,7 +52,6 @@ def create_app() -> FastAPI:
         try:
             settings.validate_startup()
             await asyncio.to_thread(init_db)
-            await asyncio.to_thread(model_control_service.ensure_environment_defaults)
             await asyncio.to_thread(capability_control_service.ensure_defaults)
             capability_runtime = await asyncio.to_thread(
                 capability_control_service.build_runtime
@@ -70,11 +63,6 @@ def create_app() -> FastAPI:
                 capability_runtime,
             )
             capability_applied = True
-            sandbox_runtime = build_sandbox_runtime(settings)
-            sandbox_start_attempted = True
-            await asyncio.to_thread(sandbox_runtime.start)
-            install_sandbox_runtime(sandbox_runtime)
-            sandbox_installed = True
             executor_start_attempted = True
             await run_agent_executor.start()
             stop_event = asyncio.Event()
@@ -121,16 +109,6 @@ def create_app() -> FastAPI:
                         await closer()
                     except BaseException as exc:
                         cleanup_errors.append(exc)
-            if sandbox_installed:
-                try:
-                    clear_sandbox_runtime(sandbox_runtime)
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
-            if sandbox_start_attempted and sandbox_runtime is not None:
-                try:
-                    await asyncio.to_thread(sandbox_runtime.close)
-                except BaseException as exc:
-                    cleanup_errors.append(exc)
             if capability_applied:
                 try:
                     await asyncio.to_thread(capability_control_service.close_runtime)
@@ -141,6 +119,10 @@ def create_app() -> FastAPI:
                     await asyncio.to_thread(capability_runtime.close)
                 except BaseException as exc:
                     cleanup_errors.append(exc)
+            try:
+                await asyncio.to_thread(get_milvus_store().close)
+            except BaseException as exc:
+                cleanup_errors.append(exc)
             if provider_started:
                 try:
                     await provider_runtime.aclose()
@@ -192,7 +174,9 @@ def create_app() -> FastAPI:
     )
 
     @app.middleware("http")
-    async def _request_id(request, call_next):
+    async def _request_id(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         request_id = request.headers.get("X-Request-ID") or uuid4().hex
         request.state.request_id = request_id
         response = await call_next(request)
@@ -200,7 +184,9 @@ def create_app() -> FastAPI:
         return response
 
     @app.middleware("http")
-    async def _no_cache(request, call_next):
+    async def _no_cache(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         response = await call_next(request)
         path = request.url.path or ""
         if path == "/auth" or path.startswith("/auth/"):

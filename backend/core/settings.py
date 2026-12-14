@@ -6,15 +6,15 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from backend.sandbox.contracts import validate_image_digest
 from backend.security.origins import canonical_http_origin
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
+MAX_SUBQUERIES = 8
 
 
 class _EnvSettings(BaseSettings):
@@ -42,14 +42,16 @@ class ApplicationSettings(_EnvSettings):
 
 
 class ModelSettings(_EnvSettings):
+    model_config = SettingsConfigDict(str_strip_whitespace=True)
+
     api_key: SecretStr = Field(default=SecretStr(""), validation_alias="ARK_API_KEY")
     base_url: str = Field(default="", validation_alias="BASE_URL")
     answer_model: str = Field(default="", validation_alias="MODEL")
     fast_model: str = Field(default="", validation_alias="FAST_MODEL")
     grade_model: str = Field(default="", validation_alias="GRADE_MODEL")
-    evaluation_model: str = Field(
-        default="",
-        validation_alias="EVALUATION_MODEL",
+    system_one_model: str = Field(default="", validation_alias="SYSTEM_ONE_MODEL")
+    structured_output_method: Literal["json_schema", "function_calling"] = Field(
+        default="json_schema", validation_alias="MODEL_STRUCTURED_OUTPUT_METHOD"
     )
     timeout_seconds: float = Field(
         default=30.0,
@@ -58,24 +60,43 @@ class ModelSettings(_EnvSettings):
         validation_alias="MODEL_TIMEOUT_SECONDS",
     )
 
+    @model_validator(mode="after")
+    def resolve_optional_models(self) -> "ModelSettings":
+        self.fast_model = self.fast_model or self.answer_model
+        self.grade_model = self.grade_model or self.answer_model
+        return self
+
 
 class RagSettings(_EnvSettings):
     retrieval_top_k: int = Field(
         default=8, ge=1, le=100, validation_alias="RETRIEVAL_TOP_K"
     )
-    retrieval_candidate_k: int = Field(
-        default=30,
+    retrieval_candidate_k: int | None = Field(
+        default=None,
         ge=1,
         le=500,
         validation_alias="RETRIEVAL_CANDIDATE_K",
     )
+    retrieval_candidate_multiplier: int = Field(
+        default=3, ge=1, validation_alias="RETRIEVAL_CANDIDATE_MULTIPLIER"
+    )
+    auto_merge_enabled: bool = Field(
+        default=True, validation_alias="AUTO_MERGE_ENABLED"
+    )
+    auto_merge_threshold: int = Field(
+        default=2, validation_alias="AUTO_MERGE_THRESHOLD"
+    )
+    leaf_retrieve_level: int = Field(default=3, validation_alias="LEAF_RETRIEVE_LEVEL")
+    vector_timeout_seconds: float = Field(
+        default=10.0, gt=0, validation_alias="VECTOR_TIMEOUT_SECONDS"
+    )
     max_subqueries: int = Field(
-        default=4, ge=1, le=8, validation_alias="RAG_MAX_SUBQUERIES"
+        default=4, ge=1, le=MAX_SUBQUERIES, validation_alias="RAG_MAX_SUBQUERIES"
     )
     max_concurrent_subqueries: int = Field(
         default=2,
         ge=1,
-        le=8,
+        le=MAX_SUBQUERIES,
         validation_alias="RAG_MAX_CONCURRENT_SUBQUERIES",
     )
     max_context_tokens: int = Field(
@@ -96,22 +117,35 @@ class RagSettings(_EnvSettings):
 
 
 class EmbeddingSettings(_EnvSettings):
-    model: str = Field(default="BAAI/bge-m3", validation_alias="EMBEDDING_MODEL")
+    model_config = SettingsConfigDict(env_prefix="EMBEDDING_", env_ignore_empty=True)
+
+    model: str = Field(
+        default="ibm-granite/granite-embedding-97m-multilingual-r2",
+        validation_alias="EMBEDDING_MODEL",
+    )
     revision: str = Field(
-        default="5617a9f61b028005a4858fdac845db406aefb181",
+        default="d0638e6c9b1f30388df3fd3187951b547c422883",
         validation_alias="EMBEDDING_MODEL_REVISION",
     )
     device: str = Field(default="cpu", validation_alias="EMBEDDING_DEVICE")
-    dimension: int = Field(
-        default=1024,
-        ge=1,
-        validation_alias="DENSE_EMBEDDING_DIM",
-    )
+    dimension: int = Field(default=384, ge=1, validation_alias="DENSE_EMBEDDING_DIM")
     timeout_seconds: float = Field(
         default=15.0,
         gt=0,
         le=600,
         validation_alias="EMBEDDING_TIMEOUT_SECONDS",
+    )
+    document_batch_size: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        validation_alias="EMBEDDING_DOCUMENT_BATCH_SIZE",
+    )
+    document_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        validation_alias="EMBEDDING_DOCUMENT_TIMEOUT_SECONDS",
     )
     executor_workers: int = Field(
         default=1,
@@ -171,6 +205,8 @@ def _is_placeholder(value: str) -> bool:
 
 
 class RerankSettings(_EnvSettings):
+    model_config = SettingsConfigDict(env_prefix="RERANK_")
+
     model: str = Field(default="", validation_alias="RERANK_MODEL")
     binding_host: str = Field(default="", validation_alias="RERANK_BINDING_HOST")
     api_key: SecretStr = Field(
@@ -340,17 +376,13 @@ class AgentSettings(_EnvSettings):
         ge=256,
         validation_alias="AGENT_RESPONSE_RESERVE_TOKENS",
     )
-    memory_message_threshold: int = Field(
-        default=6,
-        ge=2,
-        le=100,
-        validation_alias="AGENT_MEMORY_MESSAGE_THRESHOLD",
-    )
 
     @property
     def minimum_recursion_limit(self) -> int:
         tool_rounds = min(self.max_tool_calls, max(self.max_model_calls - 1, 0))
-        return 8 + (tool_rounds * 5)
+        # 最终回答和首尾节点需要 8 步。每轮额外经过模型前置、模型、
+        # 模型限次、两条工具限次和一次并行工具调度。
+        return 8 + (tool_rounds * 6)
 
     @property
     def input_token_budget(self) -> int:
@@ -564,37 +596,6 @@ class WorkerSettings(_EnvSettings):
         ge=5,
         validation_alias="INDEX_WORKER_READINESS_TTL_SECONDS",
     )
-    evaluation_worker_id: str = Field(
-        default="",
-        validation_alias="EVALUATION_WORKER_ID",
-    )
-    evaluation_poll_seconds: float = Field(
-        default=1.0,
-        ge=0.05,
-        validation_alias="EVALUATION_WORKER_POLL_SECONDS",
-    )
-    evaluation_lease_seconds: int = Field(
-        default=180,
-        ge=30,
-        validation_alias="EVALUATION_WORKER_LEASE_SECONDS",
-    )
-    evaluation_heartbeat_seconds: int = Field(
-        default=15,
-        ge=1,
-        validation_alias="EVALUATION_WORKER_HEARTBEAT_SECONDS",
-    )
-    evaluation_case_timeout_seconds: float = Field(
-        default=120.0,
-        ge=5.0,
-        le=1800.0,
-        validation_alias="EVALUATION_CASE_TIMEOUT_SECONDS",
-    )
-    evaluation_max_attempts: int = Field(
-        default=3,
-        ge=1,
-        le=20,
-        validation_alias="EVALUATION_WORKER_MAX_ATTEMPTS",
-    )
 
 
 class ObservabilitySettings(_EnvSettings):
@@ -623,133 +624,6 @@ class SkillSettings(_EnvSettings):
         le=4_194_304,
         validation_alias="SKILL_MAX_CONTENT_BYTES",
     )
-
-
-class SandboxSettings(_EnvSettings):
-    """Fail-closed configuration for the isolated Sandbox Module."""
-
-    enabled: bool = Field(default=False, validation_alias="SANDBOX_ENABLED")
-    adapter: Literal["docker", "disabled"] = Field(
-        default="docker",
-        validation_alias="SANDBOX_ADAPTER",
-    )
-    docker_image: str = Field(default="", validation_alias="SANDBOX_DOCKER_IMAGE")
-    docker_binary: str = Field(
-        default="docker",
-        pattern=r"^[^\x00-\x20\x7f]{1,1024}$",
-        validation_alias="SANDBOX_DOCKER_BINARY",
-    )
-    docker_host: str | None = Field(
-        default=None,
-        validation_alias="SANDBOX_DOCKER_HOST",
-    )
-    require_rootless: bool = Field(
-        default=False,
-        validation_alias="SANDBOX_REQUIRE_ROOTLESS",
-    )
-    max_concurrency: int = Field(
-        default=2,
-        ge=1,
-        le=32,
-        validation_alias="SANDBOX_MAX_CONCURRENCY",
-    )
-    timeout_seconds: float = Field(
-        default=15.0,
-        ge=0.1,
-        le=600,
-        allow_inf_nan=False,
-        validation_alias="SANDBOX_TIMEOUT_SECONDS",
-    )
-    cpu_limit: float = Field(
-        default=0.5,
-        ge=0.05,
-        le=8,
-        allow_inf_nan=False,
-        validation_alias="SANDBOX_CPU_LIMIT",
-    )
-    memory_bytes: int = Field(
-        default=268_435_456,
-        ge=33_554_432,
-        le=8_589_934_592,
-        validation_alias="SANDBOX_MEMORY_BYTES",
-    )
-    pids_limit: int = Field(
-        default=32,
-        ge=4,
-        le=512,
-        validation_alias="SANDBOX_PIDS_LIMIT",
-    )
-    workspace_bytes: int = Field(
-        default=67_108_864,
-        ge=1_048_576,
-        le=1_073_741_824,
-        validation_alias="SANDBOX_WORKSPACE_BYTES",
-    )
-    max_source_bytes: int = Field(
-        default=65_536,
-        ge=1,
-        le=4_194_304,
-        validation_alias="SANDBOX_MAX_SOURCE_BYTES",
-    )
-    max_output_bytes: int = Field(
-        default=65_536,
-        ge=1,
-        le=16_777_216,
-        validation_alias="SANDBOX_MAX_OUTPUT_BYTES",
-    )
-    max_files: int = Field(
-        default=32,
-        ge=1,
-        le=4_096,
-        validation_alias="SANDBOX_MAX_FILES",
-    )
-    max_file_bytes: int = Field(
-        default=8_388_608,
-        ge=1,
-        le=536_870_912,
-        validation_alias="SANDBOX_MAX_FILE_BYTES",
-    )
-    max_total_file_bytes: int = Field(
-        default=33_554_432,
-        ge=1,
-        le=1_073_741_824,
-        validation_alias="SANDBOX_MAX_TOTAL_FILE_BYTES",
-    )
-    max_path_bytes: int = Field(
-        default=240,
-        ge=16,
-        le=4_096,
-        validation_alias="SANDBOX_MAX_PATH_BYTES",
-    )
-    max_path_depth: int = Field(
-        default=8,
-        ge=1,
-        le=64,
-        validation_alias="SANDBOX_MAX_PATH_DEPTH",
-    )
-    cleanup_timeout_seconds: float = Field(
-        default=3.0,
-        ge=0.1,
-        le=30,
-        allow_inf_nan=False,
-        validation_alias="SANDBOX_CLEANUP_TIMEOUT_SECONDS",
-    )
-
-    @field_validator("docker_image")
-    @classmethod
-    def validate_docker_image(cls, value: str) -> str:
-        normalized = value.strip()
-        return validate_image_digest(normalized) if normalized else ""
-
-    @field_validator("docker_host")
-    @classmethod
-    def validate_docker_host(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        normalized = value.strip()
-        if not normalized.startswith("unix://") or len(normalized) > 2_048:
-            raise ValueError("SANDBOX_DOCKER_HOST 只能使用本地 Unix endpoint")
-        return normalized
 
 
 _POSTGRES_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,62}$")
@@ -1140,9 +1014,6 @@ class AppSettings(BaseModel):
     worker: WorkerSettings
     observability: ObservabilitySettings
     skills: SkillSettings
-    sandbox: SandboxSettings = Field(
-        default_factory=lambda: SandboxSettings(_env_file=None)
-    )
     sql_assistant: SqlAssistantSettings
     custom_http: CustomHttpSettings = Field(
         default_factory=lambda: CustomHttpSettings(_env_file=None)
@@ -1151,6 +1022,8 @@ class AppSettings(BaseModel):
 
     def validate_startup(self) -> None:
         problems: list[str] = []
+        if not self.models.answer_model:
+            problems.append("请在 .env 中配置主模型 MODEL")
         secret = self.security.jwt_secret_key.get_secret_value().strip()
         if len(secret) < 32 or secret.lower() in _WEAK_SECRETS:
             problems.append("JWT_SECRET_KEY 必须是至少 32 字符的随机密钥")
@@ -1198,15 +1071,6 @@ class AppSettings(BaseModel):
             problems.append(
                 "INDEX_WORKER_READINESS_TTL_SECONDS 必须大于 worker 最大心跳间隔的两倍"
             )
-        if (
-            self.worker.evaluation_heartbeat_seconds
-            >= self.worker.evaluation_lease_seconds
-        ):
-            problems.append(
-                "EVALUATION_WORKER_HEARTBEAT_SECONDS 必须小于 "
-                "EVALUATION_WORKER_LEASE_SECONDS"
-            )
-
         origins = self.security.cors_origins
         invalid_origins = [
             origin
@@ -1270,27 +1134,6 @@ class AppSettings(BaseModel):
                 problems.append("生产环境必须配置 ARK_API_KEY")
             if not self.embedding.warmup_on_start:
                 problems.append("生产环境必须启用 EMBEDDING_WARMUP_ON_START")
-
-        sandbox = self.sandbox
-        if sandbox.enabled:
-            if sandbox.adapter != "docker":
-                problems.append("启用 Sandbox 时 SANDBOX_ADAPTER 必须为 docker")
-            if not sandbox.docker_image:
-                problems.append(
-                    "启用 Sandbox 时必须配置 digest-pinned SANDBOX_DOCKER_IMAGE"
-                )
-            if self.app.environment == "production" and not sandbox.require_rootless:
-                problems.append("生产环境 Sandbox 必须要求 rootless Docker daemon")
-        if sandbox.max_file_bytes > sandbox.max_total_file_bytes:
-            problems.append(
-                "SANDBOX_MAX_FILE_BYTES 不能大于 SANDBOX_MAX_TOTAL_FILE_BYTES"
-            )
-        if sandbox.max_total_file_bytes > sandbox.workspace_bytes:
-            problems.append(
-                "SANDBOX_MAX_TOTAL_FILE_BYTES 不能大于 SANDBOX_WORKSPACE_BYTES"
-            )
-        if sandbox.max_source_bytes >= sandbox.workspace_bytes:
-            problems.append("SANDBOX_MAX_SOURCE_BYTES 必须小于 SANDBOX_WORKSPACE_BYTES")
 
         if self.app.config_version != 1:
             problems.append(
@@ -1426,35 +1269,6 @@ class AppSettings(BaseModel):
         if problems:
             raise ValueError("；".join(problems))
 
-    def redacted_dict(self) -> dict:
-        payload = self.model_dump(mode="json")
-        payload["models"]["api_key"] = "***"
-        payload["rerank"]["api_key"] = "***"
-        payload["security"]["jwt_secret_key"] = "***"
-        payload["security"]["admin_invite_code"] = "***"
-        payload["rate_limits"]["identity_hmac_key"] = "***"
-        payload["storage"]["database_url"] = _redact_url(
-            self.storage.database_url.get_secret_value()
-        )
-        payload["storage"]["redis_url"] = _redact_url(
-            self.storage.redis_url.get_secret_value()
-        )
-        payload["sql_assistant"]["dsn"] = _redact_url(
-            self.sql_assistant.dsn.get_secret_value()
-        )
-        return payload
-
-
-def _redact_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if not parsed.password:
-        return value
-    username = parsed.username or ""
-    host = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
-    auth = f"{username}:***@" if username else "***@"
-    return f"{parsed.scheme}://{auth}{host}{port}{parsed.path}"
-
 
 @lru_cache(maxsize=1)
 def get_settings() -> AppSettings:
@@ -1472,12 +1286,7 @@ def get_settings() -> AppSettings:
         worker=WorkerSettings(),
         observability=ObservabilitySettings(),
         skills=SkillSettings(),
-        sandbox=SandboxSettings(),
         sql_assistant=SqlAssistantSettings(),
         custom_http=CustomHttpSettings(),
         web_research=WebResearchSettings(),
     )
-
-
-def reset_settings_cache() -> None:
-    get_settings.cache_clear()

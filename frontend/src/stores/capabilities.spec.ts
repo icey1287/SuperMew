@@ -28,9 +28,9 @@ const tools: CapabilityTool[] = [
     idempotent: true,
   },
   {
-    name: 'sandbox_execute',
-    description: 'Execute isolated code.',
-    group: 'sandbox-execution',
+    name: 'export_report',
+    description: '导出业务报表。',
+    group: 'file-write',
     version: '1.0.0',
     exposure: 'deferred',
     available: true,
@@ -38,7 +38,7 @@ const tools: CapabilityTool[] = [
     required_roles: ['admin'],
     requires_approval: true,
     network_policy: 'none',
-    resource_scope: 'code-execution',
+    resource_scope: 'thread-write',
     idempotent: false,
   },
 ];
@@ -71,24 +71,23 @@ const skills: CapabilitySkill[] = [
     resource_scopes: ['private-data-read'],
   },
   {
-    name: 'sandbox',
+    name: 'report',
     version: '1.0.0',
-    description: 'Execute approved isolated code.',
-    activation: '/sandbox',
+    description: '报表导出',
+    activation: '/report',
     available: true,
     availability_reason: null,
     required_roles: ['admin'],
-    tool_names: ['sandbox_execute'],
-    approval_tools: ['sandbox_execute'],
+    tool_names: ['export_report'],
+    approval_tools: ['export_report'],
     network_policies: ['none'],
-    resource_scopes: ['code-execution'],
+    resource_scopes: ['thread-write'],
   },
 ];
 
 function catalog(overrides: Partial<CapabilityCatalogResponse> = {}): CapabilityCatalogResponse {
   return {
     schema_version: 1,
-    catalog_hash: 'a'.repeat(64),
     skills,
     tools,
     ...overrides,
@@ -161,7 +160,7 @@ describe('capability store', () => {
     expect(store.filteredSkills).toEqual([]);
 
     store.setSearchQuery('');
-    expect(store.filteredSkills.map((skill) => skill.name)).toEqual(['web-research', 'sandbox']);
+    expect(store.filteredSkills.map((skill) => skill.name)).toEqual(['web-research', 'report']);
   });
 
   it('fails closed when a missing or unavailable Skill is selected', () => {
@@ -184,15 +183,15 @@ describe('capability store', () => {
     store.selectSkill('web-research');
     store.setActiveThread('thread-2');
     expect(store.selectedSkillName).toBeNull();
-    store.selectSkill('sandbox');
+    store.selectSkill('report');
 
     store.setActiveThread('thread-1');
     expect(store.selectedSkillName).toBe('web-research');
     store.setActiveThread('thread-2');
-    expect(store.selectedSkillName).toBe('sandbox');
+    expect(store.selectedSkillName).toBe('report');
     expect(store.pendingApprovalDraft).toMatchObject({
-      skillName: 'sandbox',
-      toolNames: ['sandbox_execute'],
+      skillName: 'report',
+      toolNames: ['export_report'],
       confirmed: false,
     });
   });
@@ -248,13 +247,12 @@ describe('capability store', () => {
     expect(store.pendingApprovalDraft).toBeNull();
   });
 
-  it('requires an explicit approval before composing Sandbox execution', () => {
+  it('requires an explicit approval before composing custom Tool execution', () => {
     const store = useCapabilityStore();
     store.catalog = catalog();
-    store.selectSkill('sandbox');
-    store.setSandboxLanguage('sh');
+    store.selectSkill('report');
 
-    expect(() => store.composeExecutionMessage('printf "ok"')).toThrowError(
+    expect(() => store.composeExecutionMessage('导出月报')).toThrowError(
       '该能力需要先确认高风险工具审批。'
     );
 
@@ -262,21 +260,18 @@ describe('capability store', () => {
     expect(store.approvalOpen).toBe(true);
     store.confirmPendingApproval();
     expect(store.approvalOpen).toBe(false);
-    const composed = store.composeExecutionMessage('printf "ok"');
-    expect(composed.approvedTools).toEqual(['sandbox_execute']);
-    expect(composed.message).toBe(
-      '/sandbox\n请调用 sandbox_execute，并严格使用以下 JSON 参数执行隔离代码：\n' +
-        '{\n  "language": "sh",\n  "source": "printf \\"ok\\""\n}'
-    );
+    const composed = store.composeExecutionMessage('导出月报');
+    expect(composed.approvedTools).toEqual(['export_report']);
+    expect(composed.message).toBe('/report\n导出月报');
   });
 
   it('never accepts approval Tool names outside the selected Skill declaration', () => {
     const store = useCapabilityStore();
     store.catalog = catalog();
-    store.selectSkill('sandbox');
+    store.selectSkill('report');
     store.pendingApprovalDraft = {
-      skillName: 'sandbox',
-      toolNames: ['sandbox_execute', 'sql_query'],
+      skillName: 'report',
+      toolNames: ['export_report', 'sql_query'],
       confirmed: false,
     };
 

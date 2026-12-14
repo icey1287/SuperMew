@@ -4,17 +4,12 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import time
 from collections.abc import Sequence
 from importlib import metadata
 
-from backend.providers.embedding import (
-    EmbeddingRuntime,
-    EmbeddingScope,
-    EmbeddingService,
-)
-from backend.providers.loop_bridge import ProviderLoopBridge
+from backend.providers.embedding import EmbeddingScope
+from backend.providers.runtime import provider_runtime
 
 
 def _require_offline_mode() -> None:
@@ -23,15 +18,6 @@ def _require_offline_mode() -> None:
     if missing:
         names = ", ".join(missing)
         raise RuntimeError(f"真实模型 smoke 必须强制离线；请设置 {names}=1")
-
-
-def _require_revision() -> str:
-    revision = os.getenv("EMBEDDING_MODEL_REVISION", "").strip()
-    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
-        raise RuntimeError(
-            "EMBEDDING_MODEL_REVISION 必须是 40 位不可变 Hugging Face commit SHA"
-        )
-    return revision
 
 
 def _validate_vector(
@@ -54,41 +40,19 @@ def _validate_vector(
 
 def main() -> None:
     _require_offline_mode()
-    model = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip()
-    revision = _require_revision()
-    device = os.getenv("EMBEDDING_DEVICE", "cpu").strip()
-    dimension = int(os.getenv("DENSE_EMBEDDING_DIM", "1024"))
-    timeout_seconds = float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "180"))
-    deadline = time.monotonic() + timeout_seconds
-
-    bridge = ProviderLoopBridge(thread_name="embedding-release-smoke")
-    runtime = EmbeddingRuntime(
-        model_name=model,
-        model_revision=revision,
-        device=device,
-        provider_name="embedding-release-smoke",
-        encoder_concurrency=1,
-        executor_workers=1,
-        max_batch_size=2,
-        max_queue_size=4,
-        cache_size=0,
-        microbatch_window_seconds=0,
-        expected_dimension=dimension,
-        default_timeout_seconds=timeout_seconds,
-    )
-    service = EmbeddingService(runtime=runtime, bridge=bridge)
+    embedding = provider_runtime.settings.embedding
+    service = provider_runtime.embedding_service
     scope = EmbeddingScope(
         namespace="release-smoke",
         tenant_id="release-smoke",
-        index_id=f"{model}@{revision}",
+        index_id=f"{embedding.model}@{embedding.revision}",
     )
 
-    bridge.start()
+    provider_runtime.start_sync()
     try:
         query = service.embed_query(
             "如何验证知识库检索的查询向量？",
             scope=scope,
-            deadline=deadline,
         )
         documents = service.embed_documents(
             [
@@ -96,23 +60,23 @@ def main() -> None:
                 "文档向量必须与查询向量保持相同维度。",
             ],
             scope=scope,
-            deadline=deadline,
+            deadline=time.monotonic() + embedding.document_timeout_seconds,
         )
         query_norm = _validate_vector(
             query,
-            expected_dimension=dimension,
+            expected_dimension=embedding.dimension,
             label="query",
         )
         document_norms = [
             _validate_vector(
                 vector,
-                expected_dimension=dimension,
+                expected_dimension=embedding.dimension,
                 label=f"document[{index}]",
             )
             for index, vector in enumerate(documents)
         ]
     finally:
-        service.close(close_bridge=True)
+        provider_runtime.close_sync()
 
     norms = ", ".join(f"{value:.6f}" for value in document_norms)
     versions = {
@@ -121,7 +85,8 @@ def main() -> None:
     }
     print(
         "Embedding 离线 smoke 通过："
-        f"model={model}, revision={revision}, device={device}, dimension={dimension}, "
+        f"model={embedding.model}, revision={embedding.revision}, "
+        f"device={embedding.device}, dimension={embedding.dimension}, "
         f"query_norm={query_norm:.6f}, document_norms=[{norms}], versions={versions}"
     )
 
