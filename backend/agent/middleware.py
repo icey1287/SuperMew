@@ -23,6 +23,7 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
     ToolMessage,
+    merge_message_runs,
 )
 from langchain_core.messages.utils import count_tokens_approximately
 
@@ -46,8 +47,6 @@ from backend.tools.contracts import ToolResultV1, new_tool_failure
 from backend.web_research.citations import WebSourceLedgerError
 
 
-_DYNAMIC_CONTEXT_MARKER = "supermew_dynamic_context"
-_ACTIVE_SKILL_MARKER = "supermew_active_skill"
 _WEB_TOOL_NAMES = frozenset({"web_fetch", "web_search"})
 _WEB_CONTEXT_BUDGET_ERROR = "WEB_TOOL_RESULT_CONTEXT_BUDGET_EXCEEDED"
 _FINAL_RESPONSE_INSTRUCTION = (
@@ -260,13 +259,6 @@ def _truncate_message(message: BaseMessage, target_chars: int) -> BaseMessage:
     return message.model_copy(update={"content": text[:prefix_size] + marker})
 
 
-def _is_atomic_dynamic_context(message: BaseMessage) -> bool:
-    return bool(
-        isinstance(message, SystemMessage)
-        and message.additional_kwargs.get(_DYNAMIC_CONTEXT_MARKER)
-    )
-
-
 def _web_tool_result_has_sources(message: ToolMessage) -> bool:
     result = _typed_tool_result(message)
     if result is None or not result.success or not isinstance(result.data, dict):
@@ -400,8 +392,7 @@ def _compact_to_budget(
             (
                 index
                 for index in range(len(compacted))
-                if not _is_atomic_dynamic_context(compacted[index])
-                and not (
+                if not (
                     isinstance(compacted[index], ToolMessage)
                     and compacted[index].tool_call_id in atomic_web_tool_result_ids
                 )
@@ -712,13 +703,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             )
             if final_response:
                 content += "\n\n" + _FINAL_RESPONSE_INSTRUCTION
-            message = SystemMessage(
-                content=content,
-                additional_kwargs={
-                    _DYNAMIC_CONTEXT_MARKER: True,
-                    _ACTIVE_SKILL_MARKER: active_skill,
-                },
-            )
+            message = SystemMessage(content=content)
             return message, request_tokens + estimate_request_tokens([message])
 
         note_length = len(context.persistent_note.strip())
@@ -767,7 +752,17 @@ class DynamicContextMiddleware(AgentMiddleware):
                 active_skill_preserved=active_skill,
                 estimated_tokens=estimated,
             )
-        return request.override(messages=[dynamic_message, *request.messages])
+        # 部分服务只接受首条 system。只合并系统提示，工具调用与结果保持原顺序。
+        prompts = [request.system_message] if request.system_message else []
+        prompts.append(dynamic_message)
+        messages = []
+        for message in request.messages:
+            if isinstance(message, SystemMessage):
+                prompts.append(message)
+            else:
+                messages.append(message)
+        (system,) = merge_message_runs(prompts, chunk_separator="\n\n")
+        return request.override(system_message=system, messages=messages)
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
@@ -797,12 +792,7 @@ class ContextBudgetMiddleware(AgentMiddleware):
                     category="web_research",
                     stage="context_budget",
                 ) from exc
-            active_skill_required = any(
-                bool(message.additional_kwargs.get(_ACTIVE_SKILL_MARKER))
-                for message in request.messages
-                if _is_atomic_dynamic_context(message)
-            )
-            if active_skill_required:
+            if context.has_active_skill():
                 context.record_trace(
                     "skill.context_rejected",
                     error_code="ACTIVE_SKILL_CONTEXT_BUDGET_EXCEEDED",
