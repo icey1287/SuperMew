@@ -1,3 +1,4 @@
+from hashlib import sha256
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +78,147 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
 
     def tearDown(self):
         self.engine.dispose()
+
+    def _same_text_pair(self, suffix):
+        root = self.store._to_dict(parent_chunk(f"root-{suffix}"))
+        root["text"] = "云帆复核周期为 17 天。"
+        root["content_hash"] = sha256(root["text"].encode()).hexdigest()
+        child = {
+            **root,
+            "chunk_id": f"child-{suffix}",
+            "parent_chunk_id": root["chunk_id"],
+            "chunk_level": 2,
+            "chunk_idx": 1,
+        }
+        return root, child
+
+    def test_identical_levels_share_only_the_text_and_keep_every_logical_id(self):
+        root, child = self._same_text_pair("a")
+        root2, child2 = self._same_text_pair("b")
+        child2["text"] += "另一段"
+        child2["content_hash"] = sha256(child2["text"].encode()).hexdigest()
+        docs = [child, root, root2, child2]
+        self.assertEqual(4, self.store.upsert_documents(docs))
+        with self.session_factory() as db:
+            self.assertIsNone(db.get(ParentChunk, "child-a").text)
+            self.assertEqual(root["text"], db.get(ParentChunk, "root-a").text)
+            self.assertEqual(root2["text"], db.get(ParentChunk, "root-b").text)
+            self.assertEqual(child2["text"], db.get(ParentChunk, "child-b").text)
+        self.assertIsNone(self.cache.values["parent_chunk:child-a"]["text"])
+        self.assertEqual(
+            docs, self.store.get_documents_by_ids([d["chunk_id"] for d in docs])
+        )
+        self.assertEqual(1, len(self.cache.reads))
+        self.assertIsNone(self.cache.values["parent_chunk:child-a"]["text"])
+        self.assertTrue(
+            self.store.verify_version(
+                tenant_id="tenant-1",
+                knowledge_base_id="kb-1",
+                document_id="doc-1",
+                document_version_id="version-1",
+                index_version="v2",
+                expected_chunk_ids=[d["chunk_id"] for d in docs],
+            ).exact
+        )
+
+    def test_shared_text_is_read_in_batches_with_one_cold_query_and_one_refill(self):
+        roots, children = zip(*(self._same_text_pair(i) for i in range(8)))
+        self.store.upsert_documents([*children, *roots])
+        ids = [c["chunk_id"] for c in children]
+        ordered = [ids[-1], *ids, ids[0]]
+        expected = [children[-1], *children, children[0]]
+        with patch.object(
+            parent_chunk_store, "SessionLocal", side_effect=AssertionError
+        ):
+            self.assertEqual(expected, self.store.get_documents_by_ids(ordered))
+        self.assertEqual([8, 8], list(map(len, self.cache.reads)))
+
+        self.cache.values.clear()
+        self.cache.writes.clear()
+        self.cache.reads.clear()
+        sql = []
+        event.listen(
+            self.engine,
+            "before_cursor_execute",
+            lambda _c, _u, stmt, *_: sql.append(stmt),
+        )
+        self.assertEqual(expected, self.store.get_documents_by_ids(ordered))
+        self.assertEqual(1, len(self.cache.reads))
+        self.assertEqual(1, len(sql))
+        self.assertEqual(1, len(self.cache.writes))
+        self.assertEqual(16, len(self.cache.values))
+        self.assertIsNone(self.cache.values["parent_chunk:child-2"]["text"])
+        self.cache.values.pop("parent_chunk:root-2")
+        self.assertEqual([children[2]], self.store.get_documents_by_ids(["child-2"]))
+        self.assertEqual(2, len(sql))
+
+    def test_same_text_in_another_scope_is_stored_independently(self):
+        root, child = self._same_text_pair("a")
+        for field, value in [
+            ("tenant_id", "other"),
+            ("knowledge_base_id", "other"),
+            ("document_id", "other"),
+            ("document_version_id", "other"),
+            ("index_version", "other"),
+            ("acl_tags", ["private"]),
+            ("filename", "other.pdf"),
+            ("section_id", "other"),
+            ("page_number", 2),
+            ("content_hash", "e" * 64),
+            ("root_chunk_id", "wrong"),
+        ]:
+            with self.subTest(field=field):
+                updated = {**child, "chunk_id": field, field: value}
+                self.store.upsert_documents([root, updated])
+                with self.session_factory() as db:
+                    self.assertEqual(child["text"], db.get(ParentChunk, field).text)
+
+    def test_shared_text_never_resolves_a_different_or_missing_root(self):
+        root, child = self._same_text_pair("a")
+        self.store.upsert_documents([root, child])
+        self.cache.values["parent_chunk:root-a"] = {
+            **root,
+            "tenant_id": "other",
+            "text": "private",
+        }
+        self.assertEqual([child], self.store.get_documents_by_ids(["child-a"]))
+        self.cache.values.clear()
+        with self.session_factory.begin() as db:
+            db.delete(db.get(ParentChunk, "root-a"))
+        with self.assertRaisesRegex(ValueError, "父块"):
+            self.store.get_documents_by_ids(["child-a"])
+        result = self.store.verify_version(
+            tenant_id="tenant-1",
+            knowledge_base_id="kb-1",
+            document_id="doc-1",
+            document_version_id="version-1",
+            index_version="v2",
+            expected_chunk_ids=["child-a", "root-a"],
+        )
+        self.assertFalse(result.exact)
+        self.assertEqual(("child-a",), result.metadata_mismatch_ids)
+
+    def test_invalid_cached_pair_cannot_return_foreign_text_after_removal(self):
+        root, child = self._same_text_pair("gone")
+        self.cache.values = {
+            "parent_chunk:child-gone": {**child, "text": None},
+            "parent_chunk:root-gone": {
+                **root,
+                "tenant_id": "another",
+                "text": "private",
+            },
+        }
+        self.assertEqual([], self.store.get_documents_by_ids(["child-gone"]))
+        self.assertNotIn("parent_chunk:child-gone", self.cache.values)
+
+    def test_shared_body_must_still_match_the_alias_after_independent_cache_expiry(
+        self,
+    ):
+        root, child = self._same_text_pair("a")
+        self.store.upsert_documents([root, child])
+        self.cache.values["parent_chunk:root-a"] = {**root, "text": "corrupt"}
+        self.assertEqual([child], self.store.get_documents_by_ids(["child-a"]))
+        self.assertEqual(root, self.cache.values["parent_chunk:root-a"])
 
     def test_upsert_persists_and_caches_complete_artifact_metadata(self):
         document = {

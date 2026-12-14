@@ -959,6 +959,13 @@ class IndexManifest(Base):
 
 class ParentChunk(Base):
     __tablename__ = "parent_chunks"
+    __table_args__ = (
+        CheckConstraint(
+            "text IS NOT NULL OR (chunk_level = 2 AND parent_chunk_id <> '' "
+            "AND parent_chunk_id = root_chunk_id AND parent_chunk_id <> chunk_id)",
+            name="ck_parent_chunk_shared_text",
+        ),
+    )
 
     chunk_id: Mapped[str] = mapped_column(String(512), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -971,7 +978,8 @@ class ParentChunk(Base):
     index_version: Mapped[str] = mapped_column(String(64), nullable=False)
     acl_tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     content_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
-    text: Mapped[str] = mapped_column(Text, nullable=False)
+    # NULL 只表示本段完整复用直属 L1 的正文。ID、位置与层级始终独立。
+    text: Mapped[str | None] = mapped_column(Text)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_type: Mapped[str] = mapped_column(String(50), default="", nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

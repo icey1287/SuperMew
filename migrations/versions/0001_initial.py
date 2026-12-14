@@ -29,7 +29,7 @@ def upgrade() -> None:
         sa.Column("index_version", sa.String(length=64), nullable=False),
         sa.Column("acl_tags", sa.JSON(), nullable=False),
         sa.Column("content_hash", sa.CHAR(length=64), nullable=False),
-        sa.Column("text", sa.Text(), nullable=False),
+        sa.Column("text", sa.Text(), nullable=True),
         sa.Column("filename", sa.String(length=255), nullable=False),
         sa.Column("file_type", sa.String(length=50), nullable=False),
         sa.Column("page_number", sa.Integer(), nullable=False),
@@ -38,6 +38,10 @@ def upgrade() -> None:
         sa.Column("chunk_level", sa.Integer(), nullable=False),
         sa.Column("chunk_idx", sa.Integer(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
+        sa.CheckConstraint(
+            "text IS NOT NULL OR (chunk_level = 2 AND parent_chunk_id <> '' AND parent_chunk_id = root_chunk_id AND parent_chunk_id <> chunk_id)",
+            name="ck_parent_chunk_shared_text",
+        ),
         sa.PrimaryKeyConstraint("chunk_id"),
     )
     op.create_index(
