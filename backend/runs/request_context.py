@@ -46,7 +46,6 @@ class RunRequestContext:
     _active: bool = True
     _rag_trace: Optional[dict] = None
     _checkpoint_pause: Optional[dict] = None
-    _knowledge_tool_slots_used: int = 0
     _provider_deadline_at: Optional[float] = None
     _provider_cancellation_probe: Optional[Callable[[], bool]] = None
     _model_snapshot: ModelCatalogSnapshot | None = field(default=None, repr=False)
@@ -224,9 +223,9 @@ class RunRequestContext:
             self._rag_trace = None
             return context
 
-    def peek_rag_trace(self) -> Optional[dict]:
+    def has_checkpoint_pause(self) -> bool:
         with self._lock:
-            return self._rag_trace
+            return self._checkpoint_pause is not None
 
     def store_checkpoint_pause(self, pause: dict) -> None:
         with self._lock:
@@ -238,17 +237,6 @@ class RunRequestContext:
             pause = self._checkpoint_pause
             self._checkpoint_pause = None
             return pause
-
-    def reset_knowledge_tool_budget(self) -> None:
-        with self._lock:
-            self._knowledge_tool_slots_used = 0
-
-    def acquire_knowledge_tool_slot(self) -> bool:
-        with self._lock:
-            if self._knowledge_tool_slots_used >= 1:
-                return False
-            self._knowledge_tool_slots_used += 1
-            return True
 
     def configure_provider_runtime(
         self,

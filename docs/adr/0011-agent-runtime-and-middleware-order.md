@@ -30,13 +30,19 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 3. `DynamicContextMiddleware`
 4. `ContextBudgetMiddleware`
 5. `ToolPolicyMiddleware`
-6. `ToolCallLimitMiddleware`
-7. `ModelCallLimitMiddleware`
-8. `LoopDetectionMiddleware`
-9. `TerminalResponseMiddleware`
-10. `ClarificationHITLMiddleware`
+6. `AuditedToolCallLimitMiddleware`（全局额度）
+7. `AuditedToolCallLimitMiddleware[search_knowledge_base]`（每轮一次）
+8. `RunModelCallLimitMiddleware`
+9. `LoopDetectionMiddleware`
+10. `TerminalResponseMiddleware`
 
 该顺序由测试锁定。修改顺序必须同时更新本 ADR，并说明新顺序如何保持下列不变量。
+
+模型返回工具调用后，[LangChain 限次中间件](https://docs.langchain.com/oss/python/langchain/middleware/built-in)在并行分发前检查整批调用，计数保存在当前图执行中。两个限制同时命中时，同一个调用 ID 只保留一条拒绝结果和一条审计。实际执行的工具继续经过授权与循环检测。
+
+默认 5 次模型调用最多包含 4 轮工具。末轮留给回答模型，禁止新工具。按锁定版本编译图实测，首尾和最终回答需要 8 步，每轮工具增加 6 步，合计 32 步。调整节点时要复测最长路径。
+
+知识库工具写好澄清断点后，模型限次中间件在下一次调用前通过 `jump_to="end"` 结束图。运行时依据已保存的断点标记等待，屏蔽回答片段，避免额外请求模型。暂停、恢复和所有权仍由 PostgreSQL 的 Run 事务管理。
 
 ## 明确指定知识库的首轮请求
 

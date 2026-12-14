@@ -14,6 +14,7 @@ from langchain.agents.middleware import (
     ModelRequest,
     ToolCallLimitMiddleware,
     ToolCallRequest,
+    hook_config,
 )
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain_core.messages import (
@@ -41,7 +42,6 @@ from backend.providers import (
     ProviderPolicy,
     provider_executor,
 )
-from backend.rag.outcomes import needs_human_input
 from backend.tools.contracts import ToolResultV1, new_tool_failure
 from backend.web_research.citations import WebSourceLedgerError
 
@@ -52,11 +52,11 @@ DEFAULT_MIDDLEWARE_ORDER = (
     "DynamicContextMiddleware",
     "ContextBudgetMiddleware",
     "ToolPolicyMiddleware",
-    "ToolCallLimitMiddleware",
-    "ModelCallLimitMiddleware",
+    "AuditedToolCallLimitMiddleware",
+    "AuditedToolCallLimitMiddleware[search_knowledge_base]",
+    "RunModelCallLimitMiddleware",
     "LoopDetectionMiddleware",
     "TerminalResponseMiddleware",
-    "ClarificationHITLMiddleware",
 )
 
 _DYNAMIC_CONTEXT_MARKER = "supermew_dynamic_context"
@@ -523,7 +523,6 @@ class RequestContextMiddleware(AgentMiddleware):
         if context.thread_id != context.request_context.thread_id:
             raise RuntimeError("Agent thread_id does not match request context")
         context.check_deadline()
-        context.request_context.reset_knowledge_tool_budget()
         context.record_trace("agent.started")
         return None
 
@@ -994,6 +993,42 @@ def _tool_name(tool: Any) -> str:
     return str(getattr(tool, "name", "") or "")
 
 
+class AuditedToolCallLimitMiddleware(ToolCallLimitMiddleware):
+    """LangChain 计算额度。两个限制都命中时，每个调用只回复和审计一次。"""
+
+    def after_model(self, state, runtime):
+        update = super().after_model(state, runtime)
+        if not update or not update.get("messages"):
+            return update
+
+        # after_model 依次执行，前一个限次中间件可能已答复同一批调用。
+        answered = set()
+        for message in reversed(state["messages"]):
+            if not isinstance(message, ToolMessage):
+                break
+            answered.add(message.tool_call_id)
+        context = _runtime_context(runtime)
+        blocked = []
+        for message in update["messages"]:
+            if message.tool_call_id in answered:
+                continue
+            blocked.append(message)
+            context.record_trace(
+                "tool.denied",
+                tool_name=message.name,
+                tool_call_id=message.tool_call_id,
+                tool_audit_key=_tool_audit_key(
+                    {"id": message.tool_call_id, "name": message.name}
+                ),
+                error_code="TOOL_CALL_LIMIT_REACHED",
+                guardrail_audit={
+                    "decision": "DENY",
+                    "reason_code": "TOOL_CALL_LIMIT_REACHED",
+                },
+            )
+        return {**update, "messages": blocked}
+
+
 class ToolPolicyMiddleware(AgentMiddleware):
     @staticmethod
     def _override(request: ModelRequest) -> ModelRequest:
@@ -1259,19 +1294,14 @@ class TerminalResponseMiddleware(AgentMiddleware):
         return self._finish(state, runtime)
 
 
-class ClarificationHITLMiddleware(AgentMiddleware):
-    @staticmethod
-    def _observe(runtime):
-        context = _runtime_context(runtime)
-        if needs_human_input(context.request_context.peek_rag_trace()):
-            context.record_trace("agent.waiting_input")
-        return None
+class RunModelCallLimitMiddleware(ModelCallLimitMiddleware):
+    """已有持久化暂停时，在下一轮模型调用之前结束图。"""
 
-    def after_agent(self, state, runtime):
-        return self._observe(runtime)
-
-    async def aafter_agent(self, state, runtime):
-        return self._observe(runtime)
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime):
+        if _runtime_context(runtime).request_context.has_checkpoint_pause():
+            return {"jump_to": "end"}
+        return super().before_model(state, runtime)
 
 
 def build_default_middleware(budget: RuntimeBudget) -> tuple[AgentMiddleware, ...]:
@@ -1281,17 +1311,21 @@ def build_default_middleware(budget: RuntimeBudget) -> tuple[AgentMiddleware, ..
         DynamicContextMiddleware(),
         ContextBudgetMiddleware(),
         ToolPolicyMiddleware(),
-        ToolCallLimitMiddleware(
+        AuditedToolCallLimitMiddleware(
             run_limit=budget.max_tool_calls,
             exit_behavior="continue",
         ),
-        ModelCallLimitMiddleware(
+        AuditedToolCallLimitMiddleware(
+            tool_name="search_knowledge_base",
+            run_limit=1,
+            exit_behavior="continue",
+        ),
+        RunModelCallLimitMiddleware(
             run_limit=budget.max_model_calls,
             exit_behavior="error",
         ),
         LoopDetectionMiddleware(),
         TerminalResponseMiddleware(),
-        ClarificationHITLMiddleware(),
     )
     names = tuple(item.name for item in middleware)
     if names != DEFAULT_MIDDLEWARE_ORDER:

@@ -226,9 +226,13 @@ class SettingsSecurityTests(unittest.TestCase):
             settings.validate_startup()
 
         settings = make_settings(secret="x" * 40)
-        settings.agent.recursion_limit = 8
+        settings.agent.max_model_calls = 5
+        settings.agent.max_tool_calls = 6
+        settings.agent.recursion_limit = 31
         with self.assertRaisesRegex(ValueError, "RECURSION_LIMIT"):
             settings.validate_startup()
+        settings.agent.recursion_limit = 32
+        settings.validate_startup()
 
     def test_rerank_connection_pool_relationship_is_validated(self):
         settings = make_settings(secret="x" * 40)

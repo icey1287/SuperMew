@@ -354,7 +354,9 @@ class AgentSettings(_EnvSettings):
     @property
     def minimum_recursion_limit(self) -> int:
         tool_rounds = min(self.max_tool_calls, max(self.max_model_calls - 1, 0))
-        return 8 + (tool_rounds * 5)
+        # 最终回答和首尾节点需要 8 步。每轮额外经过模型前置、模型、
+        # 模型限次、两条工具限次和一次并行工具调度。
+        return 8 + (tool_rounds * 6)
 
     @property
     def input_token_budget(self) -> int:

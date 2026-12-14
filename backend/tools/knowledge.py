@@ -124,13 +124,6 @@ def make_checkpointed_search_knowledge_base(
     @tool("search_knowledge_base")
     def search_knowledge_base(query: str) -> str:
         """Search the knowledge base with durable Run checkpoint support."""
-        if not ctx.acquire_knowledge_tool_slot():
-            return (
-                "TOOL_CALL_LIMIT_REACHED: search_knowledge_base has already been "
-                "called once in this turn. Use the existing retrieval result and "
-                "provide the final answer directly."
-            )
-
         outcome = runner.start(
             run_id=run_id,
             question=query,

@@ -8,7 +8,6 @@ from typing import Literal, Protocol
 
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 
-from backend.rag.outcomes import needs_human_input
 from backend.agent.context import AgentRuntimeContext
 from backend.core.errors import AppError, ErrorCode
 from backend.providers import (
@@ -148,7 +147,10 @@ class AgentRuntime:
         messages = state.get("messages") if isinstance(state, Mapping) else None
         last = messages[-1] if messages else None
         content = str(last.text) if isinstance(last, AIMessage) else ""
-        if pause is None:
+        if pause is not None:
+            content = ""
+            self.context.record_trace("agent.waiting_input")
+        else:
             if not content.strip():
                 raise ProviderError.from_code(
                     ProviderCode.MODEL_UNAVAILABLE,
@@ -220,7 +222,7 @@ class AgentRuntime:
                     content = str(message.text)
                     if not content:
                         continue
-                    if needs_human_input(self.context.request_context.peek_rag_trace()):
+                    if self.context.request_context.has_checkpoint_pause():
                         continue
                     terminal_buffering = (
                         terminal_buffering or self._requires_terminal_buffering()

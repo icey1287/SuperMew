@@ -1280,10 +1280,8 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_pending_checkpoint_needs_no_final_answer(self):
         class PausedAgent(FakeCompiledAgent):
             async def astream(self, payload, **kwargs):
-                yield (
-                    "values",
-                    {"messages": [ToolMessage(content="internal", tool_call_id="q")]},
-                )
+                yield "messages", (AIMessageChunk(content="internal"), {})
+                yield "values", {"messages": [AIMessage(content="internal")]}
 
         request_context, context = _context()
         self.addCleanup(request_context.close)
@@ -1293,6 +1291,7 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         events = [
             event async for event in runtime.astream(AgentRuntimeInput([], "续航"))
         ]
+        self.assertFalse(any(e.content for e in events))
         self.assertEqual(pause, events[-1].result.checkpoint_pause)
         self.assertEqual("", events[-1].result.content)
 
@@ -1340,6 +1339,7 @@ class ScriptedChatModel(BaseChatModel):
     response_index: int = 0
     bound_tool_names: list[list[str]] = Field(default_factory=list)
     received_system_messages: list[list[str]] = Field(default_factory=list)
+    received_tool_messages: list[list[ToolMessage]] = Field(default_factory=list)
 
     @property
     def _llm_type(self) -> str:
@@ -1359,6 +1359,9 @@ class ScriptedChatModel(BaseChatModel):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.received_tool_messages.append(
+            [message for message in messages if isinstance(message, ToolMessage)]
+        )
         self.received_system_messages.append(
             [
                 str(message.content)
@@ -1736,6 +1739,136 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             context_schema=AgentRuntimeContext,
         )
         return request_context, context, AgentRuntime(agent=graph, context=context)
+
+    async def test_knowledge_limit_pairs_parallel_calls_even_at_global_limit(self):
+        for limit in (6, 1):
+            with self.subTest(max_tools=limit):
+                calls = []
+
+                @tool("search_knowledge_base")
+                def search(query: str) -> str:
+                    """Return one search result."""
+                    calls.append(query)
+                    return "evidence"
+
+                model = ScriptedChatModel(
+                    responses=[
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": search.name,
+                                    "id": name,
+                                    "args": {"query": name},
+                                }
+                                for name in ("first", "duplicate")
+                            ],
+                        ),
+                        AIMessage(content="done"),
+                    ]
+                )
+                request_context, context, runtime = self._runtime(
+                    model, [search], budget=_graph_budget(max_tool_calls=limit)
+                )
+                try:
+                    events = [
+                        e
+                        async for e in runtime.astream(
+                            AgentRuntimeInput(history=[], user_text="compare")
+                        )
+                    ]
+                finally:
+                    request_context.close()
+                self.assertEqual("done", events[-1].result.content)
+                self.assertEqual(["first"], calls)
+                self.assertEqual(
+                    [("duplicate", "TOOL_CALL_LIMIT_REACHED")],
+                    [
+                        (e["tool_call_id"], e["error_code"])
+                        for e in context.trace_events
+                        if e["stage"] == "tool.denied"
+                    ],
+                )
+                responses = model.received_tool_messages[-1]
+                self.assertCountEqual(
+                    [("first", "success"), ("duplicate", "error")],
+                    [(message.tool_call_id, message.status) for message in responses],
+                )
+                self.assertEqual(
+                    ["first"],
+                    [
+                        e["tool_call_id"]
+                        for e in context.trace_events
+                        if e["stage"] == "tool.completed"
+                    ],
+                )
+
+    async def test_durable_pause_stops_before_the_next_answer_model_call(self):
+        pause = {"prompt": "哪个项目？", "route": "clarify"}
+
+        @tool("search_knowledge_base")
+        def search(query: str) -> str:
+            """Pause for a clarification."""
+            request_context.store_checkpoint_pause(pause)
+            return "waiting"
+
+        model = ScriptedChatModel(responses=[AIMessage(content="未澄清前不应回答")])
+        request_context, context, runtime = self._runtime(model, [search])
+        context.direct_knowledge_search = True
+        try:
+            events = [
+                e async for e in runtime.astream(AgentRuntimeInput([], "查询周期"))
+            ]
+        finally:
+            request_context.close()
+
+        self.assertEqual(0, model.response_index)
+        self.assertEqual([], [e.content for e in events if e.type == "content"])
+        self.assertEqual(pause, events[-1].result.checkpoint_pause)
+        self.assertEqual("", events[-1].result.content)
+        stages = [e["stage"] for e in context.trace_events]
+        self.assertEqual(1, stages.count("agent.waiting_input"))
+        self.assertNotIn("agent.completed", stages)
+
+    async def test_direct_knowledge_search_also_consumes_the_per_run_limit(self):
+        calls = []
+
+        @tool("search_knowledge_base")
+        def search(query: str) -> str:
+            """Search the selected knowledge base."""
+            calls.append(query)
+            return "evidence"
+
+        for _ in range(2):
+            model = ScriptedChatModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": search.name,
+                                "id": "again",
+                                "args": {"query": "duplicate"},
+                            }
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            )
+            request_context, context, runtime = self._runtime(model, [search])
+            context.direct_knowledge_search = True
+            try:
+                events = [
+                    e
+                    async for e in runtime.astream(
+                        AgentRuntimeInput(history=[], user_text="first")
+                    )
+                ]
+            finally:
+                request_context.close()
+            self.assertEqual("done", events[-1].result.content)
+            self.assertEqual("error", model.received_tool_messages[-1][-1].status)
+        self.assertEqual(["first", "first"], calls)
 
     async def test_default_budget_completes_one_tool_round(self):
         calls = []

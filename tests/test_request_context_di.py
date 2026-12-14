@@ -121,20 +121,5 @@ class RunRequestContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ctx_a.resolve_web_source("S1"))
 
 
-class KnowledgeToolFactoryTests(unittest.TestCase):
-    def test_knowledge_tool_counter_is_per_context(self):
-        ctx_a = RunRequestContext.for_sync(user_id="a", thread_id="s1")
-        ctx_b = RunRequestContext.for_sync(user_id="b", thread_id="s2")
-
-        try:
-            self.assertTrue(ctx_a.acquire_knowledge_tool_slot())
-            self.assertFalse(ctx_a.acquire_knowledge_tool_slot())
-            self.assertTrue(ctx_b.acquire_knowledge_tool_slot())
-            self.assertFalse(ctx_b.acquire_knowledge_tool_slot())
-        finally:
-            ctx_a.close()
-            ctx_b.close()
-
-
 if __name__ == "__main__":
     unittest.main()
