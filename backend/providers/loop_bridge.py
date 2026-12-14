@@ -285,12 +285,15 @@ class ProviderLoopBridge:
                 future.cancel()
                 raise TimeoutError("provider loop bridge deadline exceeded")
 
+            # exception() 只在等待本身超时时抛错。Provider 自己的 TimeoutError
+            # 由下方 result() 原样传出，不能把已完成的 Future 继续轮询。
             try:
-                return future.result(timeout=timeout)
+                future.exception(timeout=timeout)
             except concurrent.futures.TimeoutError:
                 continue
             except concurrent.futures.CancelledError as exc:
                 raise asyncio.CancelledError("provider bridge call cancelled") from exc
+            return future.result()
 
     def _next_wait_timeout(
         self,

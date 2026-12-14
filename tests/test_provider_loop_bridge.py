@@ -24,6 +24,13 @@ class ProviderLoopBridgeTests(unittest.TestCase):
         self.assertNotEqual(threading.get_ident(), first[1])
         self.assertEqual(self.bridge.thread_ident, first[1])
 
+    def test_provider_timeout_is_not_mistaken_for_a_poll_timeout(self):
+        async def fail():
+            raise TimeoutError("provider timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "provider timed out"):
+            self.bridge.call_sync(fail, deadline=time.monotonic() + 0.3)
+
     def test_sync_deadline_cancels_the_concurrent_future(self):
         cleaned_up = threading.Event()
 
