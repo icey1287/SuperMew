@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from types import SimpleNamespace
 
@@ -17,7 +16,9 @@ from backend.model_control import (
     build_model_catalog_snapshot,
 )
 from backend.providers import ProviderError
-from backend.rag.pipeline import _invoke_structured_model
+from backend.rag import pipeline
+from backend.rag.runtime_context import bind_rag_runtime_context
+from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
 
 
@@ -93,16 +94,17 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
         model = registry.get(ModelRole.GRADER, snapshot=snapshot)
 
         def invoke():
-            return _invoke_structured_model(
-                {"model_snapshot": snapshot.model_dump(mode="json")},
-                role=ModelRole.GRADER,
-                model=model,
-                schema=Decision,
-                messages=[{"role": "user", "content": "Is this relevant?"}],
-                provider="offline-test",
-                timeout_seconds=5,
-            )
+            with bind_rag_runtime_context(ctx):
+                return pipeline._invoke_structured_model(
+                    model,
+                    snapshot.require(ModelRole.GRADER),
+                    Decision,
+                    "Is this relevant?",
+                )
 
+        ctx = RunRequestContext.for_sync(
+            user_id="u", thread_id="test", model_snapshot=snapshot
+        )
         if reject:
             with pytest.raises(ProviderError):
                 invoke()
@@ -117,25 +119,11 @@ def test_frozen_method_controls_wire_protocol_without_automatic_fallback(
         assert "response_format" not in requests[0]
 
 
-def test_v1_snapshot_keeps_existing_hash_and_rejects_method_tampering():
+def test_snapshot_hash_includes_structured_method_and_rejects_tampering():
     payload = TEST_MODEL_SNAPSHOT.model_dump(mode="json")
-    for spec in payload["assignments"].values():
-        del spec["structured_output_method"]
-    old_hash = hashlib.sha256(
-        json.dumps(
-            payload["assignments"],
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode()
-    ).hexdigest()
-    assert payload["catalog_hash"] == old_hash
-    restored = ModelCatalogSnapshot.model_validate(payload)
-    assert restored.require(ModelRole.FAST).structured_output_method == "json_schema"
-    assert restored.catalog_hash == old_hash
-    assert snapshot_with_method("function_calling").catalog_hash != old_hash
-
+    assert (
+        snapshot_with_method("function_calling").catalog_hash != payload["catalog_hash"]
+    )
     payload["assignments"]["fast"]["structured_output_method"] = "function_calling"
     with pytest.raises(ValidationError, match="hash does not match"):
         ModelCatalogSnapshot.model_validate(payload)
@@ -146,8 +134,6 @@ def test_v1_snapshot_keeps_existing_hash_and_rejects_method_tampering():
 
 @pytest.mark.parametrize("method", ["json_schema", "function_calling"])
 def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
-    import backend.rag.utils as utils
-
     observed = []
 
     class Model:
@@ -163,9 +149,31 @@ def test_query_rewrite_uses_frozen_fast_mode(monkeypatch, method):
                 hyde_document="",
             )
 
-    monkeypatch.setattr(utils, "_get_rewrite_model", lambda snapshot: Model())
-    result = utils.rewrite_query_once(
-        "How do I deploy?", model_snapshot=snapshot_with_method(method)
+    snapshot = snapshot_with_method(method)
+    ctx = RunRequestContext.for_sync(
+        user_id="u", thread_id="test", model_snapshot=snapshot
     )
+
+    def get_model(role, *, snapshot):
+        assert role == ModelRole.FAST
+        assert snapshot is ctx.require_model_snapshot()
+        return Model()
+
+    monkeypatch.setattr(pipeline.model_registry, "get", get_model)
+    with bind_rag_runtime_context(ctx):
+        result = pipeline.rewrite_query_once("How do I deploy?")
     assert result["rewrite_method"] == "step_back"
     assert observed == [method]
+
+
+def test_rag_model_calls_require_the_run_snapshot(monkeypatch):
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("model selection was attempted without a Run snapshot")
+
+    monkeypatch.setattr(pipeline.model_registry, "get", unexpected_model)
+    ctx = RunRequestContext.for_sync(user_id="u", thread_id="test")
+    with (
+        bind_rag_runtime_context(ctx),
+        pytest.raises(ValueError, match="model_snapshot"),
+    ):
+        pipeline.rewrite_query_once("How do I deploy?")

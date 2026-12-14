@@ -116,13 +116,11 @@ class RunRequestContext:
                 raise ValueError("RunRequestContext model snapshot cannot be rebound")
             self._model_snapshot = snapshot
 
-    def model_catalog_snapshot(self) -> ModelCatalogSnapshot | None:
+    def require_model_snapshot(self) -> ModelCatalogSnapshot:
         with self._lock:
+            if self._model_snapshot is None:
+                raise ValueError("model_snapshot is required for RAG model calls")
             return self._model_snapshot
-
-    def model_snapshot_payload(self) -> dict | None:
-        snapshot = self.model_catalog_snapshot()
-        return snapshot.model_dump(mode="json") if snapshot is not None else None
 
     def get_or_resolve_rag_retrieval_snapshot(
         self,

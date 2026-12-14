@@ -1,15 +1,15 @@
 import importlib.util
 import hashlib
 import inspect
-import sys
 import types
 import time
 import unittest
 from pathlib import Path
 from threading import Barrier, Lock
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from backend.rag import runtime_context
+from tests.support import TEST_MODEL_SNAPSHOT
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
 
@@ -39,16 +39,13 @@ class FakeStructuredModel:
         return FakeStructuredInvoker(schema, self.handler)
 
 
-def _dedupe_documents(docs):
-    seen = set()
-    out = []
-    for doc in docs:
-        key = doc.get("chunk_id") or doc.get("text")
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(doc)
-    return out
+class ScriptedModels:
+    def __init__(self):
+        self.snapshots = []
+
+    def get(self, role, *, snapshot):
+        self.snapshots.append(snapshot)
+        return getattr(self, role.value)()
 
 
 def load_pipeline(
@@ -57,21 +54,15 @@ def load_pipeline(
     rewrite_query_once=None,
     resolve_retrieval_snapshot=None,
 ):
-    # Keep LangGraph's contextvars and exception classes stable after patch.dict
-    # restores sys.modules.
-    for dependency_name in (
-        "langgraph.config",
-        "langgraph.errors",
-        "langgraph.graph",
-        "langgraph.types",
-    ):
-        importlib.import_module(dependency_name)
-
-    fake_rag = types.ModuleType("backend.rag")
-    fake_rag.__path__ = []
-
-    fake_utils = types.ModuleType("backend.rag.utils")
-    fake_utils.RETRIEVAL_TOP_K = 5
+    module_name = f"rag_pipeline_under_test_{id(retrieve_documents)}"
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        REPO_ROOT / "backend" / "rag" / "pipeline.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.model_registry = ScriptedModels()
+    module.RETRIEVAL_TOP_K = 5
     retrieve_parameters = inspect.signature(retrieve_documents).parameters
     accepts_kwargs = any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -90,8 +81,8 @@ def load_pipeline(
         )
         return retrieve_documents(query, top_k=top_k, **forwarded)
 
-    fake_utils.retrieve_documents = fake_retrieve_documents
-    fake_utils.resolve_retrieval_snapshot = resolve_retrieval_snapshot or (
+    module.retrieve_documents = fake_retrieve_documents
+    module.resolve_retrieval_snapshot = resolve_retrieval_snapshot or (
         lambda **_kwargs: object()
     )
     rewrite_impl = rewrite_query_once or (
@@ -102,41 +93,8 @@ def load_pipeline(
             "rewritten_query": f"rewritten {query}",
         }
     )
-    fake_utils.rewrite_query_once = lambda query, **kwargs: rewrite_impl(query)
-    fake_utils.dedupe_documents = _dedupe_documents
-    fake_utils.retrieval_trace_fields = lambda meta: dict(meta)
-
-    module_name = f"rag_pipeline_under_test_{id(retrieve_documents)}"
-    spec = importlib.util.spec_from_file_location(
-        module_name,
-        REPO_ROOT / "backend" / "rag" / "pipeline.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    outcomes_spec = importlib.util.spec_from_file_location(
-        "backend.rag.outcomes",
-        REPO_ROOT / "backend" / "rag" / "outcomes.py",
-    )
-    outcomes_module = importlib.util.module_from_spec(outcomes_spec)
-    evidence_spec = importlib.util.spec_from_file_location(
-        "backend.rag.evidence",
-        REPO_ROOT / "backend" / "rag" / "evidence.py",
-    )
-    evidence_module = importlib.util.module_from_spec(evidence_spec)
-
-    with patch.dict(
-        sys.modules,
-        {
-            "backend.rag": fake_rag,
-            "backend.rag.runtime_context": runtime_context,
-            "backend.rag.utils": fake_utils,
-            "backend.rag.outcomes": outcomes_module,
-            "backend.rag.evidence": evidence_module,
-        },
-    ):
-        outcomes_spec.loader.exec_module(outcomes_module)
-        evidence_spec.loader.exec_module(evidence_module)
-        spec.loader.exec_module(module)
-
+    module.rewrite_query_once = rewrite_impl
+    module.retrieval_trace_fields = dict
     return module
 
 
@@ -166,11 +124,17 @@ def _meta(count):
 
 
 class RagShortCircuitTests(unittest.TestCase):
+    def setUp(self):
+        context = self._ctx()
+        self.addCleanup(context.close)
+        self.enterContext(runtime_context.bind_rag_runtime_context(context))
+
     def _ctx(self):
         return RunRequestContext.for_sync(
             user_id="u",
             thread_id="s",
             tenant_id="tenant-a",
+            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
 
     def test_two_tenants_keep_initial_retrieval_scoped_to_their_context(self):
@@ -185,10 +149,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -204,6 +168,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 user_id="u",
                 thread_id=f"thread-{tenant_id}",
                 tenant_id=tenant_id,
+                model_snapshot=TEST_MODEL_SNAPSHOT,
             )
             try:
                 results[tenant_id] = pipeline.run_rag_graph("scoped question", ctx)
@@ -271,14 +236,15 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
         ctx_a = RunRequestContext.for_sync(
             user_id="u",
             thread_id="thread-a",
             tenant_id="tenant-a",
+            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
@@ -313,10 +279,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=step_back
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -355,8 +321,8 @@ class RagShortCircuitTests(unittest.TestCase):
                 lambda schema, prompt: {"complexity": "simple", "reason": "model"}
             )
         )
-        pipeline._get_complexity_model = complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -378,8 +344,8 @@ class RagShortCircuitTests(unittest.TestCase):
                 lambda schema, prompt: {"complexity": "simple", "reason": "model"}
             )
         )
-        pipeline._get_complexity_model = complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -401,7 +367,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
     def test_single_fact_routing_does_not_depend_on_domain_vocabulary(self):
         pipeline = load_pipeline(retrieve_documents=lambda *_: {})
-        pipeline._get_complexity_model = Mock(
+        pipeline.model_registry.fast = Mock(
             side_effect=AssertionError("single fact should skip planner")
         )
         for question in (
@@ -414,7 +380,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 result = pipeline.classify_complexity({"question": question})
                 self.assertEqual("simple", result["complexity"])
                 self.assertIn("fast_path", result["complexity_reason"])
-        pipeline._get_complexity_model.assert_not_called()
+        pipeline.model_registry.fast.assert_not_called()
 
     def test_keyword_and_list_queries_are_planned_across_domains(self):
         pipeline = load_pipeline(retrieve_documents=lambda *_: {})
@@ -436,11 +402,11 @@ class RagShortCircuitTests(unittest.TestCase):
                         "sub_questions": sub_questions,
                     }
 
-                pipeline._get_complexity_model = Mock(
+                pipeline.model_registry.fast = Mock(
                     return_value=FakeStructuredModel(plan)
                 )
                 result = pipeline.classify_complexity({"question": question})
-                pipeline._get_complexity_model.assert_called_once()
+                pipeline.model_registry.fast.assert_called_once()
                 self.assertEqual("complex", result["complexity"])
                 self.assertEqual(sub_questions, result["sub_questions"])
 
@@ -471,8 +437,8 @@ class RagShortCircuitTests(unittest.TestCase):
             complexity_model_calls["count"] += 1
             return FakeStructuredModel(complexity)
 
-        pipeline._get_complexity_model = get_complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = get_complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -511,8 +477,8 @@ class RagShortCircuitTests(unittest.TestCase):
             complexity_model_calls["count"] += 1
             return FakeStructuredModel(complexity)
 
-        pipeline._get_complexity_model = get_complexity_model
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = get_complexity_model
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -552,14 +518,14 @@ class RagShortCircuitTests(unittest.TestCase):
             retrieve_documents=retrieve,
             resolve_retrieval_snapshot=resolve_snapshot,
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "complexity": "complex",
                 "reason": "comparison",
                 "sub_questions": ["question-a", "question-b", "question-c"],
             }
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {
                 "relevance": "strong",
                 "answerability": "sufficient",
@@ -599,7 +565,7 @@ class RagShortCircuitTests(unittest.TestCase):
             return {"docs": [], "meta": _meta(0)}
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda *_: {
                 "complexity": "complex",
                 "sub_questions": [" A ", "A", "B", "C"],
@@ -625,7 +591,7 @@ class RagShortCircuitTests(unittest.TestCase):
         self,
     ):
         pipeline = load_pipeline(retrieve_documents=lambda *_: {})
-        pipeline._get_complexity_model = Mock(
+        pipeline.model_registry.fast = Mock(
             side_effect=AssertionError("one query cannot be split")
         )
         settings = pipeline.get_settings()
@@ -636,11 +602,11 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         self.assertEqual("simple", planned["complexity"])
         self.assertEqual([], planned["sub_questions"])
-        pipeline._get_complexity_model.assert_not_called()
+        pipeline.model_registry.fast.assert_not_called()
 
     def test_one_distinct_subquery_does_not_replace_the_original_question(self):
         pipeline = load_pipeline(retrieve_documents=lambda *_: {})
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda *_: {"complexity": "complex", "sub_questions": ["续航", " 续航 "]}
         )
         planned = pipeline.classify_complexity(
@@ -654,7 +620,7 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=lambda query, top_k=5: {"docs": [], "meta": _meta(0)}
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda *_: {"complexity": "complex", "sub_questions": queries}
         )
         settings = pipeline.get_settings()
@@ -694,8 +660,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(plan)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(plan)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -728,10 +694,10 @@ class RagShortCircuitTests(unittest.TestCase):
                 calls.__setitem__("step_back", calls["step_back"] + 1) or {}
             ),
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -770,10 +736,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(retrieve_documents=retrieve)
         pipeline.grader_evidence_character_budget = lambda: 1600
         pipeline.grader_max_document_character_budget = lambda: 500
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -826,10 +792,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=step_back
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -885,10 +851,10 @@ class RagShortCircuitTests(unittest.TestCase):
         pipeline = load_pipeline(
             retrieve_documents=retrieve, rewrite_query_once=rewrite
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -942,10 +908,10 @@ class RagShortCircuitTests(unittest.TestCase):
                         calls.__setitem__("step_back", calls["step_back"] + 1) or {}
                     ),
                 )
-                pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+                pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
                     lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
                 )
-                pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+                pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
                 ctx = self._ctx()
                 try:
@@ -978,10 +944,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1016,10 +982,10 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {"complexity": "simple", "reason": "unit"}
         )
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1078,7 +1044,7 @@ class RagShortCircuitTests(unittest.TestCase):
                         "missing_slots": [slot],
                     }
 
-                pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+                pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
                 result = pipeline.grade_documents_node(
                     {"question": question, "docs": [_doc(evidence)]}
                 )
@@ -1154,8 +1120,8 @@ class RagShortCircuitTests(unittest.TestCase):
                 calls.__setitem__("step_back", calls["step_back"] + 1) or {}
             ),
         )
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1195,8 +1161,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1227,8 +1193,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1270,8 +1236,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:
@@ -1304,8 +1270,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1339,8 +1305,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(
             lambda schema, prompt: {}
         )
 
@@ -1379,8 +1345,8 @@ class RagShortCircuitTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
 
         ctx = self._ctx()
         try:

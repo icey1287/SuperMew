@@ -1,10 +1,10 @@
 from typing import Annotated, Literal, TypedDict, List, Optional
-from collections.abc import Callable
 import logging
 import operator
 from itertools import zip_longest
 import re
 import time
+from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.graph import StateGraph, END
 from langgraph.types import Send
 from pydantic import BaseModel, Field
@@ -12,14 +12,13 @@ from pydantic import BaseModel, Field
 from backend.core.settings import MAX_SUBQUERIES, get_settings
 from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
-from backend.model_control import ModelCatalogSnapshot
+from backend.model_control import ModelRuntimeSpec
 from backend.runs.request_context import RunRequestContext
 from backend.schemas.rag import normalize_rag_sub_trace
 from backend.rag.utils import (
     RETRIEVAL_TOP_K,
     retrieve_documents,
     resolve_retrieval_snapshot,
-    rewrite_query_once,
     dedupe_documents,
     retrieval_trace_fields,
 )
@@ -47,51 +46,9 @@ _provider_executor = ProviderExecutor()
 _model_policy = ProviderPolicy(max_attempts=2)
 
 
-def _state_model_snapshot(state: dict | None) -> ModelCatalogSnapshot | None:
-    if not state:
-        return None
-    value = state.get("model_snapshot")
-    if not value:
-        return None
-    if isinstance(value, ModelCatalogSnapshot):
-        return value
-    return ModelCatalogSnapshot.model_validate(value)
-
-
-def _get_grader_model(state: dict | None = None):
-    return model_registry.get(
-        ModelRole.GRADER,
-        snapshot=_state_model_snapshot(state),
-    )
-
-
-def _get_complexity_model(state: dict | None = None):
-    """Fast Model 用于问题复杂度分类和子问题分解。"""
-    return model_registry.get(
-        ModelRole.FAST,
-        snapshot=_state_model_snapshot(state),
-    )
-
-
-def _model_call_settings(
-    state: dict,
-    role: ModelRole,
-    model,
-) -> tuple[str, float]:
-    snapshot = _state_model_snapshot(state)
-    if snapshot is not None:
-        spec = model_registry.describe(role, snapshot=snapshot)
-        return spec.name, spec.timeout_seconds
-    provider = str(
-        getattr(model, "model_name", None)
-        or getattr(model, "model", None)
-        or f"{role.value}-model"
-    )
-    timeout = getattr(model, "request_timeout", None)
-    try:
-        return provider, max(float(timeout), 0.1)
-    except (TypeError, ValueError):
-        return provider, 15.0
+def _model_for(role: ModelRole) -> tuple[BaseChatModel, ModelRuntimeSpec]:
+    snapshot = get_rag_runtime_context().require_model_snapshot()
+    return model_registry.get(role, snapshot=snapshot), snapshot.require(role)
 
 
 EVIDENCE_GRADE_PROMPT = (
@@ -184,7 +141,6 @@ class RAGState(TypedDict):
     sub_questions: Optional[List[str]]
     is_sub_agent: bool
     sub_results: Annotated[List[dict], operator.add]
-    model_snapshot: dict
     rag_step_group: Optional[str]
     rag_step_group_label: Optional[str]
 
@@ -211,8 +167,6 @@ def _is_hitl_result(result: dict | None) -> bool:
 
 def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
     ctx = get_rag_runtime_context()
-    if ctx is None:
-        return
     ctx.emit_rag_step(
         icon,
         label,
@@ -224,8 +178,6 @@ def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
 
 def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
     ctx = get_rag_runtime_context()
-    if ctx is None:
-        return
     rerank_code = meta.get("rerank_error_code")
     if rerank_code:
         ctx.emit_rag_warning(
@@ -245,13 +197,6 @@ def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
         )
 
 
-def _provider_runtime() -> tuple[float | None, Callable[[], bool] | None]:
-    ctx = get_rag_runtime_context()
-    if ctx is None:
-        return None, None
-    return ctx.provider_runtime()
-
-
 def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> float:
     stage_deadline = time.monotonic() + timeout_seconds
     return (
@@ -261,28 +206,17 @@ def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> fl
     )
 
 
-def _required_tenant_id(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("tenant_id is required for RAG retrieval")
-    tenant_id = value.strip()
-    if not tenant_id:
-        raise ValueError("tenant_id is required for RAG retrieval")
-    return tenant_id
-
-
 def _retrieve_for_state(state: RAGState, query: str) -> tuple[list[dict], dict]:
-    deadline, cancellation = _provider_runtime()
-    tenant_id = _required_tenant_id(state.get("tenant_id"))
     ctx = get_rag_runtime_context()
-    retrieval_snapshot = None
-    if ctx is not None:
-        retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
-            lambda: resolve_retrieval_snapshot(
-                tenant_id=tenant_id,
-                deadline=deadline,
-                cancellation=cancellation,
-            )
+    deadline, cancellation = ctx.provider_runtime()
+    tenant_id = ctx.require_tenant_id()
+    retrieval_snapshot = ctx.get_or_resolve_rag_retrieval_snapshot(
+        lambda: resolve_retrieval_snapshot(
+            tenant_id=tenant_id,
+            deadline=deadline,
+            cancellation=cancellation,
         )
+    )
     retrieved = retrieve_documents(
         query,
         top_k=RETRIEVAL_TOP_K,
@@ -297,50 +231,31 @@ def _retrieve_for_state(state: RAGState, query: str) -> tuple[list[dict], dict]:
 
 
 def _invoke_structured_model(
-    state: RAGState,
-    *,
-    role: ModelRole,
-    model,
-    schema,
-    messages: list[dict],
-    provider: str,
-    timeout_seconds: float,
+    model: BaseChatModel, spec: ModelRuntimeSpec, schema, prompt: str
 ):
-    run_deadline, cancellation = _provider_runtime()
-    context = ProviderCallContext(
-        provider=provider,
-        operation=ProviderOperation.MODEL,
-        deadline=_provider_deadline(run_deadline, timeout_seconds),
-        cancellation=cancellation,
-    )
-    snapshot = _state_model_snapshot(state)
-    method = (
-        snapshot.require(role).structured_output_method if snapshot else "json_schema"
-    )
+    run_deadline, cancellation = get_rag_runtime_context().provider_runtime()
     return _provider_executor.call(
-        lambda: model.with_structured_output(schema, method=method).invoke(messages),
-        context=context,
+        lambda: model.with_structured_output(
+            schema, method=spec.structured_output_method
+        ).invoke([{"role": "user", "content": prompt}]),
+        context=ProviderCallContext(
+            provider=spec.model_name,
+            operation=ProviderOperation.MODEL,
+            deadline=_provider_deadline(run_deadline, spec.timeout_seconds),
+            cancellation=cancellation,
+        ),
         policy=_model_policy,
     )
 
 
 def _initial_state(
     question: str,
-    ctx: RunRequestContext | None = None,
     *,
-    tenant_id: str | None = None,
-    model_snapshot: ModelCatalogSnapshot | dict | None = None,
+    tenant_id: str,
     is_sub_agent: bool = False,
     rag_step_group: Optional[str] = None,
     rag_step_group_label: Optional[str] = None,
 ) -> dict:
-    if tenant_id is None and ctx is not None:
-        tenant_id = ctx.require_tenant_id()
-    tenant_id = _required_tenant_id(tenant_id)
-    if model_snapshot is None and ctx is not None:
-        model_snapshot = ctx.model_snapshot_payload()
-    if isinstance(model_snapshot, ModelCatalogSnapshot):
-        model_snapshot = model_snapshot.model_dump(mode="json")
     return {
         "tenant_id": tenant_id,
         "original_question": question,
@@ -370,7 +285,6 @@ def _initial_state(
         "sub_questions": None,
         "is_sub_agent": is_sub_agent,
         "sub_results": [],
-        "model_snapshot": dict(model_snapshot or {}),
         "rag_step_group": rag_step_group,
         "rag_step_group_label": rag_step_group_label,
     }
@@ -557,7 +471,7 @@ def _fast_evidence_grade(
     ):
         return None
 
-    run_deadline, cancellation = _provider_runtime()
+    run_deadline, cancellation = get_rag_runtime_context().provider_runtime()
     deadline = _provider_deadline(run_deadline, min(1.0, timeout_seconds))
     context = ProviderCallContext(
         provider=model,
@@ -579,15 +493,13 @@ def _fast_evidence_grade(
         )
     except ProviderError as exc:
         logger.warning("System One 调用失败，交给 Grader，原因 %s", exc.code)
-        ctx = get_rag_runtime_context()
-        if ctx:
-            ctx.emit_rag_warning(
-                code=str(exc.code),
-                stage="system_one",
-                retryable=exc.retryable,
-                fallback_applied=True,
-                attempts=1,
-            )
+        get_rag_runtime_context().emit_rag_warning(
+            code=str(exc.code),
+            stage="system_one",
+            retryable=exc.retryable,
+            fallback_applied=True,
+            attempts=1,
+        )
         return None
 
     if confidence < 0.88:
@@ -608,31 +520,18 @@ def grade_documents_node(state: RAGState) -> RAGState:
     if not docs:
         grade = _grade_for_no_docs()
     else:
-        grader = _get_grader_model(state)
-        if not grader:
-            raise RuntimeError("Grader model is required for evidence grading")
-        grader_provider, grader_timeout = _model_call_settings(
-            state,
-            ModelRole.GRADER,
-            grader,
-        )
+        grader, spec = _model_for(ModelRole.GRADER)
         question = state["question"]
         grader_evidence = _pack_grader_docs(docs)
-        grade = _fast_evidence_grade(state, grader, grader_evidence, grader_timeout)
+        grade = _fast_evidence_grade(
+            state, grader, grader_evidence, spec.timeout_seconds
+        )
         if grade is None:
             prompt = EVIDENCE_GRADE_PROMPT.format(
                 question=question,
                 context=grader_evidence.text,
             )
-            grade = _invoke_structured_model(
-                state,
-                model=grader,
-                role=ModelRole.GRADER,
-                schema=EvidenceGrade,
-                messages=[{"role": "user", "content": prompt}],
-                provider=grader_provider,
-                timeout_seconds=grader_timeout,
-            )
+            grade = _invoke_structured_model(grader, spec, EvidenceGrade, prompt)
         else:
             _emit(state, "⚡", "System One 已确认问题明确且证据充分")
 
@@ -676,6 +575,68 @@ def grade_documents_node(state: RAGState) -> RAGState:
     return update
 
 
+class RewritePlan(BaseModel):
+    method: Literal["step_back", "hyde"] = Field(
+        description="本轮唯一使用的查询重写方式"
+    )
+    step_back_question: str = Field(
+        default="",
+        max_length=300,
+        description="仅在 method=step_back 时填写的抽象退步问题",
+    )
+    hyde_document: str = Field(
+        default="",
+        max_length=1200,
+        description="仅在 method=hyde 时填写的假设性答案文档",
+    )
+
+
+REWRITE_PROMPT = (
+    "你是 RAG 查询重写规划器。初次检索已经找到相关信号，但证据不足。"
+    "请在 step_back 和 hyde 中只选择一种重写方式，并同时生成该方式需要的内容。\n\n"
+    "选择规则：\n"
+    "- step_back：原问题过于具体，包含实体名、型号、时间、条件或细节，"
+    "需要提升到更概括的概念、机制或原理后再检索。\n"
+    "- hyde：原问题模糊、概念性强、缺少知识库常用术语，"
+    "适合先生成一段可能的答案式文档，再用这段文档检索真实证据。\n\n"
+    "约束：\n"
+    "- method=step_back 时，只填写 step_back_question，hyde_document 必须留空。\n"
+    "- method=hyde 时，只填写 hyde_document，step_back_question 必须留空。\n"
+    "- HyDE 文档只能用于检索，不代表真实证据，不要编造引用或来源。\n\n"
+    "用户问题：{query}"
+)
+
+
+def rewrite_query_once(query: str) -> dict:
+    model, spec = _model_for(ModelRole.FAST)
+    result = _invoke_structured_model(
+        model, spec, RewritePlan, REWRITE_PROMPT.format(query=query)
+    )
+    method = result.method
+    step_back_question = (result.step_back_question or "").strip()
+    hyde_document = (result.hyde_document or "").strip()
+
+    if method == "step_back":
+        if not step_back_question or hyde_document:
+            raise ValueError(
+                "Step-back rewrite plan must contain only step_back_question"
+            )
+        rewritten_query = f"{query}\n\n退步问题：{step_back_question}"
+    elif method == "hyde":
+        if not hyde_document or step_back_question:
+            raise ValueError("HyDE rewrite plan must contain only hyde_document")
+        rewritten_query = f"{query}\n\n假设性答案文档：{hyde_document}"
+    else:
+        raise ValueError(f"Unsupported rewrite method: {method}")
+
+    return {
+        "rewrite_method": method,
+        "rewritten_query": rewritten_query,
+        "step_back_question": step_back_question,
+        "hyde_document": hyde_document,
+    }
+
+
 def rewrite_question_node(state: RAGState) -> RAGState:
     question = state["question"]
     _emit(state, "✏️", "正在重写查询...")
@@ -699,23 +660,11 @@ def rewrite_question_node(state: RAGState) -> RAGState:
         }
 
     _emit(state, "🧠", "选择 Step-back / HyDE 重写方式")
-    deadline, cancellation = _provider_runtime()
-    rewrite = rewrite_query_once(
-        question,
-        deadline=deadline,
-        cancellation=cancellation,
-        model_snapshot=_state_model_snapshot(state),
-    )
-    rewrite_method = (rewrite.get("rewrite_method") or "").strip()
-    step_back_question = (rewrite.get("step_back_question") or "").strip()
-    hyde_document = (rewrite.get("hyde_document") or "").strip()
-    rewritten_query = (rewrite.get("rewritten_query") or "").strip()
-    if rewrite_method not in ("step_back", "hyde") or not rewritten_query:
-        raise ValueError("Query rewriting returned an incomplete result")
-    if rewrite_method == "step_back" and (not step_back_question or hyde_document):
-        raise ValueError("Step-back rewriting returned an invalid result")
-    if rewrite_method == "hyde" and (not hyde_document or step_back_question):
-        raise ValueError("HyDE rewriting returned an invalid result")
+    rewrite = rewrite_query_once(question)
+    rewrite_method = rewrite["rewrite_method"]
+    step_back_question = rewrite["step_back_question"]
+    hyde_document = rewrite["hyde_document"]
+    rewritten_query = rewrite["rewritten_query"]
 
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
     _emit(state, "✅", f"已选择 {method_label} 重写", "本轮只执行这一种重写检索")
@@ -884,26 +833,10 @@ def classify_complexity(state: RAGState) -> RAGState:
             "sub_questions": [],
         }
 
-    model = _get_complexity_model(state)
-    if not model:
-        raise RuntimeError("Fast model is required for complexity planning")
-    fast_provider, fast_timeout = _model_call_settings(
-        state,
-        ModelRole.FAST,
-        model,
-    )
-
+    model, spec = _model_for(ModelRole.FAST)
     count = f"2-{limit}" if limit > 2 else str(limit)
     prompt = COMPLEXITY_PROMPT.format(question=question, count=count)
-    result = _invoke_structured_model(
-        state,
-        model=model,
-        role=ModelRole.FAST,
-        schema=ComplexityResult,
-        messages=[{"role": "user", "content": prompt}],
-        provider=fast_provider,
-        timeout_seconds=fast_timeout,
-    )
+    result = _invoke_structured_model(model, spec, ComplexityResult, prompt)
     reason = result.reason.strip()
     sub_questions = list(
         dict.fromkeys(q.strip() for q in result.sub_questions if q.strip())
@@ -944,8 +877,7 @@ def _route_after_complexity(state: RAGState):
             "rag_sub_agent",
             _initial_state(
                 sq,
-                tenant_id=state.get("tenant_id"),
-                model_snapshot=state.get("model_snapshot"),
+                tenant_id=state["tenant_id"],
                 is_sub_agent=True,
                 rag_step_group=f"子问题 {i}",
                 rag_step_group_label=sq,
@@ -1243,6 +1175,6 @@ def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
     """图在需要澄清时直接返回，由 CheckpointedRagRunner 保存断点。"""
     with bind_rag_runtime_context(ctx):
         return _rag_graph.invoke(
-            _initial_state(question, ctx),
+            _initial_state(question, tenant_id=ctx.require_tenant_id()),
             config={"max_concurrency": get_settings().rag.max_concurrent_subqueries},
         )

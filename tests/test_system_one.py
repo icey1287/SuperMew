@@ -10,6 +10,20 @@ from langchain_openai import ChatOpenAI
 from backend.rag import pipeline
 from backend.rag.runtime_context import bind_rag_runtime_context
 from backend.runs.request_context import RunRequestContext
+from tests.support import TEST_MODEL_SNAPSHOT
+
+
+@pytest.fixture(autouse=True)
+def request_context():
+    ctx = RunRequestContext.for_sync(
+        user_id="alice",
+        thread_id="one",
+        tenant_id="a",
+        model_snapshot=TEST_MODEL_SNAPSHOT,
+    )
+    with bind_rag_runtime_context(ctx):
+        yield ctx
+    ctx.close()
 
 
 def decide(
@@ -40,7 +54,7 @@ def decide(
             http_client=client,
             max_retries=0,
         )
-        monkeypatch.setattr(pipeline, "_get_grader_model", lambda _: grader)
+        monkeypatch.setattr(pipeline.model_registry, "get", lambda *_, **__: grader)
         monkeypatch.setattr(
             pipeline,
             "get_settings",
@@ -126,16 +140,16 @@ def test_uncertainty_or_failure_uses_normal_grader_once(monkeypatch, payload):
     assert result["hitl_prompt"] == "需要查询哪个型号？"
 
 
-def test_provider_failure_is_visible_and_cancellation_is_not_retried(monkeypatch):
-    ctx = RunRequestContext.for_sync(user_id="alice", thread_id="one", tenant_id="a")
+def test_provider_failure_is_visible_and_cancellation_is_not_retried(
+    monkeypatch, request_context
+):
+    ctx = request_context
     warning = Mock()
     monkeypatch.setattr(ctx, "emit_rag_warning", warning)
-    with bind_rag_runtime_context(ctx):
-        decide(monkeypatch, 503)
-        warning.assert_called_once()
-        assert warning.call_args.kwargs["stage"] == "system_one"
-        assert warning.call_args.kwargs["fallback_applied"] is True
-        ctx.configure_provider_runtime(cancellation_probe=lambda: True)
-        with pytest.raises(asyncio.CancelledError):
-            decide(monkeypatch, scores())
-    ctx.close()
+    decide(monkeypatch, 503)
+    warning.assert_called_once()
+    assert warning.call_args.kwargs["stage"] == "system_one"
+    assert warning.call_args.kwargs["fallback_applied"] is True
+    ctx.configure_provider_runtime(cancellation_probe=lambda: True)
+    with pytest.raises(asyncio.CancelledError):
+        decide(monkeypatch, scores())

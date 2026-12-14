@@ -30,7 +30,7 @@ from backend.threads.repository import ThreadRepository
 from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
-from tests.support import static_model_control
+from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from backend.runs.state import MultitaskStrategy
 from backend.skills import ActivatedSkill, SkillPin
 from backend.tools.catalog import build_default_tool_registry
@@ -1232,6 +1232,11 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             )
             hitl_event = next(item for item in events if item.type == "hitl.required")
             hitl_token = hitl_event.data["hitl_token"]
+            # 管理员此时切换了模型。重启恢复只能使用 Run 已保存的目录。
+            self.service.model_control = Mock()
+            self.service.model_control.runtime_snapshot.side_effect = AssertionError(
+                "resume must not fetch a new model catalog"
+            )
 
             accepted = coordinator.accept(
                 username="alice",
@@ -1296,6 +1301,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, final_event_types.count("hitl.resumed"))
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
+        self.assertEqual([TEST_MODEL_SNAPSHOT] * 3, pipeline.model_registry.snapshots)
         self.assertEqual(2, len(runtime_factory.requests))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual("user", runtime_factory.validation_requests[0].role)

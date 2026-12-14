@@ -7,6 +7,10 @@ from unittest.mock import patch
 
 from backend.core.settings import EmbeddingSettings, RagSettings, RerankSettings
 from backend.providers.runtime import provider_runtime
+from backend.rag import pipeline
+from backend.rag.runtime_context import bind_rag_runtime_context
+from backend.runs.request_context import RunRequestContext
+from tests.support import TEST_MODEL_SNAPSHOT
 from backend.documents import retrieval as retrieval_module
 from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
 from backend.indexing import milvus_client, parent_chunk_store
@@ -194,7 +198,11 @@ class RagLatencyGuardTests(unittest.TestCase):
         self.assertEqual("dense_fallback", result["meta"]["retrieval_mode"])
 
     def test_rewrite_single_choice_uses_one_model_call(self):
-        utils, _ = load_utils({"AUTO_MERGE_ENABLED": "false"})
+        ctx = RunRequestContext.for_sync(
+            user_id="u", thread_id="t", model_snapshot=TEST_MODEL_SNAPSHOT
+        )
+        self.addCleanup(ctx.close)
+        self.enterContext(bind_rag_runtime_context(ctx))
 
         class Model:
             def __init__(self, payload):
@@ -233,9 +241,8 @@ class RagLatencyGuardTests(unittest.TestCase):
         for payload, expected_method, expected_marker in cases:
             with self.subTest(method=expected_method):
                 model = Model(payload)
-                utils._get_rewrite_model = lambda *_: model
-
-                result = utils.rewrite_query_once("具体问题")
+                with patch.object(pipeline.model_registry, "get", return_value=model):
+                    result = pipeline.rewrite_query_once("具体问题")
 
                 self.assertEqual(1, model.calls)
                 self.assertEqual(expected_method, result["rewrite_method"])

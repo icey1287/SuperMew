@@ -19,8 +19,11 @@ def bind_rag_runtime_context(context: RunRequestContext):
         _current.reset(token)
 
 
-def get_rag_runtime_context() -> RunRequestContext | None:
-    return _current.get()
+def get_rag_runtime_context() -> RunRequestContext:
+    context = _current.get()
+    if context is None:
+        raise RuntimeError("RAG requires a bound RunRequestContext")
+    return context
 
 
 def assert_checkpoint_tenant(

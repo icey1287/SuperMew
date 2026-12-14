@@ -2,7 +2,7 @@ from collections import defaultdict
 from collections.abc import Callable
 import asyncio
 import time
-from typing import List, Tuple, Dict, Any, Literal, Optional
+from typing import List, Tuple, Dict, Any, Optional
 
 from backend.documents.retrieval import (
     DocumentRetrievalScope,
@@ -25,9 +25,6 @@ from backend.providers import (
 )
 from backend.providers.runtime import provider_runtime
 from backend.rag.reranking import RerankStage
-from pydantic import BaseModel, Field
-from backend.agent.models import ModelRole, model_registry
-from backend.model_control import ModelCatalogSnapshot
 
 _settings = provider_runtime.settings
 RERANK_TIMEOUT_SECONDS = _settings.rerank.timeout_seconds
@@ -95,7 +92,6 @@ EMBEDDING_PROVIDER_ID = _settings.embedding.model.rsplit("/", 1)[-1]
 EMBEDDING_TIMEOUT_SECONDS = _settings.embedding.timeout_seconds
 VECTOR_TIMEOUT_SECONDS = _settings.rag.vector_timeout_seconds
 _VECTOR_POLICY = ProviderPolicy(max_attempts=2)
-_MODEL_POLICY = ProviderPolicy(max_attempts=2)
 
 
 def _required_tenant_id(value: object) -> str:
@@ -399,109 +395,6 @@ def _rerank_documents(
         deadline=stage_deadline,
         cancellation=cancellation,
     )
-
-
-class RewritePlan(BaseModel):
-    method: Literal["step_back", "hyde"] = Field(
-        description="本轮唯一使用的查询重写方式"
-    )
-    step_back_question: str = Field(
-        default="",
-        max_length=300,
-        description="仅在 method=step_back 时填写的抽象退步问题",
-    )
-    hyde_document: str = Field(
-        default="",
-        max_length=1200,
-        description="仅在 method=hyde 时填写的假设性答案文档",
-    )
-
-
-REWRITE_PROMPT = (
-    "你是 RAG 查询重写规划器。初次检索已经找到相关信号，但证据不足。"
-    "请在 step_back 和 hyde 中只选择一种重写方式，并同时生成该方式需要的内容。\n\n"
-    "选择规则：\n"
-    "- step_back：原问题过于具体，包含实体名、型号、时间、条件或细节，"
-    "需要提升到更概括的概念、机制或原理后再检索。\n"
-    "- hyde：原问题模糊、概念性强、缺少知识库常用术语，"
-    "适合先生成一段可能的答案式文档，再用这段文档检索真实证据。\n\n"
-    "约束：\n"
-    "- method=step_back 时，只填写 step_back_question，hyde_document 必须留空。\n"
-    "- method=hyde 时，只填写 hyde_document，step_back_question 必须留空。\n"
-    "- HyDE 文档只能用于检索，不代表真实证据，不要编造引用或来源。\n\n"
-    "用户问题：{query}"
-)
-
-
-def _get_rewrite_model(model_snapshot: ModelCatalogSnapshot | None = None):
-    return model_registry.get(ModelRole.FAST, snapshot=model_snapshot)
-
-
-def rewrite_query_once(
-    query: str,
-    *,
-    deadline: float | None = None,
-    cancellation: Callable[[], bool] | None = None,
-    model_snapshot: ModelCatalogSnapshot | None = None,
-) -> dict:
-    model = _get_rewrite_model(model_snapshot)
-    if not model:
-        raise RuntimeError("Fast model is required for query rewriting")
-    if model_snapshot is not None:
-        model_spec = model_registry.describe(ModelRole.FAST, snapshot=model_snapshot)
-        provider_name = model_spec.name
-        timeout_seconds = model_spec.timeout_seconds
-    else:
-        provider_name = str(
-            getattr(model, "model_name", None)
-            or getattr(model, "model", None)
-            or "fast-model"
-        )
-        try:
-            timeout_seconds = max(float(model.request_timeout), 0.1)
-        except (AttributeError, TypeError, ValueError):
-            timeout_seconds = 15.0
-
-    method = (
-        model_snapshot.require(ModelRole.FAST).structured_output_method
-        if model_snapshot is not None
-        else "json_schema"
-    )
-    result = _provider_executor.call(
-        lambda: model.with_structured_output(RewritePlan, method=method).invoke(
-            [{"role": "user", "content": REWRITE_PROMPT.format(query=query)}]
-        ),
-        context=ProviderCallContext(
-            provider=provider_name,
-            operation=ProviderOperation.MODEL,
-            deadline=_bounded_deadline(deadline, timeout_seconds),
-            cancellation=cancellation,
-        ),
-        policy=_MODEL_POLICY,
-    )
-    method = result.method
-    step_back_question = (result.step_back_question or "").strip()
-    hyde_document = (result.hyde_document or "").strip()
-
-    if method == "step_back":
-        if not step_back_question or hyde_document:
-            raise ValueError(
-                "Step-back rewrite plan must contain only step_back_question"
-            )
-        rewritten_query = f"{query}\n\n退步问题：{step_back_question}"
-    elif method == "hyde":
-        if not hyde_document or step_back_question:
-            raise ValueError("HyDE rewrite plan must contain only hyde_document")
-        rewritten_query = f"{query}\n\n假设性答案文档：{hyde_document}"
-    else:
-        raise ValueError(f"Unsupported rewrite method: {method}")
-
-    return {
-        "rewrite_method": method,
-        "rewritten_query": rewritten_query,
-        "step_back_question": step_back_question,
-        "hyde_document": hyde_document,
-    }
 
 
 def _retrieve_target(

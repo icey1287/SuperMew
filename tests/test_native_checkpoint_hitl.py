@@ -24,7 +24,7 @@ from backend.runs.repository import RunRepository
 from backend.runs.resume import RunResumeCoordinator
 from backend.runs.service import RunService
 from backend.runs.state import RunStatus
-from tests.support import static_model_control
+from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from test_rag_short_circuit import FakeStructuredModel, _doc, _meta, load_pipeline
 
 
@@ -68,8 +68,8 @@ class NativeCheckpointGraphTests(unittest.TestCase):
             }
 
         pipeline = load_pipeline(retrieve_documents=retrieve)
-        pipeline._get_complexity_model = lambda *_: FakeStructuredModel(complexity)
-        pipeline._get_grader_model = lambda *_: FakeStructuredModel(grade)
+        pipeline.model_registry.fast = lambda *_: FakeStructuredModel(complexity)
+        pipeline.model_registry.grader = lambda *_: FakeStructuredModel(grade)
         return pipeline, calls
 
     def test_rag_state_is_json_serializable_and_contains_no_request_object(self):
@@ -477,6 +477,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-no-checkpoint",
             tenant_id="default",
+            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runner = CheckpointedRagRunner(checkpoint_repository=self.checkpoints)
         try:
@@ -515,6 +516,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-runner",
             tenant_id="default",
+            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runner1 = CheckpointedRagRunner(
             checkpoint_repository=self.checkpoints,
@@ -536,6 +538,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 )
                 with self.Session() as db:
                     durable_state = db.query(RunCheckpoint).one().state_json
+                self.assertNotIn("model_snapshot", durable_state)
                 self.assertNotIn("docs", durable_state)
                 self.assertNotIn("context", durable_state)
                 self.assertNotIn("sub_results", durable_state)
@@ -573,6 +576,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 self.assertEqual(resumed.result["docs"], replayed.result["docs"])
                 with self.Session() as db:
                     state = db.query(RunCheckpoint).one().state_json
+                    self.assertNotIn("model_snapshot", state)
                     self.assertEqual(resumed.result["docs"], state["docs"])
 
                 final = self.run_service.complete_run(
@@ -634,6 +638,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             user_id="alice",
             thread_id="thread-two-clarifications",
             tenant_id="default",
+            model_snapshot=TEST_MODEL_SNAPSHOT,
         )
         runners = [
             CheckpointedRagRunner(checkpoint_repository=self.checkpoints)
