@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Callable
 from uuid import uuid4
 
-from sqlalchemy import Select, and_, case, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, Query, Session
 from sqlalchemy.orm.query import RowReturningQuery
@@ -267,6 +267,68 @@ def _utc_naive(value: datetime) -> datetime:
 
 def _lease_clock(db: Session, override: datetime | None) -> datetime:
     return _utc_naive(override) if override is not None else _database_now(db)
+
+
+def _lease_available(
+    job: type[IndexJob] | type[DocumentCleanupJob], clock: datetime
+) -> ColumnElement[bool]:
+    return or_(
+        job.owner_worker_id.is_(None),
+        job.lease_expires_at.is_(None),
+        job.lease_expires_at <= clock,
+    )
+
+
+def _index_ready(clock: datetime) -> ColumnElement[bool]:
+    return and_(
+        _lease_available(IndexJob, clock),
+        or_(
+            IndexJob.status.in_((IndexJobStatus.PENDING, IndexJobStatus.RUNNING)),
+            and_(
+                IndexJob.status == IndexJobStatus.RETRY_WAIT,
+                IndexJob.next_retry_at <= clock,
+            ),
+            and_(
+                IndexJob.status == IndexJobStatus.STAGED,
+                or_(IndexJob.next_retry_at.is_(None), IndexJob.next_retry_at <= clock),
+            ),
+        ),
+    )
+
+
+def _cleanup_ready(clock: datetime) -> ColumnElement[bool]:
+    job = DocumentCleanupJob
+    return or_(
+        and_(
+            job.owner_worker_id.is_(None),
+            or_(
+                and_(
+                    job.status == CleanupJobStatus.PENDING,
+                    or_(job.next_retry_at.is_(None), job.next_retry_at <= clock),
+                ),
+                and_(
+                    job.status == CleanupJobStatus.RETRY_WAIT,
+                    job.next_retry_at <= clock,
+                ),
+            ),
+        ),
+        and_(job.status == CleanupJobStatus.RUNNING, _lease_available(job, clock)),
+    )
+
+
+def _start_attempt(
+    job: IndexJob | DocumentCleanupJob, worker: str, clock: datetime, lease_seconds: int
+) -> None:
+    job.owner_worker_id = worker
+    job.execution_fence += 1
+    job.attempts += 1
+    job.started_at = job.started_at or clock
+    job.heartbeat_at = clock
+    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
+    job.next_retry_at = None
+    job.error_code = None
+    job.error_detail_redacted = None
+    job.updated_at = clock
 
 
 class DocumentCatalog:
@@ -1217,7 +1279,6 @@ class DocumentCatalog:
 
     def _version_build(
         self,
-        db: Session,
         *,
         job: IndexJob,
         version: DocumentVersion,
@@ -1268,52 +1329,12 @@ class DocumentCatalog:
                     job.updated_at = clock
                     db.flush()
                     return self._version_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
                     )
 
-                ready = or_(
-                    and_(
-                        IndexJob.status == IndexJobStatus.PENDING,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RETRY_WAIT,
-                        IndexJob.next_retry_at.is_not(None),
-                        IndexJob.next_retry_at <= clock,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.STAGED,
-                        or_(
-                            IndexJob.next_retry_at.is_(None),
-                            IndexJob.next_retry_at <= clock,
-                        ),
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RUNNING,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                )
+                ready = _index_ready(clock)
                 priority = case(
                     (IndexJob.status == IndexJobStatus.STAGED, 0),
                     (IndexJob.status == IndexJobStatus.PENDING, 1),
@@ -1376,19 +1397,9 @@ class DocumentCatalog:
                         continue
                     if job.status != IndexJobStatus.STAGED:
                         job.status = IndexJobStatus.RUNNING
-                    job.owner_worker_id = worker
-                    job.execution_fence += 1
-                    job.attempts += 1
-                    job.started_at = job.started_at or clock
-                    job.heartbeat_at = clock
-                    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                    job.next_retry_at = None
-                    job.error_code = None
-                    job.error_detail_redacted = None
-                    job.updated_at = clock
+                    _start_attempt(job, worker, clock, lease_seconds)
                     db.flush()
                     return self._version_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
@@ -1535,11 +1546,7 @@ class DocumentCatalog:
                 tenant_id=tenant_id,
                 lock=False,
             )
-            return VersionBuild(
-                job=self._job_record(job, document=document),
-                document=self._document_record(document),
-                version=self._version_record(version),
-            )
+            return self._version_build(job=job, document=document, version=version)
         finally:
             db.close()
 
@@ -1684,7 +1691,6 @@ class DocumentCatalog:
 
     def _cleanup_build(
         self,
-        db: Session,
         *,
         job: DocumentCleanupJob,
         version: DocumentVersion,
@@ -1736,35 +1742,11 @@ class DocumentCatalog:
                     job.updated_at = clock
                     db.flush()
                     return self._cleanup_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
                     )
-                ready = or_(
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.PENDING,
-                        or_(
-                            DocumentCleanupJob.next_retry_at.is_(None),
-                            DocumentCleanupJob.next_retry_at <= clock,
-                        ),
-                        DocumentCleanupJob.owner_worker_id.is_(None),
-                    ),
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT,
-                        DocumentCleanupJob.next_retry_at.is_not(None),
-                        DocumentCleanupJob.next_retry_at <= clock,
-                        DocumentCleanupJob.owner_worker_id.is_(None),
-                    ),
-                    and_(
-                        DocumentCleanupJob.status == CleanupJobStatus.RUNNING,
-                        or_(
-                            DocumentCleanupJob.owner_worker_id.is_(None),
-                            DocumentCleanupJob.lease_expires_at.is_(None),
-                            DocumentCleanupJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                )
+                ready = _cleanup_ready(clock)
                 priority = case(
                     (DocumentCleanupJob.status == CleanupJobStatus.PENDING, 0),
                     (DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT, 1),
@@ -1772,9 +1754,7 @@ class DocumentCatalog:
                 )
                 while True:
                     row = (
-                        graph.filter(
-                            ready,
-                        )
+                        graph.filter(ready)
                         .order_by(
                             priority.asc(),
                             DocumentCleanupJob.next_retry_at.asc(),
@@ -1797,40 +1777,20 @@ class DocumentCatalog:
                         and document.pending_version_id != version.id
                     )
                     if not safe_scope or job.attempts >= job.max_attempts:
-                        failed_step = job.current_step
-                        job.status = CleanupJobStatus.DEAD_LETTER
-                        job.current_step = "dead_letter"
-                        job.error_code = (
-                            "CLEANUP_SCOPE_REACTIVATED"
+                        self._dead_letter_cleanup_locked(
+                            job=job,
+                            error_code="CLEANUP_SCOPE_REACTIVATED"
                             if not safe_scope
-                            else "CLEANUP_ATTEMPTS_EXHAUSTED"
+                            else "CLEANUP_ATTEMPTS_EXHAUSTED",
+                            error_detail_redacted=job.error_detail_redacted,
+                            now=clock,
                         )
-                        job.owner_worker_id = None
-                        job.lease_expires_at = None
-                        job.next_retry_at = None
-                        job.step_state_json = {
-                            **(job.step_state_json or {}),
-                            "failed_step": failed_step,
-                            "last_error_code": job.error_code,
-                        }
-                        job.finished_at = clock
-                        job.updated_at = clock
                         db.flush()
                         continue
                     job.status = CleanupJobStatus.RUNNING
-                    job.owner_worker_id = worker
-                    job.execution_fence += 1
-                    job.attempts += 1
-                    job.started_at = job.started_at or clock
-                    job.heartbeat_at = clock
-                    job.lease_expires_at = clock + timedelta(seconds=lease_seconds)
-                    job.next_retry_at = None
-                    job.error_code = None
-                    job.error_detail_redacted = None
-                    job.updated_at = clock
+                    _start_attempt(job, worker, clock, lease_seconds)
                     db.flush()
                     return self._cleanup_build(
-                        db,
                         job=job,
                         version=version,
                         document=document,
@@ -2125,7 +2085,6 @@ class DocumentCatalog:
                 job.updated_at = clock
                 db.flush()
                 return self._cleanup_build(
-                    db,
                     job=job,
                     version=version,
                     document=document,
@@ -2179,7 +2138,6 @@ class DocumentCatalog:
             )
             return [
                 self._cleanup_build(
-                    db,
                     job=job,
                     version=version,
                     document=document,
@@ -2346,47 +2304,11 @@ class DocumentCatalog:
                 func.count(DocumentCleanupJob.id),
             ).group_by(DocumentCleanupJob.status):
                 queue_counts[f"cleanup_{status_value}"] = int(count)
-            index_oldest_query = db.query(func.min(IndexJob.created_at)).filter(
-                or_(
-                    and_(
-                        IndexJob.status == IndexJobStatus.PENDING,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RETRY_WAIT,
-                        IndexJob.next_retry_at <= clock,
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.STAGED,
-                        or_(
-                            IndexJob.next_retry_at.is_(None),
-                            IndexJob.next_retry_at <= clock,
-                        ),
-                        or_(
-                            IndexJob.owner_worker_id.is_(None),
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                    and_(
-                        IndexJob.status == IndexJobStatus.RUNNING,
-                        or_(
-                            IndexJob.lease_expires_at.is_(None),
-                            IndexJob.lease_expires_at <= clock,
-                        ),
-                    ),
-                )
+            index_oldest = (
+                db.query(func.min(IndexJob.created_at))
+                .filter(_index_ready(clock))
+                .scalar()
             )
-            index_oldest = index_oldest_query.scalar()
             cleanup_oldest = (
                 db.query(func.min(DocumentCleanupJob.created_at))
                 .join(
@@ -2401,34 +2323,9 @@ class DocumentCatalog:
                             DocumentVersionStatus.SUPERSEDED,
                         }
                     ),
-                    or_(
-                        Document.current_version_id.is_(None),
-                        Document.current_version_id != DocumentVersion.id,
-                    ),
-                    or_(
-                        Document.pending_version_id.is_(None),
-                        Document.pending_version_id != DocumentVersion.id,
-                    ),
-                    or_(
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.PENDING,
-                            or_(
-                                DocumentCleanupJob.next_retry_at.is_(None),
-                                DocumentCleanupJob.next_retry_at <= clock,
-                            ),
-                        ),
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.RETRY_WAIT,
-                            DocumentCleanupJob.next_retry_at <= clock,
-                        ),
-                        and_(
-                            DocumentCleanupJob.status == CleanupJobStatus.RUNNING,
-                            or_(
-                                DocumentCleanupJob.lease_expires_at.is_(None),
-                                DocumentCleanupJob.lease_expires_at <= clock,
-                            ),
-                        ),
-                    ),
+                    Document.current_version_id.is_distinct_from(DocumentVersion.id),
+                    Document.pending_version_id.is_distinct_from(DocumentVersion.id),
+                    _cleanup_ready(clock),
                 )
                 .scalar()
             )
