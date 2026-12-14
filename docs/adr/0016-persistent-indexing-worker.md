@@ -14,7 +14,7 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 
 1. `publication_fence` 与 `execution_fence` 正交。前者属于候选版本，后者在每次 claim/reclaim 时单调递增；所有 worker-owned Catalog mutation 都校验 worker ID、execution fence 和未过期 lease。
 2. `claim_index_job()` 使用 `SELECT ... FOR UPDATE SKIP LOCKED` 领取 pending、到期 retry、STAGED 和过期 RUNNING。STAGED 只执行 publish；其它 crash recovery 从 deterministic version scope 幂等重建。
-3. attempt 在 claim 时原子递增。retryable failure 写 durable `next_retry_at`；确定性失败进入 FAILED；重试耗尽进入 DEAD_LETTER。失去 ownership 的执行不得 terminalize 或清理候选。
+3. 领取任务时增加尝试次数。`record_progress` 只记录执行中的步骤与进度。可重试故障写入 `next_retry_at`，确定性失败和重试耗尽共用一次失败事务。只有上传任务保存错误，临时文件记录可随清理任务一起释放。
 4. `DocumentPublication.submit()` 只创建 durable reservation，`run()` 只执行 publication。retry/dead-letter 策略由 Worker Module 决定。
 5. `document_cleanup_jobs` 对每个 Document Version 只有一个 ledger。supersede、failed、cancelled、dead-letter 和 retire 在同一 PostgreSQL 事务内幂等 enqueue；cleanup claim、heartbeat、retry、dead-letter 和 finalize 使用独立 execution fence。
 6. `worker_heartbeats` 在空闲时也持续写入。API readiness 只接受近期且 build fingerprint 匹配的 running heartbeat；backlog 与 dead-letter 只作为诊断数据。

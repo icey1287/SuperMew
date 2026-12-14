@@ -111,9 +111,9 @@ class FakeCatalog:
         self.lease_assertions.append(kwargs)
         return self.build
 
-    def update_job(self, **kwargs):
+    def record_progress(self, **kwargs):
         self.updates.append(kwargs)
-        self.build.job.status = kwargs["status"]
+        self.build.job.status = IndexJobStatus.RUNNING
         return self.build.job
 
     def record_manifest(self, **kwargs):

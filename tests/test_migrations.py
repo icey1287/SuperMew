@@ -100,6 +100,8 @@ def _exercise_baseline(url):
                 "index_cleaned_at",
                 "cleanup_after",
                 "cleanup_error_code",
+                "error_code",
+                "error_detail_redacted",
             } & {c["name"] for c in inspector.get_columns("document_versions")}
             assert "uq_index_job_document_version" in {
                 c["name"] for c in inspector.get_unique_constraints("index_jobs")

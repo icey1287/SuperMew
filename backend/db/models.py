@@ -704,8 +704,6 @@ class DocumentVersion(Base):
     )
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     parent_chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    error_detail_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False

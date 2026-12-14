@@ -80,7 +80,6 @@ def _document_info(record: DocumentRecord) -> DocumentInfo:
         embedding_model=(version.embedding_model if version else None),
         index_version=(version.index_version if version else None),
         vector_collection=(version.vector_collection if version else None),
-        error_code=(version.error_code if version else None),
     )
 
 

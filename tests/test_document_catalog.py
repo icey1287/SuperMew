@@ -23,6 +23,7 @@ from backend.documents.catalog import (
     CleanupJobStatus,
     DocumentCatalog,
     DocumentVersionStatus,
+    IndexJobExecution,
     IndexJobStatus,
     ManifestEntry,
 )
@@ -60,6 +61,7 @@ class DocumentCatalogTests(unittest.TestCase):
         *,
         name: str = "guide.pdf",
         profile: BuildProfile | None = None,
+        max_attempts: int = 3,
     ):
         return self.catalog.reserve_upload(
             tenant_id="tenant-a",
@@ -72,7 +74,13 @@ class DocumentCatalogTests(unittest.TestCase):
             size_bytes=len(content),
             processing_profile=profile or BuildProfile(embedding_model="embed-v1"),
             vector_collection="documents_v2",
+            max_attempts=max_attempts,
         )
+
+    def claim(self, reservation):
+        build = self.catalog.claim_index_job(worker_id="builder", lease_seconds=30)
+        self.assertEqual(reservation.job.id, build.job.id)
+        return IndexJobExecution("builder", build.job.execution_fence)
 
     def claim_cleanup(self, version_id):
         build = self.catalog.claim_cleanup_job(worker_id="cleaner", lease_seconds=30)
@@ -83,12 +91,13 @@ class DocumentCatalogTests(unittest.TestCase):
             "execution": CleanupJobExecution("cleaner", build.job.execution_fence),
         }
 
-    def stage(self, reservation):
+    def stage(self, reservation, execution=None):
         vector_hash = digest(f"{reservation.version.id}:vector")
         parent_hash = digest(f"{reservation.version.id}:parent")
         return self.catalog.record_manifest(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
+            execution=execution,
             entries=[
                 ManifestEntry(
                     chunk_id=f"{reservation.version.id}:chunk:0",
@@ -109,9 +118,10 @@ class DocumentCatalogTests(unittest.TestCase):
             parent_chunk_count=1,
         )
 
-    def publish(self, reservation):
-        self.stage(reservation)
+    def publish(self, reservation, execution=None):
+        self.stage(reservation, execution)
         return self.catalog.publish(
+            execution=execution,
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             expected_current_version_id=reservation.expected_current_version_id,
@@ -346,14 +356,14 @@ class DocumentCatalogTests(unittest.TestCase):
 
     def test_durable_progress_and_job_queries_are_fencing_aware(self):
         reservation = self.reserve("version-one")
-        running = self.catalog.update_job(
+        execution = self.claim(reservation)
+        running = self.catalog.record_progress(
+            execution=execution,
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
-            status=IndexJobStatus.RUNNING,
-            current_step="parsing",
+            current_step="parse",
             progress=20,
             step_state_patch={"page": 2},
-            increment_attempts=True,
         )
         self.assertEqual(IndexJobStatus.RUNNING, running.status)
         self.assertEqual(1, running.attempts)
@@ -365,8 +375,10 @@ class DocumentCatalogTests(unittest.TestCase):
             [job.id for job in self.catalog.list_jobs(tenant_id="tenant-a")],
         )
         with self.assertRaises(AppError) as raised:
-            self.catalog.update_job(
+            self.catalog.record_progress(
                 job_id=running.id,
+                execution=execution,
+                current_step="parse",
                 publication_fence=reservation.publication_fence + 1,
                 progress=30,
             )
@@ -376,36 +388,27 @@ class DocumentCatalogTests(unittest.TestCase):
         current = self.reserve("version-one")
         self.publish(current)
         cancelled = self.reserve("version-two")
-        self.catalog.update_job(
-            job_id=cancelled.job.id,
-            publication_fence=cancelled.publication_fence,
-            status=IndexJobStatus.CANCELLED,
-            current_step="cancelled",
-        )
-        visible = self.catalog.list_documents(
-            tenant_id="tenant-a",
-            knowledge_base_id=self.knowledge_base.id,
-        )[0]
+        dead_letter = self.reserve("version-three", max_attempts=1)
+        visible = self.catalog.list_documents(tenant_id="tenant-a")[0]
         self.assertEqual(current.version.id, visible.current_version.id)
-        self.assertIsNone(visible.pending_version)
+        self.assertEqual(dead_letter.version.id, visible.pending_version.id)
         with self.assertRaises(AppError):
             self.stage(cancelled)
 
-        dead_letter = self.reserve("version-three")
-        self.catalog.update_job(
+        self.catalog.complete_cleanup_job(**self.claim_cleanup(cancelled.version.id))
+        self.catalog.schedule_index_retry(
             job_id=dead_letter.job.id,
-            publication_fence=dead_letter.publication_fence,
-            status=IndexJobStatus.RUNNING,
-            current_step="indexing",
-            progress=50,
+            execution=self.claim(dead_letter),
+            retry_delay_seconds=1,
+            error_code="EMBEDDING_TIMEOUT",
         )
-        self.catalog.update_job(
-            job_id=dead_letter.job.id,
-            publication_fence=dead_letter.publication_fence,
-            status=IndexJobStatus.DEAD_LETTER,
-            current_step="dead_letter",
-            step_state_patch={"error_code": "INDEX_RETRIES_EXHAUSTED"},
-        )
+        self.catalog.complete_cleanup_job(**self.claim_cleanup(dead_letter.version.id))
+        receipt = self.catalog.get_job(job_id=dead_letter.job.id, tenant_id="tenant-a")
+        self.assertEqual(IndexJobStatus.DEAD_LETTER, receipt.status)
+        self.assertEqual("EMBEDDING_TIMEOUT", receipt.error_code)
+        self.assertIsNone(receipt.document_version_id)
+        self.assertIsNone(receipt.expected_current_version_id)
+        self.assertEqual(1, receipt.attempts)
         visible = self.catalog.list_documents(
             tenant_id="tenant-a",
             knowledge_base_id=self.knowledge_base.id,
@@ -419,10 +422,10 @@ class DocumentCatalogTests(unittest.TestCase):
                 expected_current_version_id=dead_letter.expected_current_version_id,
             )
         with self.Session() as db:
-            cancelled_version = db.get(DocumentVersion, cancelled.version.id)
-            dead_version = db.get(DocumentVersion, dead_letter.version.id)
-            self.assertEqual(DocumentVersionStatus.SUPERSEDED, cancelled_version.status)
-            self.assertEqual(DocumentVersionStatus.FAILED, dead_version.status)
+            self.assertEqual(
+                [current.version.id], [v.id for v in db.query(DocumentVersion)]
+            )
+            self.assertEqual(0, db.query(DocumentCleanupJob).count())
 
     def test_retire_is_atomic_logical_delete_and_idempotent(self):
         current = self.reserve("version-one")
@@ -638,28 +641,30 @@ class DocumentCatalogTests(unittest.TestCase):
             empty_a,
             self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
         )
-        self.catalog.update_job(
+        execution = self.claim(reservation)
+        self.catalog.record_progress(
             job_id=reservation.job.id,
+            execution=execution,
             publication_fence=reservation.publication_fence,
-            status=IndexJobStatus.RUNNING,
-            current_step="parsing",
+            current_step="parse",
             progress=20,
         )
         self.assertEqual(
             empty_a,
             self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
         )
-        self.publish(reservation)
+        self.publish(reservation, execution)
         published_a = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
         published_b = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
         self.assertNotEqual(empty_a, published_a)
         self.assertEqual(published_a, published_b)
 
         failed_candidate = self.reserve("version-two")
-        self.catalog.update_job(
+        execution = self.claim(failed_candidate)
+        self.catalog.record_progress(
             job_id=failed_candidate.job.id,
+            execution=execution,
             publication_fence=failed_candidate.publication_fence,
-            status=IndexJobStatus.RUNNING,
             current_step="vector_store",
             progress=50,
         )
@@ -669,6 +674,7 @@ class DocumentCatalogTests(unittest.TestCase):
         )
         self.catalog.fail(
             job_id=failed_candidate.job.id,
+            execution=execution,
             publication_fence=failed_candidate.publication_fence,
             error_code="VECTOR_STORE_UNAVAILABLE",
         )

@@ -291,14 +291,15 @@ def test_reclaimed_job_rejects_every_stale_execution_write(catalog_env):
     )
 
     with pytest.raises(AppError) as missing_execution:
-        catalog_env.catalog.update_job(
+        catalog_env.catalog.record_progress(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             current_step="parse",
             progress=10,
+            execution=None,
         )
     with pytest.raises(AppError) as update_error:
-        catalog_env.catalog.update_job(
+        catalog_env.catalog.record_progress(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             current_step="parse",
@@ -966,6 +967,23 @@ def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog
             tenant_id="tenant-b",
         )
     assert hidden.value.code == ErrorCode.NOT_FOUND
+
+
+def test_replaced_upload_can_be_cleaned_even_when_the_api_clock_is_ahead(
+    catalog_env, monkeypatch
+):
+    first = _reserve(catalog_env, "upload-a")
+    clock = utcnow()
+    monkeypatch.setattr(catalog_module, "_database_now", lambda _db: clock)
+    monkeypatch.setattr(catalog_module, "utcnow", lambda: clock + timedelta(hours=2))
+
+    _reserve(catalog_env, "upload-b")
+    cleanup = catalog_env.catalog.claim_cleanup_job(
+        worker_id="cleaner", lease_seconds=30
+    )
+
+    assert cleanup.version.id == first.version.id
+    assert cleanup.job.created_at == clock
 
 
 def test_atomic_retirement_scope_is_revoked_and_cleanup_is_immediately_claimable(

@@ -314,11 +314,10 @@ class DocumentPublication:
             }
             if vectors is not None:
                 patch.update(vectors.snapshot())
-            self.catalog.update_job(
+            self.catalog.record_progress(
                 job_id=job_id,
                 publication_fence=fence,
                 execution=execution,
-                status=IndexJobStatus.RUNNING,
                 current_step=step,
                 progress=max(
                     build.job.progress, progress or _STEP_GLOBAL_PROGRESS[step]

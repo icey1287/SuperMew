@@ -15,7 +15,6 @@ export interface DocumentItem {
   embedding_model?: string;
   index_version?: string;
   vector_collection?: string;
-  error_code?: string | null;
 }
 
 export type UploadStepStatus = 'pending' | 'running' | 'completed' | 'failed';

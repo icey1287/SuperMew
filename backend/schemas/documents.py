@@ -20,7 +20,6 @@ class DocumentInfo(BaseModel):
     embedding_model: str | None = None
     index_version: str | None = None
     vector_collection: str | None = None
-    error_code: str | None = None
 
 
 class DocumentListResponse(BaseModel):
