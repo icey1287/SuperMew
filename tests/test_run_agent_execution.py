@@ -86,7 +86,6 @@ class FakeRuntime:
                                     "media_type": "application/json",
                                     "uri": "/api/artifacts/art_report_1",
                                     "size_bytes": 128,
-                                    "sha256": "c" * 64,
                                     "metadata": {
                                         "host_path": "/private/var/run/report.json",
                                     },
@@ -1011,7 +1010,6 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 "media_type": "application/json",
                 "uri": "/api/artifacts/art_report_1",
                 "size_bytes": 128,
-                "sha256": "c" * 64,
                 "tool_name": "fake_tool",
                 "tool_call_id": "call-fake",
             },

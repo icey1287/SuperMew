@@ -176,7 +176,6 @@ _PUBLIC_ARTIFACT_FIELDS = frozenset(
         "media_type",
         "uri",
         "size_bytes",
-        "sha256",
     }
 )
 

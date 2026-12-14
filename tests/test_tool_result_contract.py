@@ -32,7 +32,6 @@ class ToolResultContractTests(unittest.TestCase):
             media_type="application/json",
             uri="/api/artifacts/art_report_1",
             size_bytes=42,
-            sha256="a" * 64,
             metadata={"source": "sql", "pages": [1, 2]},
         )
         success = new_tool_success(

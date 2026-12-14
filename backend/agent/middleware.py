@@ -144,7 +144,6 @@ def _typed_artifact_descriptors(result: ToolResultV1 | None) -> list[dict[str, A
         "media_type",
         "uri",
         "size_bytes",
-        "sha256",
     )
     descriptors: list[dict[str, Any]] = []
     for artifact in result.artifacts:

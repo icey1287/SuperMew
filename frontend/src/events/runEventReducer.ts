@@ -60,7 +60,6 @@ export interface RunArtifactState {
   mediaType: string;
   uri: string | null;
   sizeBytes: number | null;
-  sha256: string | null;
   toolName: string | null;
   toolCallId: string | null;
   sequence: number;
@@ -197,7 +196,6 @@ function artifactState(event: RuntimeRunEvent, data: UnknownRecord): RunArtifact
     mediaType,
     uri: safeString(data.uri),
     sizeBytes: safeNonNegativeInteger(data.size_bytes),
-    sha256: safeString(data.sha256),
     toolName: safeString(data.tool_name),
     toolCallId: safeString(data.tool_call_id),
     sequence: event.sequence,

@@ -1027,7 +1027,6 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                         "media_type": "application/json",
                         "uri": "/api/artifacts/art_report_1",
                         "size_bytes": 128,
-                        "sha256": "c" * 64,
                         "metadata": {
                             "host_path": "/private/var/run/report.json",
                             "query": "SELECT private_value",
@@ -1075,7 +1074,6 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                     "media_type": "application/json",
                     "uri": "/api/artifacts/art_report_1",
                     "size_bytes": 128,
-                    "sha256": "c" * 64,
                 }
             ],
             trace["artifacts"],

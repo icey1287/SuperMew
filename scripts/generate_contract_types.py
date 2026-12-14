@@ -122,7 +122,6 @@ def _tool_result_contract(
         "media_type",
         "uri",
         "size_bytes",
-        "sha256",
         "metadata",
     }
     if (
@@ -189,7 +188,6 @@ def _tool_result_contract(
         "media_type": {"type", "pattern", "maxLength"},
         "uri": {"type", "pattern", "maxLength"},
         "size_bytes": {"type", "minimum"},
-        "sha256": {"type", "pattern"},
     }
     for field_name, expected_keys in constrained_artifact_shapes.items():
         if set(artifact[field_name]) != expected_keys:
@@ -203,8 +201,6 @@ def _tool_result_contract(
         raise ValueError("toolArtifact uri must be nullable text")
     if set(artifact["size_bytes"]["type"]) != {"integer", "null"}:
         raise ValueError("toolArtifact size_bytes must be a nullable integer")
-    if set(artifact["sha256"]["type"]) != {"string", "null"}:
-        raise ValueError("toolArtifact sha256 must be nullable text")
     if artifact["metadata"] != {
         "type": "object",
         "additionalProperties": True,
@@ -239,7 +235,6 @@ def render_tool_result_python(schema: dict) -> str:
     media_type = artifact["media_type"]
     uri = artifact["uri"]
     size_bytes = artifact["size_bytes"]
-    sha256 = artifact["sha256"]
     error_code = result["error_code"]
     duration_ms = result["duration_ms"]
     template = '''# Generated from contracts/tool_result_v1.json. Do not edit by hand.
@@ -283,7 +278,6 @@ class ToolArtifactV1(BaseModel):
         max_length=__URI_MAX_LENGTH__,
     )
     size_bytes: int | None = Field(default=None, ge=__SIZE_BYTES_MINIMUM__)
-    sha256: str | None = Field(default=None, pattern=__SHA256_PATTERN__)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -323,7 +317,6 @@ class ToolResultV1(BaseModel):
         "__URI_PATTERN__": json.dumps(uri["pattern"]),
         "__URI_MAX_LENGTH__": str(uri["maxLength"]),
         "__SIZE_BYTES_MINIMUM__": str(size_bytes["minimum"]),
-        "__SHA256_PATTERN__": json.dumps(sha256["pattern"]),
         "__SCHEMA_VERSION__": str(schema_version),
         "__ERROR_CODE_PATTERN__": json.dumps(error_code["pattern"]),
         "__ERROR_CODE_MAX_LENGTH__": str(error_code["maxLength"]),
@@ -359,7 +352,6 @@ export interface ToolArtifactV1 {
   media_type: string;
   uri__URI_OPTIONAL__: string | null;
   size_bytes__SIZE_BYTES_OPTIONAL__: number | null;
-  sha256__SHA256_OPTIONAL__: string | null;
   metadata__METADATA_OPTIONAL__: Record<string, JsonValue>;
 }
 
@@ -388,7 +380,6 @@ export type ToolResultV1 = ToolSuccessResultV1 | ToolFailureResultV1;
     replacements = {
         "__URI_OPTIONAL__": "" if "uri" in artifact_required else "?",
         "__SIZE_BYTES_OPTIONAL__": ("" if "size_bytes" in artifact_required else "?"),
-        "__SHA256_OPTIONAL__": "" if "sha256" in artifact_required else "?",
         "__METADATA_OPTIONAL__": "" if "metadata" in artifact_required else "?",
         "__SCHEMA_VERSION__": str(result["schema_version"]["const"]),
     }

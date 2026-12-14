@@ -89,13 +89,6 @@
           ],
           "minimum": 0
         },
-        "sha256": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "pattern": "^[a-f0-9]{64}$"
-        },
         "metadata": {
           "type": "object",
           "additionalProperties": true

@@ -379,7 +379,6 @@ describe('run event reducer', () => {
         media_type: 'application/json',
         uri: '/api/artifacts/art_result_1',
         size_bytes: 512,
-        sha256: 'a'.repeat(64),
         tool_name: 'export_report',
         tool_call_id: 'call_1',
       })
