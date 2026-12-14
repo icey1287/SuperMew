@@ -58,6 +58,12 @@ uv run --locked python -m backend.tools.registry_cli validate
 
 启动器会同时运行 FastAPI 和索引 worker。第一次运行需要加载 [IBM Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的固定版本。查询和文档统一使用 FP32，默认在 CPU 上运行。等[就绪检查](http://127.0.0.1:8000/health/ready)通过，打开[喵喵助手](http://127.0.0.1:8000)，选择管理员并填入邀请码。开发前端可另开终端，在 `frontend` 中运行 `npm run dev`，访问 [Vite](http://127.0.0.1:3000)。
 
+## 文件如何入库和更新
+
+上传面板分别显示已计算向量和已写入 Milvus 的片段数。首批完成后继续采样，随后显示平滑速度和预计剩余的计算时间。核对完成后，文件才可检索。
+
+更新同名文件期间，当前内容仍可查询。更新成功会替换当前内容并清理旧文件和索引。最终失败只清理本次上传，刷新后仍能查看失败原因。已有回答中的引用保留当时的原文。详见[替换流程](docs/adr/0015-document-version-publication.md)和[本机编码与检索对照](docs/adr/0013-async-provider-runtime.md#本机编码与检索对照)。
+
 ## 用一份手册看懂检索
 
 把下列内容以 UTF-8 存成 `星野投影仪.html`。这是一个虚构的产品示例。
