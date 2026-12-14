@@ -5,20 +5,16 @@ import operator
 from itertools import zip_longest
 import re
 import time
-from uuid import uuid4
-from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command, Send, interrupt
+from langgraph.types import Send
 from pydantic import BaseModel, Field
 
-from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import MAX_SUBQUERIES, get_settings
 from backend.providers.system_one import evidence_confidence
 from backend.agent.models import ModelRole, model_registry
 from backend.model_control import ModelCatalogSnapshot
 from backend.runs.request_context import RunRequestContext
-from backend.schemas.rag import HitlResumeState, normalize_rag_sub_trace
+from backend.schemas.rag import normalize_rag_sub_trace
 from backend.rag.utils import (
     RETRIEVAL_TOP_K,
     retrieve_documents,
@@ -30,7 +26,6 @@ from backend.rag.utils import (
 from backend.rag.runtime_context import (
     bind_rag_runtime_context,
     get_rag_runtime_context,
-    assert_checkpoint_tenant,
 )
 from backend.rag.outcomes import outcome_for_status
 from backend.rag.evidence import (
@@ -212,30 +207,6 @@ def _is_hitl_result(result: dict | None) -> bool:
         "clarify",
         "scope_select",
     )
-
-
-def _build_hitl_resume_state(
-    result: dict,
-    *,
-    checkpoint_thread_id: str | None = None,
-    checkpoint_id: str | None = None,
-    interrupt_id: str | None = None,
-) -> dict:
-    trace = result.get("rag_trace") or {}
-    return HitlResumeState(
-        question=result.get("question") or trace.get("query") or "",
-        route=result.get("route") or trace.get("route"),
-        retrieval_status=result.get("retrieval_status")
-        or trace.get("retrieval_status"),
-        rewrite_count=int(result.get("rewrite_count") or 0),
-        complexity=result.get("complexity") or trace.get("complexity"),
-        complexity_reason=result.get("complexity_reason")
-        or trace.get("complexity_reason"),
-        sub_questions=result.get("sub_questions") or trace.get("sub_questions") or [],
-        checkpoint_thread_id=checkpoint_thread_id,
-        checkpoint_id=checkpoint_id,
-        interrupt_id=interrupt_id,
-    ).model_dump(exclude_none=True)
 
 
 def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
@@ -462,14 +433,8 @@ def retrieve_question(state: RAGState, *, after_hitl: bool = False) -> RAGState:
     return {"query": query, "docs": docs, "rag_trace": trace}
 
 
-def _route_after_grade(
-    state: RAGState,
-) -> Literal["rewrite_question", "await_hitl", "end"]:
-    if state.get("route") == "rewrite":
-        return "rewrite_question"
-    if state.get("route") in ("clarify", "scope_select"):
-        return "await_hitl"
-    return "end"
+def _route_after_grade(state: RAGState) -> Literal["rewrite_question", "end"]:
+    return "rewrite_question" if state.get("route") == "rewrite" else "end"
 
 
 def _retrieval_status_for_route(route: str, grade: EvidenceGrade) -> str:
@@ -1183,26 +1148,6 @@ def rag_sub_agent(state: RAGState) -> RAGState:
     }
 
 
-def await_hitl_node(state: RAGState) -> RAGState:
-    """Native LangGraph interrupt; resume continues from this exact node."""
-    answer = interrupt(
-        {
-            "prompt": state.get("hitl_prompt") or "请补充一个关键信息后继续。",
-            "options": state.get("hitl_options") or [],
-            "route": state.get("route"),
-            "retrieval_status": state.get("retrieval_status"),
-            "original_question": state.get("original_question")
-            or state.get("question"),
-        }
-    )
-    return resume_rag_state(state, answer)
-
-
-def checkpointless_hitl_node(_state: RAGState) -> RAGState:
-    """Stop the durable Run graph at HITL without creating graph checkpoints."""
-    return {}
-
-
 def resume_rag_state(state: dict, user_answer: str) -> dict:
     """Resume a durable HITL state without relying on a LangGraph saver."""
     resumed = dict(state)
@@ -1252,7 +1197,7 @@ def resume_rag_state(state: dict, user_answer: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
+def _build_rag_graph():
     graph = StateGraph(RAGState)
 
     # 节点注册
@@ -1263,11 +1208,6 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
     graph.add_node("retrieve_rewritten", retrieve_rewritten)
     graph.add_node("rag_sub_agent", rag_sub_agent)
     graph.add_node("synthesis", synthesis)
-    graph.add_node(
-        "await_hitl",
-        await_hitl_node if interrupt_on_hitl else checkpointless_hitl_node,
-    )
-
     # 入口：复杂度分类
     graph.set_entry_point("classify_complexity")
 
@@ -1284,89 +1224,25 @@ def build_rag_graph(checkpointer=None, *, interrupt_on_hitl: bool = True):
         _route_after_grade,
         {
             "rewrite_question": "rewrite_question",
-            "await_hitl": "await_hitl",
             "end": END,
         },
     )
     graph.add_edge("rewrite_question", "retrieve_rewritten")
     graph.add_edge("retrieve_rewritten", "grade_documents")
-    if interrupt_on_hitl:
-        graph.add_conditional_edges(
-            "await_hitl",
-            _route_after_grade,
-            {
-                "rewrite_question": "rewrite_question",
-                "await_hitl": "await_hitl",
-                "end": END,
-            },
-        )
-    else:
-        graph.add_edge("await_hitl", END)
-
     # 并行子 Agent → 合成
     graph.add_edge("rag_sub_agent", "synthesis")
     graph.add_edge("synthesis", END)
 
-    return graph.compile(checkpointer=checkpointer)
+    return graph.compile()
 
 
-checkpointless_rag_graph = build_rag_graph(interrupt_on_hitl=False)
+_rag_graph = _build_rag_graph()
 
 
-def _invoke_graph(
-    graph,
-    value: dict | Command,
-    ctx: RunRequestContext,
-    checkpoint_thread_id: str | None = None,
-) -> dict:
-    config: RunnableConfig = {
-        "max_concurrency": get_settings().rag.max_concurrent_subqueries
-    }
-    if checkpoint_thread_id:
-        config["configurable"] = {"thread_id": checkpoint_thread_id}
+def run_rag_graph(question: str, ctx: RunRequestContext) -> dict:
+    """图在需要澄清时直接返回，由 CheckpointedRagRunner 保存断点。"""
     with bind_rag_runtime_context(ctx):
-        result = graph.invoke(value, config=config)
-
-    # 正式 Run 由 CheckpointedRagRunner 写入 PostgreSQL。只有本地调用持有内存图。
-    if checkpoint_thread_id:
-        interrupts = result.pop("__interrupt__", None)
-        ctx.set_local_rag_graph(checkpoint_thread_id, graph if interrupts else None)
-        if interrupts:
-            snapshot = graph.get_state(config)
-            result["hitl_resume_state"] = _build_hitl_resume_state(
-                result,
-                checkpoint_thread_id=checkpoint_thread_id,
-                checkpoint_id=snapshot.config["configurable"].get("checkpoint_id"),
-                interrupt_id=interrupts[0].id,
-            )
-    return result
-
-
-def run_rag_graph(
-    question: str, ctx: RunRequestContext, *, local_checkpoints: bool = True
-) -> dict:
-    state = _initial_state(question, ctx)
-    if not local_checkpoints:
-        return _invoke_graph(checkpointless_rag_graph, state, ctx)
-    graph = build_rag_graph(checkpointer=InMemorySaver())
-    return _invoke_graph(graph, state, ctx, f"rag_{uuid4().hex}")
-
-
-def resume_rag_from_hitl(
-    resume_state: dict,
-    user_answer: str,
-    ctx: RunRequestContext,
-) -> dict:
-    checkpoint_thread_id = resume_state.get("checkpoint_thread_id")
-    graph = ctx.local_rag_graph(checkpoint_thread_id)
-    if not graph:
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT,
-            "HITL checkpoint 不存在或已失效",
-            status_code=409,
-            stage="hitl_resume",
+        return _rag_graph.invoke(
+            _initial_state(question, ctx),
+            config={"max_concurrency": get_settings().rag.max_concurrent_subqueries},
         )
-    config = {"configurable": {"thread_id": checkpoint_thread_id}}
-    snapshot = graph.get_state(config)
-    assert_checkpoint_tenant(snapshot.values, ctx)
-    return _invoke_graph(graph, Command(resume=user_answer), ctx, checkpoint_thread_id)

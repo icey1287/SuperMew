@@ -594,7 +594,7 @@ class CheckpointedRagRunner:
     ) -> RagRunOutcome:
         from backend.rag.pipeline import run_rag_graph
 
-        result = run_rag_graph(question, context, local_checkpoints=False)
+        result = run_rag_graph(question, context)
         return self._outcome(
             result=result,
             run_id=run_id,

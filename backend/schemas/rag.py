@@ -3,8 +3,6 @@ from typing import Any, List, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.core.settings import MAX_SUBQUERIES
-
 
 TRACE_CHUNK_FIELDS = (
     "retrieved_chunks",
@@ -152,43 +150,6 @@ class RagSubTrace(RagTraceFields):
 
 class RagTrace(RagTraceFields):
     sub_traces: Optional[List[RagSubTrace]] = None
-
-
-class HitlResumeState(StrictSchema):
-    question: str = Field(min_length=1)
-    route: Literal["clarify", "scope_select"]
-    retrieval_status: Literal["needs_clarification", "needs_scope_selection"]
-    rewrite_count: int = Field(default=0, ge=0)
-    complexity: Optional[Literal["simple", "complex"]] = None
-    complexity_reason: Optional[str] = None
-    sub_questions: List[str] = Field(default_factory=list, max_length=MAX_SUBQUERIES)
-    checkpoint_thread_id: Optional[str] = None
-    checkpoint_id: Optional[str] = None
-    interrupt_id: Optional[str] = None
-
-
-class PendingSkillPin(StrictSchema):
-    name: str = Field(
-        min_length=1,
-        max_length=64,
-        pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$",
-    )
-    version: str = Field(min_length=1, max_length=64)
-    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    source: str = Field(min_length=1, max_length=32)
-
-
-class PendingHitlState(StrictSchema):
-    id: str = Field(min_length=1)
-    original_question: str = Field(min_length=1)
-    prompt: str = Field(min_length=1)
-    options: List[str] = Field(default_factory=list)
-    route: Literal["clarify", "scope_select"]
-    retrieval_status: Literal["needs_clarification", "needs_scope_selection"]
-    answers: List[str] = Field(default_factory=list)
-    resume_state: HitlResumeState
-    skill_pin: Optional[PendingSkillPin] = None
-    created_at: str
 
 
 def _normalize_chunks(value: Any) -> list[dict[str, Any]]:

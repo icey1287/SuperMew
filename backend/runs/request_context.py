@@ -6,10 +6,10 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
 
 from backend.model_control import ModelCatalogSnapshot
-from backend.schemas.rag import HitlResumeState, normalize_rag_trace
+from backend.schemas.rag import normalize_rag_trace
 from backend.web_research.citations import (
     WebSourceLedger,
     WebSourceLedgerCode,
@@ -46,9 +46,6 @@ class RunRequestContext:
     _active: bool = True
     _rag_trace: Optional[dict] = None
     _checkpoint_pause: Optional[dict] = None
-    _local_rag_graphs: dict[str, Any] = field(
-        default_factory=dict, init=False, repr=False
-    )
     _knowledge_tool_slots_used: int = 0
     _provider_deadline_at: Optional[float] = None
     _provider_cancellation_probe: Optional[Callable[[], bool]] = None
@@ -215,19 +212,13 @@ class RunRequestContext:
         except Exception:
             logger.exception("Failed to emit RAG warning")
 
-    def store_rag_trace(
-        self, rag_trace: dict, hitl_resume_state: Optional[dict] = None
-    ) -> None:
+    def store_rag_trace(self, rag_trace: dict) -> None:
         current_trace = normalize_rag_trace(rag_trace)
         if not current_trace:
             return
         with self._lock:
             if self._active:
-                self._rag_trace = {"rag_trace": current_trace}
-                if hitl_resume_state:
-                    self._rag_trace["hitl_resume_state"] = (
-                        HitlResumeState.model_validate(hitl_resume_state).model_dump()
-                    )
+                self._rag_trace = current_trace
 
     def take_rag_trace(self) -> Optional[dict]:
         with self._lock:
@@ -238,18 +229,6 @@ class RunRequestContext:
     def peek_rag_trace(self) -> Optional[dict]:
         with self._lock:
             return self._rag_trace
-
-    def local_rag_graph(self, key: str) -> Any:
-        """同步调用的暂停图只属于本次请求，线上 Run 使用持久化检查点。"""
-        with self._lock:
-            return self._local_rag_graphs.get(key)
-
-    def set_local_rag_graph(self, key: str, graph: Any) -> None:
-        with self._lock:
-            if graph is None:
-                self._local_rag_graphs.pop(key, None)
-            elif self._active:
-                self._local_rag_graphs[key] = graph
 
     def store_checkpoint_pause(self, pause: dict) -> None:
         with self._lock:
@@ -394,7 +373,6 @@ class RunRequestContext:
     def close(self) -> None:
         with self._lock:
             self._active = False
-            self._local_rag_graphs.clear()
             self.output_queue = None
             self.loop = None
             self._web_source_ledger.clear()

@@ -67,7 +67,7 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 - `message.completed` 与 Run terminal Event 只能由持久化事务产生，不能由 SSE producer 单独发布。
 - `RunAgentExecutor` 必须使用数据库 owner、lease 和 fencing token；delta、progress 和 trace 也必须携带 owner/fence，terminal 后拒绝旧 writer。
 - Run 版知识工具必须使用持久化 `CheckpointedRagRunner`；`waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。
-- HITL 通过 `HitlCheckpointRepository` 恢复同一个 Run，直接针对用户补充检索。仅本地内存图使用 LangGraph 的 `Command(resume=...)`。
+- HITL 通过 `HitlCheckpointRepository` 恢复同一个 Run，直接针对用户补充检索。检索图在澄清时返回问题和选项，断点只由 Run 持久化。
 - shutdown、用户取消和 ownership 丢失是三种不同终止原因；部署关闭不得记录成用户取消。
 - 进程启动和周期 dispatcher 必须回收过期 owner，并唤醒持久化的 pending Run 与已接受的 checkpoint resume。
 - Runtime 执行受进程级并发上限约束；配置的 worker 前缀必须附加 host、pid 和 boot UUID，不能作为跨实例身份本身。

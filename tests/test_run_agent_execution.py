@@ -136,7 +136,6 @@ class FakeRuntime:
                 result=AgentRuntimeResult(
                     content="".join(self.factory.chunks),
                     rag_trace=None,
-                    hitl_resume_state=None,
                     runtime_trace=(),
                 ),
             )
@@ -204,13 +203,11 @@ class CheckpointRuntime:
             self.factory.pause_recorded.set()
             if self.factory.release_initial is not None:
                 await self.factory.release_initial.wait()
-            stored = self.request_context.take_rag_trace() or {}
             yield AgentRuntimeEvent(
                 type="completed",
                 result=AgentRuntimeResult(
                     content=str(tool_result),
-                    rag_trace=stored.get("rag_trace"),
-                    hitl_resume_state=None,
+                    rag_trace=self.request_context.take_rag_trace(),
                     runtime_trace=(),
                     checkpoint_pause=self.request_context.take_checkpoint_pause(),
                 ),
@@ -219,13 +216,11 @@ class CheckpointRuntime:
 
         for chunk in ("恢复后的", "答案"):
             yield AgentRuntimeEvent(type="content", content=chunk)
-        stored = self.request_context.take_rag_trace() or {}
         yield AgentRuntimeEvent(
             type="completed",
             result=AgentRuntimeResult(
                 content="恢复后的答案",
-                rag_trace=stored.get("rag_trace"),
-                hitl_resume_state=None,
+                rag_trace=self.request_context.take_rag_trace(),
                 runtime_trace=(),
             ),
         )

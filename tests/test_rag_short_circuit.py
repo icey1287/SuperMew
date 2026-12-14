@@ -9,7 +9,6 @@ from pathlib import Path
 from threading import Barrier, Lock
 from unittest.mock import Mock, patch
 
-from backend.core.errors import AppError, ErrorCode
 from backend.rag import runtime_context
 from backend.runs.request_context import RunRequestContext
 from backend.providers import ProviderCode, ProviderError, ProviderOperation
@@ -59,9 +58,8 @@ def load_pipeline(
     resolve_retrieval_snapshot=None,
 ):
     # Keep LangGraph's contextvars and exception classes stable after patch.dict
-    # restores sys.modules. Otherwise interrupt() can observe a second module copy.
+    # restores sys.modules.
     for dependency_name in (
-        "langgraph.checkpoint.memory",
         "langgraph.config",
         "langgraph.errors",
         "langgraph.graph",
@@ -238,7 +236,7 @@ class RagShortCircuitTests(unittest.TestCase):
 
         self.assertEqual([], calls)
 
-    def test_hitl_resume_rejects_a_context_from_another_tenant(self):
+    def test_hitl_resume_targets_the_original_tenant(self):
         seen_tenants = []
         grade_calls = 0
 
@@ -282,39 +280,13 @@ class RagShortCircuitTests(unittest.TestCase):
             thread_id="thread-a",
             tenant_id="tenant-a",
         )
-        ctx_b = RunRequestContext.for_sync(
-            user_id="u",
-            thread_id="thread-b",
-            tenant_id="tenant-b",
-        )
         try:
             paused = pipeline.run_rag_graph("这个角色是什么属性？", ctx_a)
-            other_request = RunRequestContext.for_sync(
-                user_id="u", thread_id="thread-a", tenant_id="tenant-a"
-            )
-            try:
-                with self.assertRaises(AppError):
-                    pipeline.resume_rag_from_hitl(
-                        paused["hitl_resume_state"], "丹瑾", other_request
-                    )
-            finally:
-                other_request.close()
-            with self.assertRaises(AppError) as raised:
-                pipeline.resume_rag_from_hitl(
-                    paused["hitl_resume_state"],
-                    "丹瑾",
-                    ctx_b,
-                )
-            resumed = pipeline.resume_rag_from_hitl(
-                paused["hitl_resume_state"],
-                "丹瑾",
-                ctx_a,
-            )
+            with pipeline.bind_rag_runtime_context(ctx_a):
+                resumed = pipeline.resume_rag_state(paused, "丹瑾")
         finally:
             ctx_a.close()
-            ctx_b.close()
 
-        self.assertEqual(ErrorCode.RUN_STATE_CONFLICT, raised.exception.code)
         self.assertEqual("answerable", resumed["retrieval_status"])
         self.assertEqual(["tenant-a", "tenant-a"], seen_tenants)
         trace = resumed["rag_trace"]
@@ -642,9 +614,7 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         ctx = self._ctx()
         try:
-            result = pipeline.run_rag_graph(
-                "compare all three", ctx, local_checkpoints=False
-            )
+            result = pipeline.run_rag_graph("compare all three", ctx)
         finally:
             ctx.close()
         self.assertEqual(["A", "B\nC"], calls)
@@ -988,7 +958,7 @@ class RagShortCircuitTests(unittest.TestCase):
                 self.assertEqual(1, calls["retrieve"])
                 self.assertEqual(0, calls["step_back"])
 
-    def test_hitl_result_includes_only_current_resume_state(self):
+    def test_clarification_returns_the_prompt_without_a_second_checkpoint(self):
         def retrieve(query, top_k=5):
             return {
                 "docs": [_doc("丹瑾和丹恒都可能相关", "candidate")],
@@ -1019,29 +989,12 @@ class RagShortCircuitTests(unittest.TestCase):
         finally:
             ctx.close()
 
-        resume_state = result.get("hitl_resume_state")
-        self.assertIsInstance(resume_state, dict)
-        self.assertEqual("这个角色的属性是什么？", resume_state.get("question"))
-        self.assertEqual("clarify", result.get("route"))
-        self.assertEqual("needs_clarification", resume_state.get("retrieval_status"))
-        self.assertEqual(
-            {
-                "question",
-                "route",
-                "retrieval_status",
-                "rewrite_count",
-                "complexity",
-                "complexity_reason",
-                "sub_questions",
-                "checkpoint_thread_id",
-                "checkpoint_id",
-                "interrupt_id",
-            },
-            set(resume_state),
-        )
-        self.assertTrue(resume_state["checkpoint_thread_id"].startswith("rag_"))
-        self.assertTrue(resume_state["checkpoint_id"])
-        self.assertTrue(resume_state["interrupt_id"])
+        self.assertEqual("clarify", result["route"])
+        self.assertEqual("needs_clarification", result["retrieval_status"])
+        self.assertEqual("请补充角色名", result["hitl_prompt"])
+        self.assertEqual(["丹瑾", "丹恒"], result["hitl_options"])
+        self.assertNotIn("hitl_resume_state", result)
+        self.assertIsNone(ctx.take_checkpoint_pause())
 
     def test_explicit_version_question_with_options_uses_scope_select(self):
         def retrieve(query, top_k=5):

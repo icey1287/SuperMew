@@ -66,7 +66,7 @@ def test_tool_and_hitl_prompts_reference_the_same_positions_as_the_desktop():
     docs = [_doc("a", "one"), _doc("b", "long" * 200), _doc("c", "three")]
     trace = {"retrieved_chunks": docs, "route": "answer"}
     stored = []
-    ctx = SimpleNamespace(store_rag_trace=lambda t, _: stored.append(t))
+    ctx = SimpleNamespace(store_rag_trace=stored.append)
     result = {"rag_trace": trace, "docs": docs, "original_question": "why?"}
     with (
         patch(
@@ -123,7 +123,7 @@ def test_grader_evidence_budget_is_independent_from_answer_context():
 def test_knowledge_tool_result_is_bounded_before_entering_agent_history():
     context = SimpleNamespace(
         store_checkpoint_pause=lambda _pause: None,
-        store_rag_trace=lambda _trace, _resume: None,
+        store_rag_trace=lambda _trace: None,
     )
     result = {
         "docs": [_doc(f"doc-{index}.md", str(index) * 900) for index in range(6)],

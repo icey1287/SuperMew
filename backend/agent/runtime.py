@@ -70,7 +70,6 @@ class AgentRuntimeInput:
 class AgentRuntimeResult:
     content: str
     rag_trace: dict[str, object] | None
-    hitl_resume_state: dict[str, object] | None
     runtime_trace: tuple[dict[str, object], ...]
     checkpoint_pause: dict[str, object] | None = None
 
@@ -165,11 +164,9 @@ class AgentRuntime:
                     operation=ProviderOperation.MODEL,
                 )
             self.context.record_trace("agent.completed")
-        stored = self.context.request_context.take_rag_trace() or {}
         return AgentRuntimeResult(
             content=content,
-            rag_trace=stored.get("rag_trace"),
-            hitl_resume_state=stored.get("hitl_resume_state"),
+            rag_trace=self.context.request_context.take_rag_trace(),
             runtime_trace=tuple(self.context.trace_events),
             checkpoint_pause=pause,
         )
@@ -231,8 +228,7 @@ class AgentRuntime:
                     content = str(message.text)
                     if not content:
                         continue
-                    stored = self.context.request_context.peek_rag_trace() or {}
-                    if _is_hitl_trace(stored.get("rag_trace")):
+                    if _is_hitl_trace(self.context.request_context.peek_rag_trace()):
                         continue
                     terminal_buffering = (
                         terminal_buffering or self._requires_terminal_buffering()

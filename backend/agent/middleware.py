@@ -1262,8 +1262,7 @@ class ClarificationHITLMiddleware(AgentMiddleware):
     @staticmethod
     def _observe(runtime):
         context = _runtime_context(runtime)
-        stored = context.request_context.peek_rag_trace() or {}
-        trace = stored.get("rag_trace") or {}
+        trace = context.request_context.peek_rag_trace() or {}
         if trace.get("retrieval_status") in {
             "needs_clarification",
             "needs_scope_selection",

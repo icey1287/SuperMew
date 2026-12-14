@@ -25,8 +25,7 @@ def _render_rag_result(
             }
         )
         ctx.store_checkpoint_pause(checkpoint_pause)
-    hitl_resume_state = rag_result.get("hitl_resume_state")
-    ctx.store_rag_trace(rag_trace, hitl_resume_state)
+    ctx.store_rag_trace(rag_trace)
 
     status = rag_trace.get("retrieval_status")
     route = rag_trace.get("route")

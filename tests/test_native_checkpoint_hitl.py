@@ -6,7 +6,6 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -124,94 +123,6 @@ class NativeCheckpointGraphTests(unittest.TestCase):
         self.assertEqual(
             ErrorCode.RUN_STATE_CONFLICT, missing_checkpoint.exception.code
         )
-
-    def test_new_graph_instance_resumes_without_repeating_completed_nodes(self):
-        pipeline, calls = self._pipeline(clarify_rounds=1)
-        saver = InMemorySaver()
-        config = {"configurable": {"thread_id": "run_native_resume"}}
-        context = RunRequestContext.for_sync(
-            user_id="alice",
-            thread_id="thread-1",
-            tenant_id="tenant-a",
-        )
-        try:
-            graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context):
-                paused = graph.invoke(
-                    pipeline._initial_state(
-                        self.QUESTION,
-                        tenant_id=context.require_tenant_id(),
-                    ),
-                    config=config,
-                )
-            self.assertEqual(1, len(paused.get("__interrupt__", [])))
-
-            rebuilt_graph = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context):
-                resumed = rebuilt_graph.invoke(
-                    pipeline.Command(resume="丹瑾"),
-                    config=config,
-                )
-        finally:
-            context.close()
-
-        self.assertFalse(resumed.get("__interrupt__"))
-        self.assertEqual("answerable", resumed["retrieval_status"])
-        self.assertEqual(1, calls["complexity"])
-        self.assertEqual(2, calls["grade"])
-        self.assertEqual(2, len(calls["retrieve"]))
-        self.assertEqual(self.QUESTION, calls["retrieve"][0])
-        self.assertIn("丹瑾", calls["retrieve"][1])
-
-    def test_multiple_interrupts_resume_from_each_exact_checkpoint(self):
-        pipeline, calls = self._pipeline(clarify_rounds=2)
-        saver = InMemorySaver()
-        config = {"configurable": {"thread_id": "run_multi_hitl"}}
-        context = RunRequestContext.for_sync(
-            user_id="alice",
-            thread_id="thread-1",
-            tenant_id="tenant-a",
-        )
-        try:
-            graph1 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context):
-                first = graph1.invoke(
-                    pipeline._initial_state(
-                        self.QUESTION,
-                        tenant_id=context.require_tenant_id(),
-                    ),
-                    config=config,
-                )
-
-            first_snapshot = graph1.get_state(config)
-            graph2 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context):
-                second = graph2.invoke(
-                    pipeline.Command(resume="角色是丹瑾"),
-                    config=config,
-                )
-
-            second_snapshot = graph2.get_state(config)
-            graph3 = pipeline.build_rag_graph(checkpointer=saver)
-            with pipeline.bind_rag_runtime_context(context):
-                completed = graph3.invoke(
-                    pipeline.Command(resume="查询当前版本"),
-                    config=config,
-                )
-        finally:
-            context.close()
-
-        self.assertEqual(1, len(first.get("__interrupt__", [])))
-        self.assertEqual(1, len(second.get("__interrupt__", [])))
-        self.assertNotEqual(
-            first_snapshot.config["configurable"]["checkpoint_id"],
-            second_snapshot.config["configurable"]["checkpoint_id"],
-        )
-        self.assertFalse(completed.get("__interrupt__"))
-        self.assertEqual(["角色是丹瑾", "查询当前版本"], completed["hitl_answers"])
-        self.assertEqual(1, calls["complexity"])
-        self.assertEqual(3, calls["grade"])
-        self.assertEqual(3, len(calls["retrieve"]))
 
 
 class NativeCheckpointRepositoryTests(unittest.TestCase):
@@ -697,6 +608,12 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.assertEqual("answerable", replayed.result["retrieval_status"])
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
+        self.assertEqual(2, calls["grade"])
+        self.assertEqual(NativeCheckpointGraphTests.QUESTION, calls["retrieve"][0])
+        self.assertIn("丹瑾", calls["retrieve"][1])
+        self.assertEqual(
+            resumed.result["docs"], after_final.result["rag_trace"]["retrieved_chunks"]
+        )
 
     def test_runner_supports_two_cross_process_clarifications_and_replay(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=2)

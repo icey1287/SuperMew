@@ -2,7 +2,7 @@ import unittest
 
 from pydantic import ValidationError
 
-from backend.schemas.rag import HitlResumeState, RagTrace, normalize_rag_trace
+from backend.schemas.rag import RagTrace, normalize_rag_trace
 
 
 class RagTraceSchemaTests(unittest.TestCase):
@@ -32,17 +32,6 @@ class RagTraceSchemaTests(unittest.TestCase):
         self.assertIn("假设性答案", trace["hyde_document"])
         self.assertNotIn("unsupported_field", trace)
         self.assertEqual([{"query": "sub", "route": "answer"}], trace["sub_traces"])
-
-    def test_resume_state_rejects_unknown_fields(self):
-        with self.assertRaises(ValidationError):
-            HitlResumeState.model_validate(
-                {
-                    "question": "问题",
-                    "route": "clarify",
-                    "retrieval_status": "needs_clarification",
-                    "unsupported_field": True,
-                }
-            )
 
     def test_retrieval_target_trace_survives_normalization_without_unknown_data(self):
         trace = normalize_rag_trace(
