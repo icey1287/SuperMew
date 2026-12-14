@@ -106,17 +106,16 @@ class RagSettings(_EnvSettings):
 
 
 class EmbeddingSettings(_EnvSettings):
-    model: str = Field(default="BAAI/bge-m3", validation_alias="EMBEDDING_MODEL")
+    model: str = Field(
+        default="ibm-granite/granite-embedding-97m-multilingual-r2",
+        validation_alias="EMBEDDING_MODEL",
+    )
     revision: str = Field(
-        default="5617a9f61b028005a4858fdac845db406aefb181",
+        default="d0638e6c9b1f30388df3fd3187951b547c422883",
         validation_alias="EMBEDDING_MODEL_REVISION",
     )
     device: str = Field(default="cpu", validation_alias="EMBEDDING_DEVICE")
-    dimension: int = Field(
-        default=1024,
-        ge=1,
-        validation_alias="DENSE_EMBEDDING_DIM",
-    )
+    dimension: int = Field(default=384, ge=1, validation_alias="DENSE_EMBEDDING_DIM")
     timeout_seconds: float = Field(
         default=15.0,
         gt=0,

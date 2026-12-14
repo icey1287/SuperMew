@@ -19,9 +19,9 @@
 
 ## 编码与取消
 
-macOS 上用 CPU 时，加载器通过 Sentence Transformers 的 `model_kwargs` 指定 FP32。BGE-M3 原本就是这个精度。[Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的检查点默认使用 BF16。在一台 Apple M5 上，固定 48 个长短不同的中文片段，每批 4 个，每组交替变换两种精度的先后次序。BF16 编码合计 19.35 秒，FP32 合计 1.93 秒。这个结果只适用于本次 CPU 对照。MPS 和其他平台保留模型的默认精度。
+[Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 输出 384 维向量。API、索引进程和离线检查通过同一份 [EmbeddingSettings](../../backend/core/settings.py) 选择模型、权重版本和设备。Sentence Transformers 加载时指定 FP32。在 Apple M5 上对固定的 48 个中文片段做过对照，每组 4 个，交替两种精度的先后次序。BF16 编码合计 19.35 秒，FP32 合计 1.93 秒。这个对照只代表本机 CPU。
 
-[EmbeddingRuntime](../../backend/providers/embedding.py) 区分问题和文档的编码方式。查询按模型、修订版本、规范化问题、命名空间、租户和索引标识复用向量。同一键的并发请求共用计算，短时间内的多个查询可组成微批。只有成功且维数正确的向量进入 LRU 缓存。
+[EmbeddingRuntime](../../backend/providers/embedding.py) 区分问题和文档的编码方式。每个实例只加载一份权重并独立持有缓存。查询按规范化问题、命名空间、租户和索引标识复用向量。同一键的并发请求共用计算，短时间内的多个查询可组成微批。只有成功且维数正确的向量进入 LRU 缓存。
 
 查询默认最多等待 15 秒，并且受本轮对话剩余时间约束。索引进程按 `EMBEDDING_DOCUMENT_BATCH_SIZE` 分批编码，默认每批 4 个 L3 片段，每批独立使用 `EMBEDDING_DOCUMENT_TIMEOUT_SECONDS`，默认 120 秒。启动时模型预热取两个时限中较长的一个。查询的微批等待窗口不影响文档。
 

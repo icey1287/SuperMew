@@ -7,11 +7,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from backend.core.settings import EmbeddingSettings
 from backend.providers.core import ProviderCode, ProviderError, ProviderPolicy
 from backend.providers.embedding import (
     EmbeddingRuntime,
     EmbeddingScope,
     EmbeddingService,
+    load_embedding_model,
 )
 from backend.providers.loop_bridge import ProviderLoopBridge
 
@@ -57,30 +59,32 @@ class InvalidVectorModel(RecordingModel):
 
 
 class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_macos_cpu_uses_fp32_without_overriding_the_gpu_or_linux(self):
-        for platform, device, kwargs in (
-            ("darwin", "cpu", {"model_kwargs": {"dtype": "float32"}}),
-            ("darwin", "mps", {}),
-            ("linux", "cpu", {}),
-        ):
-            with self.subTest(platform=platform, device=device):
+    async def test_granite_uses_pinned_weights_and_fp32_on_every_device(self):
+        settings = EmbeddingSettings(_env_file=None)
+        self.assertEqual(
+            "ibm-granite/granite-embedding-97m-multilingual-r2", settings.model
+        )
+        self.assertEqual("d0638e6c9b1f30388df3fd3187951b547c422883", settings.revision)
+        self.assertEqual(384, settings.dimension)
+        for device in ("cpu", "mps", "cuda"):
+            with self.subTest(device=device):
                 model = Mock(return_value=RecordingModel())
+                config = settings.model_copy(update={"device": device})
                 runtime = EmbeddingRuntime(
-                    model_name="test-model", model_revision="abc123", device=device
+                    model_factory=lambda: load_embedding_model(config)
                 )
                 self.addAsyncCleanup(runtime.close)
-                with (
-                    patch.object(sys, "platform", platform),
-                    patch.dict(
-                        sys.modules,
-                        sentence_transformers=SimpleNamespace(
-                            SentenceTransformer=model
-                        ),
-                    ),
+                with patch.dict(
+                    sys.modules,
+                    sentence_transformers=SimpleNamespace(SentenceTransformer=model),
                 ):
                     await runtime.embed_documents(["中文文档"])
+                    await runtime.embed_query("中文查询")
                 model.assert_called_once_with(
-                    "test-model", revision="abc123", device=device, **kwargs
+                    settings.model,
+                    revision=settings.revision,
+                    device=device,
+                    model_kwargs={"dtype": "float32"},
                 )
 
     async def test_lazy_query_encoding_normalizes_text_and_keeps_loop_responsive(self):

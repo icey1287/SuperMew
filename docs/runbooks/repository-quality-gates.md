@@ -92,15 +92,11 @@ uv run --no-sync python -m scripts.benchmark_runtime \
 必须在已经预热模型缓存的隔离环境中额外执行真实离线 smoke：
 
 ```bash
-EMBEDDING_MODEL_REVISION=5617a9f61b028005a4858fdac845db406aefb181 \
-  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-  uv run --no-sync python scripts/smoke_embedding.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  uv run --no-sync python -m scripts.smoke_embedding
 ```
 
-该 smoke 强制使用 40 位不可变模型 revision，同时调用 query/document 编码 Interface，校验
-向量维度、有限值与单位范数，并输出 Torch、Transformers 与 Sentence Transformers 版本；
-模型缓存缺失时应直接失败，不能临时放开联网来掩盖发布环境缺包。升级模型时必须先评审并
-同步替换配置与命令中的 commit SHA。
+该命令复用应用的模型配置和加载入口，分别编码查询和文档，校验向量维度、有限值与单位范数，并输出权重版本及依赖版本。默认模型为 Granite 97M FP32，维度为 384。缓存缺失时检查会失败。升级模型时，同步更新 [EmbeddingSettings](../../backend/core/settings.py) 和 [环境变量示例](../../.env.example) 中的权重提交号。
 
 依赖审计需要访问 PyPI 漏洞数据库；CI 会从 `uv.lock` 导出生产依赖，不审计未锁定的
 临时解析结果：

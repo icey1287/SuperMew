@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
-import os
-import sys
 import time
 import unicodedata
 from collections import OrderedDict
@@ -14,6 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
+from backend.core.settings import EmbeddingSettings
 from backend.providers.core import (
     CancellationProbe,
     ProviderCallContext,
@@ -26,6 +25,18 @@ from backend.providers.loop_bridge import ProviderLoopBridge
 
 Vector = list[float]
 ModelFactory = Callable[[], Any]
+
+
+def load_embedding_model(settings: EmbeddingSettings) -> Any:
+    """按进程配置延迟加载，查询和文档共用一份 FP32 权重。"""
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(
+        settings.model,
+        revision=settings.revision,
+        device=settings.device,
+        model_kwargs={"dtype": "float32"},
+    )
 
 
 class EmbeddingMode(StrEnum):
@@ -94,8 +105,6 @@ class EmbeddingProvider(Protocol):
 
 @dataclass(frozen=True)
 class _CacheKey:
-    model_name: str
-    model_revision: str
     namespace: str
     tenant_id: str
     index_id: str
@@ -121,11 +130,8 @@ class EmbeddingRuntime:
     def __init__(
         self,
         *,
-        model_name: str | None = None,
-        model_revision: str | None = None,
-        device: str | None = None,
+        model_factory: ModelFactory,
         provider_name: str = "embedding-model",
-        model_factory: ModelFactory | None = None,
         provider_executor: ProviderExecutor | None = None,
         policy: ProviderPolicy | None = None,
         encoder_concurrency: int = 2,
@@ -171,22 +177,8 @@ class EmbeddingRuntime:
         ):
             raise ValueError("default_timeout_seconds must be positive and finite")
 
-        self.model_name = (
-            model_name or os.getenv("EMBEDDING_MODEL") or "BAAI/bge-m3"
-        ).strip()
-        self.model_revision = (
-            model_revision
-            if model_revision is not None
-            else (os.getenv("EMBEDDING_MODEL_REVISION") or "").strip()
-        )
-        self.device = (device or os.getenv("EMBEDDING_DEVICE") or "cpu").strip()
         self.provider_name = provider_name
-        if not self.model_name:
-            raise ValueError("model_name cannot be empty")
-        if not self.device:
-            raise ValueError("device cannot be empty")
-
-        self._model_factory = model_factory or self._create_default_model
+        self._model_factory = model_factory
         self._provider_executor = provider_executor or ProviderExecutor(
             clock=clock,
             async_sleeper=async_sleeper,
@@ -771,8 +763,6 @@ class EmbeddingRuntime:
         scope: EmbeddingScope,
     ) -> _CacheKey:
         return _CacheKey(
-            model_name=self.model_name,
-            model_revision=self.model_revision,
             namespace=scope.namespace,
             tenant_id=scope.tenant_id,
             index_id=scope.index_id,
@@ -804,17 +794,6 @@ class EmbeddingRuntime:
         if deadline is not None or self._default_timeout_seconds is None:
             return deadline
         return self._clock() + self._default_timeout_seconds
-
-    def _create_default_model(self) -> Any:
-        from sentence_transformers import SentenceTransformer
-
-        kwargs: dict[str, Any] = {"device": self.device}
-        if sys.platform == "darwin" and self.device == "cpu":
-            # macOS CPU 上按检查点默认的 BF16 计算长文本会显著变慢。
-            kwargs["model_kwargs"] = {"dtype": "float32"}
-        if self.model_revision:
-            kwargs["revision"] = self.model_revision
-        return SentenceTransformer(self.model_name, **kwargs)
 
     def _assert_owner_loop(self) -> None:
         if (

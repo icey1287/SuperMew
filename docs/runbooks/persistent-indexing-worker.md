@@ -22,6 +22,14 @@
 
 生产环境分别托管 API 和索引进程，共享上传目录。详见[部署手册](deployment.md)。
 
+## 向量计算与写入
+
+API 和索引进程都使用 [Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的同一份固定版本配置，各自加载 FP32 权重。每条向量 384 维。首次启动需要下载模型。缓存就绪后可做[离线检查](repository-quality-gates.md)。
+
+- `EMBEDDING_DOCUMENT_BATCH_SIZE=4` 控制一次编码的片段数。写入器默认收集 32 个片段再提交 Milvus。编码批次大于 32 时，一批编码对应一次写入。
+- `EMBEDDING_DOCUMENT_TIMEOUT_SECONDS=120` 单独限制每个编码批次。超时后仅对尚未完成的片段缩批。单个片段仍超时才触发任务重试。
+- `EMBEDDING_TIMEOUT_SECONDS=15` 限制查询向量的等待时间。启动预热使用两种时限中较长的一项。
+
 ## 发布顺序
 
 1. 暂停文档上传入口。

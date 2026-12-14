@@ -10,6 +10,7 @@ from backend.providers.embedding import (
     EmbeddingReadiness,
     EmbeddingRuntime,
     EmbeddingService,
+    load_embedding_model,
 )
 from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.rerank import (
@@ -41,9 +42,7 @@ class ProviderRuntime:
         self.bridge = ProviderLoopBridge()
         embedding = self.settings.embedding
         self.embedding_runtime = EmbeddingRuntime(
-            model_name=embedding.model,
-            model_revision=embedding.revision,
-            device=embedding.device,
+            model_factory=lambda: load_embedding_model(embedding),
             provider_name=embedding.model.rsplit("/", 1)[-1] or "embedding-model",
             encoder_concurrency=embedding.max_concurrency,
             executor_workers=embedding.executor_workers,

@@ -58,7 +58,7 @@ uv run --locked python -m backend.tools.registry_cli validate
 ./scripts/start.sh --host 127.0.0.1 --no-reload
 ```
 
-启动器会同时运行 FastAPI 和索引 worker。第一次运行需要加载固定版本的 `BAAI/bge-m3`，默认使用 CPU。等[就绪检查](http://127.0.0.1:8000/health/ready)通过，打开[喵喵助手](http://127.0.0.1:8000)，选择管理员并填入邀请码。开发前端可另开终端，在 `frontend` 中运行 `npm run dev`，访问 [Vite](http://127.0.0.1:3000)。
+启动器会同时运行 FastAPI 和索引 worker。第一次运行需要加载 [IBM Granite 97M](https://huggingface.co/ibm-granite/granite-embedding-97m-multilingual-r2) 的固定版本。查询和文档统一使用 FP32，默认在 CPU 上运行。等[就绪检查](http://127.0.0.1:8000/health/ready)通过，打开[喵喵助手](http://127.0.0.1:8000)，选择管理员并填入邀请码。开发前端可另开终端，在 `frontend` 中运行 `npm run dev`，访问 [Vite](http://127.0.0.1:3000)。
 
 ## 用一份手册看懂检索
 
@@ -99,8 +99,10 @@ uv run --locked python -m backend.tools.registry_cli validate
 
 [索引 worker](backend/workers/indexing.py)读取 PDF、Word、Excel 或 HTML。[分块器](backend/indexing/document_loader.py)在页、章节或工作表内递归切分。默认 L1、L2、L3 大小分别是 2,400、1,600、800 个字符，层内重叠上限依次为 400、200、100。
 
+上传面板分别显示已计算、已写入的片段数。默认每算完 4 个片段更新一次进度，每 32 个片段写入一次 Milvus。首批完成后还需要再采集一批，才显示速度和预计剩余时间。遇到超时，索引进程先缩小编码批次。批次配置与故障排查见[入库手册](docs/runbooks/persistent-indexing-worker.md#向量计算与写入)。
+
 1. **写入与发布。** 文档按页或章节分为三级，HTML 标题与每层首段一起保存。L3 叶子进入 [Milvus](backend/indexing/milvus_client.py)，L1、L2 父块写入 [PostgreSQL](backend/indexing/parent_chunk_store.py)。短章节的 L2 若与所属 L1 完全相同，数据库和缓存各存一份父块正文，两个层级保留各自的 ID。[发布流程](backend/documents/publication.py)核对文件、父块和向量后，在数据库事务中切换可见版本。构建失败时，上一版仍可检索。
-2. **召回与合并。** 先确定当前可见的文档版本。Milvus 同时用 BGE-M3 的 1,024 维向量和原生 BM25 进行检索，RRF 按排名融合两路结果。多个叶子指向同一父段落时，按阈值逐级合并。Redis 批量读取父块，缺失的部分统一从 PostgreSQL 回填。
+2. **召回与合并。** 先确定当前可见的文档版本。Milvus 同时用 Granite 的 384 维向量和原生 BM25 进行检索，RRF 按排名融合两路结果。多个叶子指向同一父段落时，按阈值逐级合并。Redis 批量读取父块，缺失的部分统一从 PostgreSQL 回填。
 3. **判断与回答。** 可选 [Rerank](backend/rag/reranking.py) 给合并后的候选重新排序。重排服务异常时保留召回次序，跳过精排阈值。首轮问题明确且证据充分时，System One 可以提前完成判断。其余情况由 Grader 判断证据。单问题检索最多做一次 Step-back 或 HyDE 改写，并行分支把部分证据交给合并节点。组装上下文时，放不下的长段落会被跳过，其他段落保留桌面端的引用编号。
 
 **三个序号各自表示什么？** `rrf_rank` 是本次查询在单个 Milvus 集合里的名次，合并后的父块沿用得分最高的叶子的名次。`candidate_rank` 是该分支合并后、送去重排前的位置。回答里的 `[n]` 则始终指向最后引用列表的第 n 个段落。多分支轮流贡献候选，同一块只占第一次出现的位置，保留获选分支的整条分数记录。见[候选合并](backend/rag/utils.py)和[引用编号](backend/rag/evidence.py)。
