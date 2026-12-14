@@ -25,7 +25,6 @@ from backend.documents.publication import (
     DocumentPublication,
     DocumentPublicationConfig,
     DocumentRetirementOutcome,
-    PublicationOutcome,
 )
 from backend.documents.retrieval import (
     DocumentRetrievalScope,
@@ -54,7 +53,6 @@ __all__ = [
     "KnowledgeBaseRecord",
     "ManifestEntry",
     "PublicationResult",
-    "PublicationOutcome",
     "RetrievalCatalogSnapshot",
     "RetrievalSnapshot",
     "RetrievalTarget",

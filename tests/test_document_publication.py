@@ -47,7 +47,10 @@ def _chunk(version_id: str, level: int, index: int) -> dict:
     }
 
 
-def _build(*, status: str = IndexJobStatus.PENDING):
+EXECUTION = IndexJobExecution(worker_id="index-worker-a", execution_fence=7)
+
+
+def _build(*, status: str = IndexJobStatus.RUNNING):
     profile = BuildProfile(
         parser_version="parser-v1",
         chunker_version="chunker-v1",
@@ -94,12 +97,9 @@ class FakeCatalog:
         self.current_id = "version-v1"
         self.updates: list[dict] = []
         self.manifests: list[dict] = []
-        self.failed: list[dict] = []
-        self.cleaned: list[dict] = []
         self.lease_assertions: list[dict] = []
         self.publish_calls: list[dict] = []
         self.publish_error: Exception | None = None
-        self.fail_error: Exception | None = None
         self.stale_on_publish_error = False
         self.load_calls: list[dict] = []
 
@@ -139,17 +139,6 @@ class FakeCatalog:
             previous_version=previous,
             published=True,
         )
-
-    def fail(self, **kwargs):
-        if self.fail_error:
-            raise self.fail_error
-        self.failed.append(kwargs)
-        self.build.job.status = IndexJobStatus.FAILED
-        return self.build.job
-
-    def record_cleanup(self, **kwargs):
-        self.cleaned.append(kwargs)
-        return self.build.version
 
 
 class FakeLoader:
@@ -250,7 +239,7 @@ def test_publication_stages_exact_artifacts_then_atomically_publishes(tmp_path):
         writer=writer,
     )
 
-    outcome = publication.run("job-1")
+    outcome = publication.run("job-1", execution=EXECUTION)
 
     assert outcome.published is True
     assert outcome.previous_version.id == "version-v1"
@@ -261,7 +250,6 @@ def test_publication_stages_exact_artifacts_then_atomically_publishes(tmp_path):
     entries = catalog.manifests[0]["entries"]
     assert sum(entry.store_kind == "parent" for entry in entries) == 2
     assert sum(entry.store_kind == "vector" for entry in entries) == 2
-    assert catalog.failed == []
 
 
 def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
@@ -286,7 +274,6 @@ def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
     assert catalog.manifests[0]["execution"] == execution
     assert catalog.publish_calls[0]["execution"] == execution
     assert "cleanup_grace" not in catalog.publish_calls[0]
-    assert catalog.failed == []
 
 
 @pytest.mark.parametrize(
@@ -297,7 +284,7 @@ def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
         (None, None, False, ErrorCode.VECTOR_STORE_UNAVAILABLE),
     ],
 )
-def test_failure_keeps_old_current_and_cleans_unpublished_candidate(
+def test_build_failure_leaves_cleanup_to_the_owning_worker(
     tmp_path,
     loader_error,
     writer_error,
@@ -316,61 +303,30 @@ def test_failure_keeps_old_current_and_cleans_unpublished_candidate(
     )
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1")
+        publication.run("job-1", execution=EXECUTION)
 
     assert caught.value.public_error.code == expected_code.value
     assert catalog.current_id == "version-v1"
-    assert catalog.failed[0]["publication_fence"] == 2
-    assert len(writer.deleted) == 1
-    assert parent.calls[-1] == "delete"
-    assert not (tmp_path / "object.pdf").exists()
-    assert catalog.cleaned == [{"document_version_id": "version-v2"}]
+    assert writer.deleted == []
+    assert (tmp_path / "object.pdf").exists()
 
 
-def test_candidate_cleanup_does_not_mark_complete_when_object_unlink_fails(
-    tmp_path,
-    monkeypatch,
-):
+def test_cleanup_failure_never_commits_a_completed_job(tmp_path, monkeypatch):
     catalog = FakeCatalog()
-    publication = _publication(
-        tmp_path,
-        catalog=catalog,
-        loader=FakeLoader(error=ValueError("parse failed")),
-    )
+    publication = _publication(tmp_path, catalog=catalog)
     monkeypatch.setattr(
         publication,
         "_unlink_version_object",
         lambda _version: (_ for _ in ()).throw(OSError("unlink failed")),
     )
 
-    with pytest.raises(AppError):
-        publication.run("job-1")
-
+    with pytest.raises(AppError) as raised:
+        publication.cleanup_version(
+            document=catalog.build.document, version=catalog.build.version
+        )
+    assert raised.value.stage == "object_store"
+    assert raised.value.retryable
     assert (tmp_path / "object.pdf").exists()
-    assert catalog.cleaned == []
-
-
-def test_failure_state_uncertainty_preserves_source_and_candidate_artifacts(tmp_path):
-    catalog = FakeCatalog()
-    catalog.fail_error = ConnectionError("postgres unavailable")
-    writer = FakeWriter()
-    parent = FakeParentStore()
-    publication = _publication(
-        tmp_path,
-        catalog=catalog,
-        loader=FakeLoader(error=ValueError("parse failed")),
-        writer=writer,
-        parent=parent,
-    )
-
-    with pytest.raises(AppError) as caught:
-        publication.run("job-1")
-
-    assert caught.value.public_error.retryable is True
-    assert (tmp_path / "object.pdf").exists()
-    assert writer.deleted == []
-    assert parent.calls == []
-    assert catalog.cleaned == []
 
 
 def test_publish_cas_failure_never_exposes_candidate(tmp_path):
@@ -385,11 +341,11 @@ def test_publish_cas_failure_never_exposes_candidate(tmp_path):
     publication = _publication(tmp_path, catalog=catalog, writer=writer)
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1")
+        publication.run("job-1", execution=EXECUTION)
 
     assert caught.value.public_error.code == ErrorCode.CONFLICT.value
     assert catalog.current_id == "version-v1"
-    assert len(writer.deleted) == 1
+    assert writer.deleted == []
 
 
 def test_transient_publish_failure_preserves_exact_verified_candidate(tmp_path):
@@ -399,13 +355,12 @@ def test_transient_publish_failure_preserves_exact_verified_candidate(tmp_path):
     publication = _publication(tmp_path, catalog=catalog, writer=writer)
 
     with pytest.raises(AppError) as caught:
-        publication.run("job-1")
+        publication.run("job-1", execution=EXECUTION)
 
     assert caught.value.public_error.retryable is True
     assert catalog.current_id == "version-v1"
     assert catalog.build.job.status == IndexJobStatus.STAGED
     assert writer.deleted == []
-    assert catalog.failed == []
 
 
 def test_worker_reconciliation_uses_the_claimed_document_tenant(tmp_path):
@@ -443,7 +398,7 @@ def test_staged_job_resume_only_publishes_without_rebuilding(tmp_path):
         writer=writer,
     )
 
-    outcome = publication.run("job-1")
+    outcome = publication.run("job-1", execution=EXECUTION)
 
     assert outcome.published is True
     assert catalog.current_id == "version-v2"
@@ -457,7 +412,7 @@ def test_running_job_resume_never_moves_durable_progress_backwards(tmp_path):
     catalog = FakeCatalog(build)
     publication = _publication(tmp_path, catalog=catalog)
 
-    publication.run("job-1")
+    publication.run("job-1", execution=EXECUTION)
 
     durable_progress = [update["progress"] for update in catalog.updates]
     assert durable_progress == sorted(durable_progress)
@@ -470,7 +425,7 @@ def test_retry_after_verify_never_caps_vector_progress_below_high_water(tmp_path
     catalog = FakeCatalog(build)
     publication = _publication(tmp_path, catalog=catalog)
 
-    publication.run("job-1")
+    publication.run("job-1", execution=EXECUTION)
 
     vector_progress = [
         update["progress"]
@@ -481,22 +436,20 @@ def test_retry_after_verify_never_caps_vector_progress_below_high_water(tmp_path
     assert min(vector_progress) >= 85
 
 
-def test_completed_job_short_circuits_without_touching_candidate_storage(tmp_path):
-    catalog = FakeCatalog(_build(status=IndexJobStatus.COMPLETED))
+def test_rejected_claim_cannot_touch_the_source_or_artifacts(tmp_path):
+    class ExpiredCatalog(FakeCatalog):
+        def assert_index_lease(self, **kwargs):
+            raise AppError(ErrorCode.CONFLICT, "lease lost", status_code=409)
+
+    catalog = ExpiredCatalog()
     parent = FakeParentStore()
     writer = FakeWriter()
-    publication = _publication(
-        tmp_path,
-        catalog=catalog,
-        parent=parent,
-        writer=writer,
-    )
+    publication = _publication(tmp_path, catalog=catalog, parent=parent, writer=writer)
 
-    outcome = publication.run("job-1")
-
-    assert outcome.reused_current is True
-    assert parent.calls == []
-    assert writer.write_calls == 0
+    with pytest.raises(AppError, match="lease lost"):
+        publication.run("job-1", execution=EXECUTION)
+    assert parent.calls == [] and writer.write_calls == 0 and writer.deleted == []
+    assert (tmp_path / "object.pdf").exists()
 
 
 def test_publication_uses_the_exact_configured_collection(monkeypatch):
@@ -537,7 +490,7 @@ def test_vector_steps_report_encoded_and_confirmed_counts_separately(
     publication = _publication(
         tmp_path, catalog=catalog, loader=loader, writer=ProgressWriter()
     )
-    publication.run("job-1")
+    publication.run("job-1", execution=EXECUTION)
     steps = [
         update["step_state_patch"]
         for update in catalog.updates
@@ -810,5 +763,4 @@ def test_cleanup_uses_exact_document_version_scope(tmp_path):
     assert deleted == 0
     assert writer.deleted[0].document_version_id == "version-v1"
     assert parent.calls == ["delete"]
-    assert catalog.cleaned == [{"document_version_id": "version-v1"}]
     assert not (tmp_path / "object.pdf").exists()

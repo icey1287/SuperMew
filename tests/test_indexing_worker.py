@@ -914,7 +914,7 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
         ] * 2
 
 
-def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):
+def test_other_worker_cannot_finalize_the_active_cleanup(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
     catalog_env.catalog.fail(
         job_id=reservation.job.id,
@@ -927,8 +927,9 @@ def test_unfenced_cleanup_finalize_cannot_override_active_worker(catalog_env):
     )
 
     with pytest.raises(AppError) as conflict:
-        catalog_env.catalog.record_cleanup(
-            document_version_id=reservation.version.id,
+        catalog_env.catalog.complete_cleanup_job(
+            job_id=claimed.job.id,
+            execution=CleanupJobExecution("other-worker", claimed.job.execution_fence),
         )
 
     assert conflict.value.code == ErrorCode.CONFLICT
@@ -1370,7 +1371,7 @@ def test_worker_finalizes_successful_cleanup_without_inline_catalog_finalize():
     cleanup_call = publication.cleanup_calls[0]
     assert cleanup_call["document"] == SimpleNamespace(id="document-1")
     assert cleanup_call["version"] == SimpleNamespace(id="version-1")
-    assert cleanup_call["finalize"] is False
+    assert "finalize" not in cleanup_call
     assert callable(cleanup_call["step_callback"])
     assert catalog.cleanup_completions == [
         {

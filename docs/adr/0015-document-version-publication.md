@@ -15,7 +15,7 @@
 建立三个相邻 Module：
 
 1. `DocumentCatalog` 负责 Document 身份、候选 Document Version、持久 Index Job、manifest、fencing、原子发布、逻辑删除和物理清理 ledger。PostgreSQL 的 `documents.current_version_id` 是可检索版本的唯一真相源。
-2. `DocumentPublication` 的 Interface 只有 `submit()` 与 `run()`。`submit()` 保存 durable reservation；`run()` 完成版本化解析、ParentChunk staging、Milvus staging、精确核验和 Catalog publish。
+2. `DocumentPublication.submit()` 保存待处理文件并提交任务。只有持有执行权的索引进程才能运行 `run()`。核验完毕的任务恢复时直接发布。物理清理由同一进程单独领取，确认清理结果时再次检查任务归属。
 3. `DocumentRetrievalScope` 把 current pointer 投影为只读 target。每个 target 固定 collection 与服务端生成的安全 filter；RAG caller 不能选择候选版本或拼接版本表达式。
 
 所有 chunk、ParentChunk 与 Evidence 都必须携带完整的 Tenant、Knowledge Base、Document、Document Version、section、index 与 content hash 身份。缺少 Document Version identity 的数据不进入检索、父级展开或 RAG Trace。

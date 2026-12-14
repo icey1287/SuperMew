@@ -267,7 +267,6 @@ class IndexingWorker:
             self.publication.cleanup_version(
                 document=build.document,
                 version=build.version,
-                finalize=False,
                 step_callback=lambda step: self.catalog.update_cleanup_job(
                     job_id=build.job.id,
                     execution=execution,

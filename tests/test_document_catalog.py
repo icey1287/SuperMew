@@ -19,6 +19,7 @@ from backend.db.models import (
 )
 from backend.documents.catalog import (
     BuildProfile,
+    CleanupJobExecution,
     CleanupJobStatus,
     DocumentCatalog,
     DocumentVersionStatus,
@@ -72,6 +73,15 @@ class DocumentCatalogTests(unittest.TestCase):
             processing_profile=profile or BuildProfile(embedding_model="embed-v1"),
             vector_collection="documents_v2",
         )
+
+    def claim_cleanup(self, version_id):
+        build = self.catalog.claim_cleanup_job(worker_id="cleaner", lease_seconds=30)
+        self.assertIsNotNone(build)
+        self.assertEqual(version_id, build.version.id)
+        return {
+            "job_id": build.job.id,
+            "execution": CleanupJobExecution("cleaner", build.job.execution_fence),
+        }
 
     def stage(self, reservation):
         vector_hash = digest(f"{reservation.version.id}:vector")
@@ -218,21 +228,20 @@ class DocumentCatalogTests(unittest.TestCase):
             self.assertEqual(DocumentVersionStatus.FAILED, failed.status)
             self.assertIsNotNone(failed.cleanup_after)
 
-        cleanup_failed = self.catalog.record_cleanup(
-            document_version_id=candidate.version.id,
-            error_code="VECTOR_DELETE_FAILED",
+        first_claim = self.claim_cleanup(candidate.version.id)
+        failed_cleanup = self.catalog.schedule_cleanup_retry(
+            **first_claim, error_code="VECTOR_DELETE_FAILED", retry_delay_seconds=0
         )
-        self.assertEqual("EMBEDDING_UNAVAILABLE", cleanup_failed.error_code)
-        self.assertEqual("VECTOR_DELETE_FAILED", cleanup_failed.cleanup_error_code)
-        cleaned = self.catalog.record_cleanup(document_version_id=candidate.version.id)
-        self.assertEqual("EMBEDDING_UNAVAILABLE", cleaned.error_code)
-        self.assertIsNotNone(cleaned.index_cleaned_at)
-        late_error = self.catalog.record_cleanup(
-            document_version_id=candidate.version.id,
-            error_code="LATE_CACHE_DELETE_FAILURE",
-        )
-        self.assertIsNotNone(late_error.index_cleaned_at)
-        self.assertIsNone(late_error.cleanup_error_code)
+        self.assertEqual("VECTOR_DELETE_FAILED", failed_cleanup.error_code)
+        self.catalog.complete_cleanup_job(**self.claim_cleanup(candidate.version.id))
+        job = self.catalog.get_job(job_id=candidate.job.id, tenant_id="tenant-a")
+        self.assertEqual("EMBEDDING_UNAVAILABLE", job.error_code)
+        with self.assertRaises(AppError):
+            self.catalog.schedule_cleanup_retry(
+                **first_claim,
+                error_code="LATE_CACHE_DELETE_FAILURE",
+                retry_delay_seconds=0,
+            )
 
     def test_publish_uses_fence_and_marks_previous_version_for_cleanup(self):
         first = self.reserve("version-one")
@@ -492,14 +501,17 @@ class DocumentCatalogTests(unittest.TestCase):
         self.publish(replacement)
         new_fingerprint = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
 
-        self.catalog.record_cleanup(
-            document_version_id=stale_cleanup_version.id,
+        self.catalog.schedule_cleanup_retry(
+            **self.claim_cleanup(stale_cleanup_version.id),
             error_code="VECTOR_DELETE_FAILED",
+            retry_delay_seconds=0,
         )
         with self.Session() as db:
             self.assertEqual(4, db.query(IndexManifest).count())
 
-        self.catalog.record_cleanup(document_version_id=stale_cleanup_version.id)
+        self.catalog.complete_cleanup_job(
+            **self.claim_cleanup(stale_cleanup_version.id)
+        )
         self.assertEqual(
             new_fingerprint,
             self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
@@ -590,7 +602,9 @@ class DocumentCatalogTests(unittest.TestCase):
             published_a,
             self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
         )
-        self.catalog.record_cleanup(document_version_id=failed_candidate.version.id)
+        self.catalog.complete_cleanup_job(
+            **self.claim_cleanup(failed_candidate.version.id)
+        )
         snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
         self.assertEqual(published_a, snapshot.index_id)
         with self.Session() as db:

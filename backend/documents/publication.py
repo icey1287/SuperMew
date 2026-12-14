@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import math
 import os
 from collections.abc import Callable
@@ -8,7 +7,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
-from threading import Lock
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -26,15 +24,14 @@ from backend.documents.catalog import (
     ManifestEntry,
     PublicationResult,
     UploadReservation,
+    VersionBuild,
 )
 from backend.indexing.document_loader import DocumentArtifactMetadata, DocumentLoader
 from backend.indexing.milvus_client import MilvusSettings
-from backend.indexing.milvus_writer import IndexVersionScope, MilvusWriter
+from backend.indexing.milvus_writer import MilvusWriter
 from backend.indexing.parent_chunk_store import ParentChunkStore
 from backend.security.uploads import StoredUpload
 
-
-logger = logging.getLogger(__name__)
 
 UPLOAD_STEPS: tuple[tuple[str, str], ...] = (
     ("upload", "文档上传"),
@@ -56,13 +53,6 @@ _STEP_GLOBAL_PROGRESS = {
     "verify": 95,
     "publish": 100,
 }
-_TERMINAL_JOB_STATUSES = {
-    IndexJobStatus.COMPLETED,
-    IndexJobStatus.FAILED,
-    IndexJobStatus.CANCELLED,
-    IndexJobStatus.DEAD_LETTER,
-}
-ProgressCallback = Callable[[str, int, str], None]
 
 
 @dataclass(slots=True)
@@ -165,18 +155,6 @@ class DocumentPublicationConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class PublicationOutcome:
-    job_id: str
-    document: DocumentRecord
-    version: DocumentVersionRecord
-    previous_version: DocumentVersionRecord | None
-    parent_chunk_count: int
-    vector_chunk_count: int
-    published: bool
-    reused_current: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class DocumentRetirementOutcome:
     document_id: str
     canonical_name: str
@@ -185,22 +163,6 @@ class DocumentRetirementOutcome:
     cleanup_error_code: str | None = None
     cleanup_step: str | None = None
     retirement_job_id: str | None = None
-
-
-class _PreserveCandidateArtifacts(AppError):
-    """Durable outcome is uncertain; candidate stores and source must stay intact."""
-
-
-def _safe_error_code(exc: BaseException, *, stage: str) -> str:
-    public_error = getattr(exc, "public_error", None)
-    code = getattr(public_error, "code", None)
-    if code:
-        return str(code)
-    if stage == "parse":
-        return ErrorCode.DOCUMENT_PARSE_FAILED.value
-    if stage in {"vector_store", "verify"}:
-        return ErrorCode.VECTOR_STORE_UNAVAILABLE.value
-    return ErrorCode.STORAGE_UNAVAILABLE.value
 
 
 def _source_path(upload_dir: Path, object_key: str) -> Path:
@@ -223,7 +185,7 @@ def _source_path(upload_dir: Path, object_key: str) -> Path:
 
 
 class DocumentPublication:
-    """隐藏跨 Catalog、ParentChunk 与 Milvus 的两阶段发布 Implementation。"""
+    """构建并核验临时索引，发布和清理结果由持有任务的 worker 提交。"""
 
     def __init__(
         self,
@@ -239,8 +201,6 @@ class DocumentPublication:
         self.parent_store = parent_store or ParentChunkStore()
         self.writer = writer or MilvusWriter()
         self.config = config or DocumentPublicationConfig.from_runtime()
-        self._job_locks_guard = Lock()
-        self._job_locks: dict[str, Lock] = {}
 
     def submit(self, stored_upload: StoredUpload, owner_id: int) -> UploadReservation:
         try:
@@ -277,53 +237,6 @@ class DocumentPublication:
                 path.unlink(missing_ok=True)
 
     @staticmethod
-    def _notify(
-        callback: ProgressCallback | None,
-        step: str,
-        percent: int,
-        message: str,
-    ) -> None:
-        if callback is None:
-            return
-        try:
-            callback(step, percent, message)
-        except Exception:
-            logger.warning(
-                "document publication progress callback failed", extra={"step": step}
-            )
-
-    def _step(
-        self,
-        *,
-        job_id: str,
-        publication_fence: int,
-        step: str,
-        global_progress: int,
-        step_percent: int,
-        message: str,
-        callback: ProgressCallback | None,
-        vectors: _VectorProgress | None = None,
-        execution: IndexJobExecution | None = None,
-    ) -> None:
-        patch = {
-            "message": message,
-            "active_step": step,
-            "active_step_percent": step_percent,
-        }
-        if vectors is not None:
-            patch.update(vectors.snapshot())
-        self.catalog.update_job(
-            job_id=job_id,
-            publication_fence=publication_fence,
-            status=IndexJobStatus.RUNNING,
-            current_step=step,
-            progress=global_progress,
-            step_state_patch=patch,
-            execution=execution,
-        )
-        self._notify(callback, step, step_percent, message)
-
-    @staticmethod
     def _manifest(documents: list[dict], store_kind: str) -> list[ManifestEntry]:
         return [
             ManifestEntry(
@@ -336,16 +249,8 @@ class DocumentPublication:
             for document in documents
         ]
 
-    def _guard_execution(
-        self,
-        job_id: str,
-        execution: IndexJobExecution | None,
-    ) -> None:
-        if execution is not None:
-            self.catalog.assert_index_lease(job_id=job_id, execution=execution)
-
     @staticmethod
-    def _recorded_build_profile(build) -> BuildProfile:
+    def _assert_recorded_profile(build: VersionBuild) -> None:
         recorded = BuildProfile(
             parser_version=build.version.parser_version,
             chunker_version=build.version.chunker_version,
@@ -363,9 +268,8 @@ class DocumentPublication:
                 },
                 stage="build_profile_integrity",
             )
-        return recorded
 
-    def _assert_worker_build_profile(self, build) -> None:
+    def _assert_worker_build_profile(self, build: VersionBuild) -> None:
         configured = self.config.build_profile
         if configured.fingerprint != build.version.build_fingerprint:
             raise AppError(
@@ -380,65 +284,49 @@ class DocumentPublication:
                 stage="worker_capability",
             )
 
-    def run(
-        self,
-        reservation_or_job_id: UploadReservation | str,
-        progress: ProgressCallback | None = None,
-        *,
-        execution: IndexJobExecution | None = None,
-    ) -> PublicationOutcome:
-        job_id = (
-            reservation_or_job_id.job.id
-            if isinstance(reservation_or_job_id, UploadReservation)
-            else str(reservation_or_job_id)
-        )
-        with self._job_locks_guard:
-            job_lock = self._job_locks.setdefault(job_id, Lock())
-        with job_lock:
-            return self._run_once(job_id, progress, execution)
+    def run(self, job_id: str, *, execution: IndexJobExecution) -> PublicationResult:
+        build = self.catalog.assert_index_lease(job_id=job_id, execution=execution)
+        self._assert_recorded_profile(build)
+        # 已核验的任务崩溃后只需提交发布事务。
+        if build.job.status != IndexJobStatus.STAGED:
+            self._assert_worker_build_profile(build)
+            self._stage(build, execution)
+        return self._publish_with_reconciliation(build, execution)
 
-    def _run_once(
-        self,
-        job_id: str,
-        progress: ProgressCallback | None,
-        execution: IndexJobExecution | None,
-    ) -> PublicationOutcome:
-        build = (
-            self.catalog.assert_index_lease(job_id=job_id, execution=execution)
-            if execution is not None
-            else self.catalog.load_build(
-                job_id=job_id,
-                tenant_id=self.config.tenant_id,
-            )
-        )
-        if build.job.status == IndexJobStatus.COMPLETED:
-            return PublicationOutcome(
-                job_id=job_id,
-                document=build.document,
-                version=build.version,
-                previous_version=None,
-                parent_chunk_count=build.version.parent_chunk_count,
-                vector_chunk_count=build.version.chunk_count,
-                published=False,
-                reused_current=True,
-            )
-        if build.job.status in {
-            IndexJobStatus.FAILED,
-            IndexJobStatus.CANCELLED,
-            IndexJobStatus.DEAD_LETTER,
-        }:
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "索引任务已失效，不能继续构建",
-                status_code=409,
-            )
-        self._recorded_build_profile(build)
-        if build.job.status == IndexJobStatus.STAGED:
-            return self._publish_staged(build, progress, execution)
-
-        self._assert_worker_build_profile(build)
-
+    def _stage(self, build: VersionBuild, execution: IndexJobExecution) -> None:
+        job_id = build.job.id
         fence = build.job.publication_fence
+
+        def check_owner() -> None:
+            self.catalog.assert_index_lease(job_id=job_id, execution=execution)
+
+        def report(
+            step: str,
+            percent: int,
+            message: str,
+            *,
+            progress: int | None = None,
+            vectors: _VectorProgress | None = None,
+        ) -> None:
+            patch = {
+                "message": message,
+                "active_step": step,
+                "active_step_percent": percent,
+            }
+            if vectors is not None:
+                patch.update(vectors.snapshot())
+            self.catalog.update_job(
+                job_id=job_id,
+                publication_fence=fence,
+                execution=execution,
+                status=IndexJobStatus.RUNNING,
+                current_step=step,
+                progress=max(
+                    build.job.progress, progress or _STEP_GLOBAL_PROGRESS[step]
+                ),
+                step_state_patch=patch,
+            )
+
         scope = self.writer.build_version_scope(
             tenant_id=build.document.tenant_id,
             knowledge_base_id=build.document.knowledge_base_id,
@@ -448,35 +336,11 @@ class DocumentPublication:
             collection_name=build.version.vector_collection,
         )
         stage = "reserve"
-        published = False
-        progress_floor = max(int(build.job.progress or 0), 0)
-        parent_documents: list[dict] = []
-        leaf_documents: list[dict] = []
         try:
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step="reserve",
-                global_progress=max(progress_floor, _STEP_GLOBAL_PROGRESS["reserve"]),
-                step_percent=100,
-                message="文件已准备就绪",
-                vectors=_VectorProgress(0),
-                callback=progress,
-                execution=execution,
-            )
-
+            report(stage, 100, "文件已准备就绪", vectors=_VectorProgress(0))
             stage = "parse"
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, 12),
-                step_percent=5,
-                message="正在解析并生成版本隔离的三级分块",
-                callback=progress,
-                execution=execution,
-            )
-            self._guard_execution(job_id, execution)
+            report(stage, 5, "正在解析文件并生成三级分块", progress=12)
+            check_owner()
             source_path = _source_path(
                 self.config.upload_dir,
                 build.version.source_object_key,
@@ -501,7 +365,7 @@ class DocumentPublication:
                     "文档处理失败",
                     status_code=422,
                 ) from exc
-            self._guard_execution(job_id, execution)
+            check_owner()
             parent_documents = [
                 document
                 for document in documents
@@ -519,36 +383,16 @@ class DocumentPublication:
                     status_code=422,
                 )
             vectors = _VectorProgress(len(leaf_documents))
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, _STEP_GLOBAL_PROGRESS[stage]),
-                step_percent=100,
-                message=(
-                    f"版本化分块完成：父级 {len(parent_documents)}，"
-                    f"叶子 {len(leaf_documents)}"
-                ),
-                callback=progress,
+            report(
+                stage,
+                100,
+                f"分块完成，父块 {len(parent_documents)} 个，叶子 {len(leaf_documents)} 个",
                 vectors=vectors,
-                execution=execution,
             )
-
             stage = "parent_store"
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, 32),
-                step_percent=10,
-                message="正在写入隔离的候选父级分块",
-                callback=progress,
-                execution=execution,
-            )
-            # A crashed attempt may have left a strict subset/superset behind. The
-            # candidate is unpublished, so replacing this exact version scope makes
-            # the next attempt idempotent without touching the current version.
-            self._guard_execution(job_id, execution)
+            report(stage, 10, "正在写入父块", progress=32)
+            # 重试只覆盖当前任务可能写到一半的临时数据。
+            check_owner()
             self.parent_store.delete_by_version(
                 tenant_id=scope.tenant_id,
                 knowledge_base_id=scope.knowledge_base_id,
@@ -556,9 +400,9 @@ class DocumentPublication:
                 document_version_id=scope.document_version_id,
                 index_version=scope.index_version,
             )
-            self._guard_execution(job_id, execution)
+            check_owner()
             parent_count = self.parent_store.upsert_documents(parent_documents)
-            self._guard_execution(job_id, execution)
+            check_owner()
             if parent_count != len(parent_documents):
                 raise RuntimeError("parent chunk write count mismatch")
             parent_verification = self.parent_store.verify_version(
@@ -571,19 +415,10 @@ class DocumentPublication:
                     str(document["chunk_id"]) for document in parent_documents
                 ],
             )
-            self._guard_execution(job_id, execution)
+            check_owner()
             if not parent_verification.exact:
                 raise RuntimeError("parent chunk exact verification failed")
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, _STEP_GLOBAL_PROGRESS[stage]),
-                step_percent=100,
-                message=f"候选父级分块精确核验通过：{parent_count} 条",
-                callback=progress,
-                execution=execution,
-            )
+            report(stage, 100, f"已核对 {parent_count} 个父块")
 
             stage = "vector_store"
 
@@ -594,49 +429,28 @@ class DocumentPublication:
                 encoded: int, written: int, retry_size: int | None = None
             ) -> None:
                 message = vectors.update(encoded, written, retry_size)
-                self._step(
-                    job_id=job_id,
-                    publication_fence=fence,
-                    step="vector_store",
-                    global_progress=max(
-                        progress_floor, start + span * vectors.percent // 100
-                    ),
-                    step_percent=vectors.percent,
-                    message=message,
-                    callback=progress,
+                report(
+                    stage,
+                    vectors.percent,
+                    message,
+                    progress=start + span * vectors.percent // 100,
                     vectors=vectors,
-                    execution=execution,
                 )
 
             on_vector_progress(0, 0)
-            self._guard_execution(job_id, execution)
+            check_owner()
             receipt = self.writer.write_versioned_documents(
                 leaf_documents,
                 collection_name=scope.collection_name,
                 progress_callback=on_vector_progress,
-                ownership_guard=(
-                    (lambda: self._guard_execution(job_id, execution))
-                    if execution is not None
-                    else None
-                ),
+                ownership_guard=check_owner,
             )
-            self._guard_execution(job_id, execution)
-
+            check_owner()
             stage = "verify"
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, 85),
-                step_percent=25,
-                message="正在核验 Parent、Milvus 与 manifest 的精确身份",
-                callback=progress,
-                vectors=vectors,
-                execution=execution,
-            )
-            self._guard_execution(job_id, execution)
+            report(stage, 25, "正在核对分块与向量清单", progress=85, vectors=vectors)
+            check_owner()
             vector_verification = self.writer.verify_receipt(receipt)
-            self._guard_execution(job_id, execution)
+            check_owner()
             if not vector_verification.exact:
                 raise RuntimeError("Milvus exact verification failed")
             manifest = [
@@ -651,95 +465,26 @@ class DocumentPublication:
                 parent_chunk_count=len(parent_documents),
                 execution=execution,
             )
-            self._notify(progress, stage, 100, "跨存储索引一致性核验通过")
-
-            stage = "publish"
-            self._notify(progress, stage, 20, "正在原子切换 PostgreSQL current_version")
-            result = self._publish_with_reconciliation(build, execution)
-            published = True
-            self._notify(progress, stage, 100, "新版本已原子发布，旧版本进入延迟清理")
-            return PublicationOutcome(
-                job_id=job_id,
-                document=result.document,
-                version=result.version,
-                previous_version=result.previous_version,
-                parent_chunk_count=len(parent_documents),
-                vector_chunk_count=len(leaf_documents),
-                published=result.published,
-            )
+        except AppError:
+            raise
         except Exception as exc:
-            if isinstance(exc, _PreserveCandidateArtifacts):
-                raise
-            if stage == "verify" and self._staged_candidate_is_durable(
-                job_id,
-                build.version.id,
-                build.document.tenant_id,
-            ):
-                raise _PreserveCandidateArtifacts(
-                    ErrorCode.STORAGE_UNAVAILABLE,
-                    "候选 manifest 已持久化，版本已保留以便安全发布",
-                    status_code=503,
-                    retryable=True,
-                    stage="verify",
-                ) from exc
-            if execution is not None:
-                if isinstance(exc, AppError):
-                    raise
-                raise AppError(
-                    _safe_error_code(exc, stage=stage),
-                    "文档候选版本本次构建失败，worker 将按策略处理",
-                    status_code=503,
-                    retryable=stage not in {"parse", "publish"},
-                    stage=stage,
-                ) from exc
-            if not published:
-                self._record_failure_before_cleanup(
-                    build=build,
-                    stage=stage,
-                    error=exc,
-                )
-                cleaned = self._cleanup_candidate(scope, build.version)
-                if cleaned:
-                    with suppress(Exception):
-                        self.catalog.record_cleanup(
-                            document_version_id=scope.document_version_id
-                        )
-            if isinstance(exc, AppError):
-                raise
+            code = (
+                ErrorCode.VECTOR_STORE_UNAVAILABLE
+                if stage in {"vector_store", "verify"}
+                else ErrorCode.STORAGE_UNAVAILABLE
+            )
             raise AppError(
-                _safe_error_code(exc, stage=stage),
-                "文档候选版本构建失败，旧版本仍保持可用",
+                code,
+                f"{_STEP_LABELS[stage]}失败",
                 status_code=503,
-                retryable=stage not in {"parse", "publish"},
+                retryable=True,
                 stage=stage,
             ) from exc
 
-    def _staged_candidate_is_durable(
-        self,
-        job_id: str,
-        version_id: str,
-        tenant_id: str,
-    ) -> bool:
-        try:
-            refreshed = self.catalog.load_build(
-                job_id=job_id,
-                tenant_id=tenant_id,
-            )
-        except Exception:
-            # Unknown commit state is resolved by preserving the unpublished
-            # candidate. A later retry can safely rebuild or publish it.
-            return True
-        pending = refreshed.document.pending_version
-        return bool(
-            refreshed.job.status == IndexJobStatus.STAGED
-            and pending is not None
-            and pending.id == version_id
-        )
-
     def _publish_with_reconciliation(
         self,
-        build,
-        execution: IndexJobExecution | None,
+        build: VersionBuild,
+        execution: IndexJobExecution,
     ) -> PublicationResult:
         try:
             return self.catalog.publish(
@@ -755,7 +500,7 @@ class DocumentPublication:
                     tenant_id=build.document.tenant_id,
                 )
             except Exception as refresh_exc:
-                raise _PreserveCandidateArtifacts(
+                raise AppError(
                     ErrorCode.STORAGE_UNAVAILABLE,
                     "发布结果暂时无法确认，候选版本已保留以便安全重试",
                     status_code=503,
@@ -785,7 +530,7 @@ class DocumentPublication:
                 and pending is not None
                 and pending.id == refreshed.version.id
             ):
-                raise _PreserveCandidateArtifacts(
+                raise AppError(
                     ErrorCode.STORAGE_UNAVAILABLE,
                     "候选版本已完成核验，原子发布将在后续重试",
                     status_code=503,
@@ -794,166 +539,11 @@ class DocumentPublication:
                 ) from exc
             raise
 
-    def _publish_staged(
-        self,
-        build,
-        progress: ProgressCallback | None,
-        execution: IndexJobExecution | None,
-    ) -> PublicationOutcome:
-        scope = self.writer.build_version_scope(
-            tenant_id=build.document.tenant_id,
-            knowledge_base_id=build.document.knowledge_base_id,
-            document_id=build.document.id,
-            document_version_id=build.version.id,
-            index_version=build.version.index_version,
-            collection_name=build.version.vector_collection,
-        )
-        try:
-            self._notify(
-                progress,
-                "publish",
-                20,
-                "已恢复 exact-verified 候选，正在原子发布",
-            )
-            self._guard_execution(build.job.id, execution)
-            result = self._publish_with_reconciliation(build, execution)
-            self._notify(progress, "publish", 100, "候选版本恢复后已原子发布")
-            return PublicationOutcome(
-                job_id=build.job.id,
-                document=result.document,
-                version=result.version,
-                previous_version=result.previous_version,
-                parent_chunk_count=result.version.parent_chunk_count,
-                vector_chunk_count=result.version.chunk_count,
-                published=result.published,
-            )
-        except Exception as exc:
-            if isinstance(exc, _PreserveCandidateArtifacts):
-                raise
-            if execution is not None:
-                if isinstance(exc, AppError):
-                    raise
-                raise AppError(
-                    ErrorCode.STORAGE_UNAVAILABLE,
-                    "候选版本恢复发布失败，worker 将按策略重试",
-                    status_code=503,
-                    retryable=True,
-                    stage="publish",
-                ) from exc
-            self._record_failure_before_cleanup(
-                build=build,
-                stage="publish",
-                error=exc,
-            )
-            cleaned = self._cleanup_candidate(scope, build.version)
-            if cleaned:
-                with suppress(Exception):
-                    self.catalog.record_cleanup(
-                        document_version_id=scope.document_version_id
-                    )
-            if isinstance(exc, AppError):
-                raise
-            raise AppError(
-                ErrorCode.STORAGE_UNAVAILABLE,
-                "候选版本恢复发布失败，旧版本仍保持可用",
-                status_code=503,
-                stage="publish",
-            ) from exc
-
-    def _record_failure_before_cleanup(
-        self,
-        *,
-        build,
-        stage: str,
-        error: Exception,
-    ) -> None:
-        try:
-            self.catalog.fail(
-                job_id=build.job.id,
-                publication_fence=build.job.publication_fence,
-                error_code=_safe_error_code(error, stage=stage),
-                error_detail_redacted=f"stage={stage}",
-            )
-            return
-        except Exception as transition_error:
-            if self._candidate_is_terminal_and_unreferenced(
-                build.job.id,
-                build.version.id,
-                build.document.tenant_id,
-            ):
-                return
-            raise _PreserveCandidateArtifacts(
-                ErrorCode.STORAGE_UNAVAILABLE,
-                "候选失败状态暂时无法确认，构建产物已保留以便安全恢复",
-                status_code=503,
-                retryable=True,
-                stage=stage,
-            ) from transition_error
-
-    def _candidate_is_terminal_and_unreferenced(
-        self,
-        job_id: str,
-        version_id: str,
-        tenant_id: str,
-    ) -> bool:
-        try:
-            refreshed = self.catalog.load_build(
-                job_id=job_id,
-                tenant_id=tenant_id,
-            )
-        except Exception:
-            return False
-        current = refreshed.document.current_version
-        pending = refreshed.document.pending_version
-        return bool(
-            refreshed.version.id == version_id
-            and refreshed.job.status
-            in {
-                IndexJobStatus.FAILED,
-                IndexJobStatus.CANCELLED,
-                IndexJobStatus.DEAD_LETTER,
-            }
-            and refreshed.version.status
-            in {
-                "failed",
-                "superseded",
-            }
-            and (current is None or current.id != version_id)
-            and (pending is None or pending.id != version_id)
-        )
-
-    def _cleanup_candidate(
-        self,
-        scope: IndexVersionScope,
-        version: DocumentVersionRecord,
-    ) -> bool:
-        cleaned = True
-        try:
-            self.writer.delete_by_version(scope)
-        except Exception:
-            cleaned = False
-        try:
-            self.parent_store.delete_by_version(
-                tenant_id=scope.tenant_id,
-                knowledge_base_id=scope.knowledge_base_id,
-                document_id=scope.document_id,
-                document_version_id=scope.document_version_id,
-                index_version=scope.index_version,
-            )
-        except Exception:
-            cleaned = False
-        try:
-            self._unlink_version_object(version)
-        except Exception:
-            cleaned = False
-        return cleaned
-
     def cleanup_version(
         self,
         *,
         document: DocumentRecord,
         version: DocumentVersionRecord,
-        finalize: bool = True,
         step_callback: Callable[[str], None] | None = None,
     ) -> int:
         deleted_vectors = 0
@@ -1011,17 +601,6 @@ class DocumentPublication:
                 retryable=True,
                 stage="object_store",
             ) from exc
-        if finalize:
-            try:
-                self.catalog.record_cleanup(document_version_id=version.id)
-            except Exception as exc:
-                raise AppError(
-                    ErrorCode.STORAGE_UNAVAILABLE,
-                    "文档清理结果暂时无法持久化",
-                    status_code=503,
-                    retryable=True,
-                    stage="finalize",
-                ) from exc
         return deleted_vectors
 
     @staticmethod
@@ -1259,7 +838,6 @@ __all__ = [
     "DocumentPublication",
     "DocumentPublicationConfig",
     "DocumentRetirementOutcome",
-    "PublicationOutcome",
     "UPLOAD_STEPS",
     "index_job_view",
 ]
