@@ -20,7 +20,6 @@ from backend.documents.catalog import (
     IndexJobExecution,
     IndexJobRecord,
     IndexJobStatus,
-    ManifestEntry,
     PublicationResult,
     RetirementResult,
     UploadReservation,
@@ -191,18 +190,6 @@ class DocumentPublication:
             with suppress(OSError):
                 path.unlink(missing_ok=True)
 
-    @staticmethod
-    def _manifest(documents: list[dict], store_kind: str) -> list[ManifestEntry]:
-        return [
-            ManifestEntry(
-                chunk_id=str(document["chunk_id"]),
-                store_kind=store_kind,
-                section_id=str(document.get("section_id", "")),
-                chunk_level=int(document.get("chunk_level", 0) or 0),
-            )
-            for document in documents
-        ]
-
     def run(
         self, build: VersionBuild, *, execution: IndexJobExecution
     ) -> PublicationResult:
@@ -361,14 +348,9 @@ class DocumentPublication:
             vector_verification = self.writer.verify_receipt(receipt)
             if not vector_verification.exact:
                 raise RuntimeError("Milvus exact verification failed")
-            manifest = [
-                *self._manifest(parent_documents, "parent"),
-                *self._manifest(leaf_documents, "vector"),
-            ]
-            self.catalog.record_manifest(
+            self.catalog.mark_staged(
                 job_id=job_id,
                 publication_fence=fence,
-                entries=manifest,
                 vector_chunk_count=len(leaf_documents),
                 parent_chunk_count=len(parent_documents),
                 execution=execution,

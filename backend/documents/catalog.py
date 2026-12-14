@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -22,7 +22,6 @@ from backend.db.models import (
     DocumentRetirementJob,
     DocumentVersion,
     IndexJob,
-    IndexManifest,
     KnowledgeBase,
     WorkerHeartbeat,
     utcnow,
@@ -76,14 +75,6 @@ class WorkerStatus(StrEnum):
     RUNNING = "running"
     DRAINING = "draining"
     STOPPED = "stopped"
-
-
-@dataclass(frozen=True)
-class ManifestEntry:
-    chunk_id: str
-    store_kind: str = "vector"
-    section_id: str = ""
-    chunk_level: int = 0
 
 
 @dataclass(frozen=True)
@@ -394,20 +385,13 @@ class DocumentCatalog:
     @staticmethod
     def _assert_index_execution(
         job: IndexJob,
-        execution: IndexJobExecution | None,
+        execution: IndexJobExecution,
         *,
         now: datetime,
     ) -> None:
-        if execution is None:
-            if job.owner_worker_id is None:
-                return
-            raise AppError(
-                ErrorCode.CONFLICT,
-                "索引任务已由 worker 领取，写入必须携带 execution fence",
-                status_code=409,
-            )
         if (
-            job.owner_worker_id != execution.worker_id
+            execution is None
+            or job.owner_worker_id != execution.worker_id
             or job.execution_fence != execution.execution_fence
             or job.lease_expires_at is None
             or _utc_naive(job.lease_expires_at) <= now
@@ -901,125 +885,31 @@ class DocumentCatalog:
             max_attempts=cleanup_attempts,
         )
 
-    @staticmethod
-    def _manifest_entry(value: ManifestEntry | Mapping) -> ManifestEntry:
-        entry = (
-            value if isinstance(value, ManifestEntry) else ManifestEntry(**dict(value))
-        )
-        chunk_id = _required_text(entry.chunk_id, "chunk_id", 512)
-        store_kind = _required_text(entry.store_kind, "store_kind", 32)
-        if store_kind not in {"vector", "parent"}:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "store_kind 仅支持 vector 或 parent",
-                status_code=400,
-            )
-        section_id = str(entry.section_id or "").strip()[:256]
-        if entry.chunk_level < 0:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "chunk_level 不能为负数",
-                status_code=400,
-            )
-        return ManifestEntry(
-            chunk_id=chunk_id,
-            store_kind=store_kind,
-            section_id=section_id,
-            chunk_level=int(entry.chunk_level),
-        )
-
-    def record_manifest(
+    def mark_staged(
         self,
         *,
         job_id: str,
         publication_fence: int,
-        entries: Iterable[ManifestEntry | Mapping],
-        vector_chunk_count: int | None = None,
-        parent_chunk_count: int | None = None,
-        execution: IndexJobExecution | None = None,
-    ) -> VersionBuild:
-        normalized: dict[tuple[str, str], ManifestEntry] = {}
-        for value in entries:
-            entry = self._manifest_entry(value)
-            key = (entry.store_kind, entry.chunk_id)
-            if key in normalized:
-                raise AppError(
-                    ErrorCode.INVALID_REQUEST,
-                    "manifest 中存在重复的 (store_kind, chunk_id)",
-                    status_code=400,
-                )
-            normalized[key] = entry
-        inferred_vectors = sum(
-            1 for entry in normalized.values() if entry.store_kind == "vector"
-        )
-        inferred_parents = sum(
-            1 for entry in normalized.values() if entry.store_kind == "parent"
-        )
-        vector_count = (
-            inferred_vectors if vector_chunk_count is None else vector_chunk_count
-        )
-        parent_count = (
-            inferred_parents if parent_chunk_count is None else parent_chunk_count
-        )
-        if vector_count < 1 or parent_count < 0:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "已验证的向量 chunk 数必须大于 0",
-                status_code=400,
+        vector_chunk_count: int,
+        parent_chunk_count: int,
+        execution: IndexJobExecution,
+    ) -> None:
+        """两处存储均已核对实际分块，接手任务时可从发布步骤继续。"""
+        if vector_chunk_count < 1 or parent_chunk_count < 0:
+            raise AppError(ErrorCode.INVALID_REQUEST, "分块数量无效", status_code=400)
+        with self._session_factory() as db, db.begin():
+            job, version, _, now = self._lock_owned_job(
+                db, job_id, execution, publication_fence=publication_fence
             )
-        if vector_count != inferred_vectors or parent_count != inferred_parents:
-            raise AppError(
-                ErrorCode.INVALID_REQUEST,
-                "显式 chunk count 必须与 exact manifest 完全一致",
-                status_code=400,
-            )
-        db = self._session_factory()
-        try:
-            with db.begin():
-                job, version, document = self._job_graph(
-                    db, job_id=job_id, tenant_id=None, lock=True
-                )
-                now = _database_now(db)
-                self._assert_index_execution(job, execution, now=now)
-                self._assert_candidate(
-                    document,
-                    job,
-                    version,
-                    publication_fence=publication_fence,
-                )
-                db.query(IndexManifest).filter(
-                    IndexManifest.document_version_id == version.id
-                ).delete(synchronize_session=False)
-                db.add_all(
-                    [
-                        IndexManifest(
-                            document_version_id=version.id,
-                            chunk_id=entry.chunk_id,
-                            store_kind=entry.store_kind,
-                            section_id=entry.section_id,
-                            chunk_level=entry.chunk_level,
-                            indexed_at=now,
-                        )
-                        for entry in normalized.values()
-                    ]
-                )
-                version.status = DocumentVersionStatus.STAGED
-                version.chunk_count = int(vector_count)
-                version.parent_chunk_count = int(parent_count)
-                version.updated_at = now
-                job.status = IndexJobStatus.STAGED
-                job.current_step = "publish"
-                job.progress = 95
-                job.step_state_json = {**job.step_state_json, "active_step_percent": 0}
-                job.updated_at = now
-                db.flush()
-                return VersionBuild(
-                    job=self._job_record(job, document=document),
-                    document=self._document_record(document),
-                    version=self._version_record(version),
-                )
-        finally:
-            db.close()
+            version.status = DocumentVersionStatus.STAGED
+            version.chunk_count = vector_chunk_count
+            version.parent_chunk_count = parent_chunk_count
+            version.updated_at = now
+            job.status = IndexJobStatus.STAGED
+            job.current_step = "publish"
+            job.progress = 95
+            job.step_state_json = {**job.step_state_json, "active_step_percent": 0}
+            job.updated_at = now
 
     @staticmethod
     def _assert_candidate(
@@ -1064,7 +954,7 @@ class DocumentCatalog:
         job_id: str,
         publication_fence: int,
         expected_current_version_id: str | None,
-        execution: IndexJobExecution | None = None,
+        execution: IndexJobExecution,
     ) -> PublicationResult:
         db = self._session_factory()
         try:
@@ -1096,36 +986,13 @@ class DocumentCatalog:
                         "预期 current_version 与任务预留不一致",
                         status_code=409,
                     )
-                if version.status != DocumentVersionStatus.STAGED:
-                    raise AppError(
-                        ErrorCode.CONFLICT,
-                        "候选版本尚未完成索引验证",
-                        status_code=409,
-                    )
-                vector_manifest_count = (
-                    db.query(IndexManifest)
-                    .filter(
-                        IndexManifest.document_version_id == version.id,
-                        IndexManifest.store_kind == "vector",
-                    )
-                    .count()
-                )
-                parent_manifest_count = (
-                    db.query(IndexManifest)
-                    .filter(
-                        IndexManifest.document_version_id == version.id,
-                        IndexManifest.store_kind == "parent",
-                    )
-                    .count()
-                )
                 if (
-                    vector_manifest_count < 1
-                    or vector_manifest_count != version.chunk_count
-                    or parent_manifest_count != version.parent_chunk_count
+                    version.status != DocumentVersionStatus.STAGED
+                    or job.status != IndexJobStatus.STAGED
                 ):
                     raise AppError(
                         ErrorCode.CONFLICT,
-                        "候选版本 exact manifest 计数不一致",
+                        "候选版本尚未完成索引验证",
                         status_code=409,
                     )
                 current_predicate = (
@@ -1250,7 +1117,7 @@ class DocumentCatalog:
         publication_fence: int,
         error_code: str,
         error_detail_redacted: str | None = None,
-        execution: IndexJobExecution | None = None,
+        execution: IndexJobExecution,
     ) -> IndexJobRecord:
         code = _required_text(error_code, "error_code", 64)
         detail = str(error_detail_redacted or "")[:2000] or None
@@ -2189,10 +2056,6 @@ class DocumentCatalog:
                 IndexJob.document_version_id == version.id,
                 IndexJob.publication_fence == document.publication_fence,
             ).update({IndexJob.document_version_id: None}, synchronize_session=False)
-        # 清单可能有数万行，批量删除，避免 ORM 逐个载入；其余关联任务随构建一起删除。
-        db.query(IndexManifest).filter(
-            IndexManifest.document_version_id == version.id
-        ).delete(synchronize_session=False)
         db.delete(version)
 
     def complete_cleanup_job(

@@ -85,7 +85,7 @@ class FakeCatalog:
         self.current_id = "version-v1"
         self.writing = False
         self.updates: list[dict] = []
-        self.manifests: list[dict] = []
+        self.stages: list[dict] = []
         self.lease_assertions: list[dict] = []
         self.publish_calls: list[dict] = []
         self.publish_error: Exception | None = None
@@ -111,8 +111,8 @@ class FakeCatalog:
         self.build.job.status = IndexJobStatus.RUNNING
         return self.build.job
 
-    def record_manifest(self, **kwargs):
-        self.manifests.append(kwargs)
+    def mark_staged(self, **kwargs):
+        self.stages.append(kwargs)
         self.build.job.status = IndexJobStatus.STAGED
         return self.build
 
@@ -238,10 +238,20 @@ def test_publication_stages_exact_artifacts_then_atomically_publishes(tmp_path):
     assert catalog.current_id == "version-v2"
     assert parent.calls[:3] == ["delete", "upsert", "verify"]
     assert writer.write_calls == 1
-    assert len(catalog.manifests) == 1
-    entries = catalog.manifests[0]["entries"]
-    assert sum(entry.store_kind == "parent" for entry in entries) == 2
-    assert sum(entry.store_kind == "vector" for entry in entries) == 2
+    assert len(catalog.stages) == 1
+    assert catalog.stages[0]["parent_chunk_count"] == 2
+    assert catalog.stages[0]["vector_chunk_count"] == 2
+
+
+def test_parent_mismatch_never_stages_or_publishes(tmp_path):
+    catalog = FakeCatalog()
+    publication = _publication(
+        tmp_path, catalog=catalog, parent=FakeParentStore(exact=False)
+    )
+    with pytest.raises(AppError):
+        publication.run(catalog.build, execution=EXECUTION)
+    assert not catalog.stages
+    assert not catalog.publish_calls
 
 
 def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
@@ -263,7 +273,7 @@ def test_worker_execution_fence_is_applied_to_every_durable_publication_write(
     )
     assert catalog.updates
     assert all(update["execution"] == execution for update in catalog.updates)
-    assert catalog.manifests[0]["execution"] == execution
+    assert catalog.stages[0]["execution"] == execution
     assert catalog.publish_calls[0]["execution"] == execution
     assert "cleanup_grace" not in catalog.publish_calls[0]
 
@@ -298,6 +308,8 @@ def test_build_failure_leaves_cleanup_to_the_owning_worker(
         publication.run(catalog.build, execution=EXECUTION)
 
     assert caught.value.public_error.code == expected_code.value
+    assert not catalog.stages
+    assert not catalog.publish_calls
     assert catalog.current_id == "version-v1"
     assert writer.deleted == []
     assert (tmp_path / "object.pdf").exists()

@@ -16,7 +16,6 @@ from backend.db.models import (
     DocumentCleanupJob,
     DocumentVersion,
     IndexJob,
-    IndexManifest,
     KnowledgeBase,
     User,
 )
@@ -27,7 +26,6 @@ from backend.documents.catalog import (
     DocumentVersionStatus,
     IndexJobExecution,
     IndexJobStatus,
-    ManifestEntry,
 )
 
 
@@ -86,30 +84,17 @@ class DocumentCatalogTests(unittest.TestCase):
             "execution": CleanupJobExecution("cleaner", build.job.execution_fence),
         }
 
-    def stage(self, reservation, execution=None):
-        return self.catalog.record_manifest(
+    def stage(self, reservation, execution):
+        self.catalog.mark_staged(
             job_id=reservation.job.id,
             publication_fence=reservation.publication_fence,
             execution=execution,
-            entries=[
-                ManifestEntry(
-                    chunk_id=f"{reservation.version.id}:chunk:0",
-                    store_kind="vector",
-                    section_id="section-1",
-                    chunk_level=1,
-                ),
-                ManifestEntry(
-                    chunk_id=f"{reservation.version.id}:parent:0",
-                    store_kind="parent",
-                    section_id="section-1",
-                    chunk_level=0,
-                ),
-            ],
             vector_chunk_count=1,
             parent_chunk_count=1,
         )
 
     def publish(self, reservation, execution=None):
+        execution = execution or self.claim(reservation)
         self.stage(reservation, execution)
         return self.catalog.publish(
             execution=execution,
@@ -189,6 +174,7 @@ class DocumentCatalogTests(unittest.TestCase):
     def test_failed_version_retry_gets_new_identity_and_refreshes_source_object(self):
         failed = self.reserve("version-one")
         self.catalog.fail(
+            execution=self.claim(failed),
             job_id=failed.job.id,
             publication_fence=failed.publication_fence,
             error_code="DOCUMENT_PARSE_FAILED",
@@ -229,6 +215,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertEqual(first.version.id, while_building.current_version.id)
 
         self.catalog.fail(
+            execution=self.claim(candidate),
             job_id=candidate.job.id,
             publication_fence=candidate.publication_fence,
             error_code="EMBEDDING_UNAVAILABLE",
@@ -278,7 +265,8 @@ class DocumentCatalogTests(unittest.TestCase):
         first = self.reserve("version-one")
         self.publish(first)
         second = self.reserve("version-two")
-        result = self.publish(second)
+        execution = self.claim(second)
+        result = self.publish(second, execution)
 
         self.assertTrue(result.published)
         self.assertEqual(second.version.id, result.document.current_version.id)
@@ -295,6 +283,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertEqual([job], self.catalog.list_jobs(tenant_id="tenant-a"))
 
         repeated = self.catalog.publish(
+            execution=execution,
             job_id=second.job.id,
             publication_fence=second.publication_fence,
             expected_current_version_id=second.expected_current_version_id,
@@ -305,11 +294,13 @@ class DocumentCatalogTests(unittest.TestCase):
         current = self.reserve("version-one")
         self.publish(current)
         stale = self.reserve("version-two")
-        self.stage(stale)
+        execution = self.claim(stale)
+        self.stage(stale, execution)
         latest = self.reserve("version-three")
 
         with self.assertRaises(AppError) as raised:
             self.catalog.publish(
+                execution=execution,
                 job_id=stale.job.id,
                 publication_fence=stale.publication_fence,
                 expected_current_version_id=stale.expected_current_version_id,
@@ -324,10 +315,12 @@ class DocumentCatalogTests(unittest.TestCase):
 
     def test_stale_failure_cannot_rewrite_cancelled_job_terminal_state(self):
         stale = self.reserve("version-one")
+        execution = self.claim(stale)
         latest = self.reserve("version-two")
 
         with self.assertRaises(AppError) as raised:
             self.catalog.fail(
+                execution=execution,
                 job_id=stale.job.id,
                 publication_fence=stale.publication_fence,
                 error_code="VECTOR_STORE_UNAVAILABLE",
@@ -342,26 +335,19 @@ class DocumentCatalogTests(unittest.TestCase):
             self.assertEqual(DocumentVersionStatus.SUPERSEDED, stale_version.status)
             self.assertEqual(latest.version.id, document.pending_version_id)
 
-    def test_manifest_is_exact_and_rejects_duplicate_or_mismatched_counts(self):
+    def test_only_verified_builds_can_be_published(self):
         reservation = self.reserve("version-one")
-        duplicate = ManifestEntry(
-            chunk_id="duplicate",
-            store_kind="vector",
+        execution = self.claim(reservation)
+        args = dict(
+            job_id=reservation.job.id,
+            publication_fence=reservation.publication_fence,
+            execution=execution,
         )
         with self.assertRaises(AppError):
-            self.catalog.record_manifest(
-                job_id=reservation.job.id,
-                publication_fence=reservation.publication_fence,
-                entries=[duplicate, duplicate],
-            )
+            self.catalog.mark_staged(**args, vector_chunk_count=0, parent_chunk_count=1)
         with self.assertRaises(AppError):
-            self.catalog.record_manifest(
-                job_id=reservation.job.id,
-                publication_fence=reservation.publication_fence,
-                entries=[duplicate],
-                vector_chunk_count=2,
-                parent_chunk_count=0,
-            )
+            self.catalog.publish(**args, expected_current_version_id=None)
+        self.assertFalse(self.catalog.published_versions(tenant_id="tenant-a"))
 
     def test_lease_and_progress_each_read_the_current_job_once(self):
         reservation = self.reserve("version-one")
@@ -426,17 +412,19 @@ class DocumentCatalogTests(unittest.TestCase):
         current = self.reserve("version-one")
         self.publish(current)
         cancelled = self.reserve("version-two")
+        old_execution = self.claim(cancelled)
         dead_letter = self.reserve("version-three", max_attempts=1)
         visible = self.catalog.list_documents(tenant_id="tenant-a")[0]
         self.assertEqual(current.version.id, visible.current_version.id)
         self.assertEqual(dead_letter.version.id, visible.pending_version.id)
         with self.assertRaises(AppError):
-            self.stage(cancelled)
+            self.stage(cancelled, old_execution)
 
         self.catalog.complete_cleanup_job(**self.claim_cleanup(cancelled.version.id))
+        execution = self.claim(dead_letter)
         self.catalog.schedule_index_retry(
             job_id=dead_letter.job.id,
-            execution=self.claim(dead_letter),
+            execution=execution,
             retry_delay_seconds=1,
             error_code="EMBEDDING_TIMEOUT",
         )
@@ -455,6 +443,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertIsNone(visible.pending_version)
         with self.assertRaises(AppError):
             self.catalog.publish(
+                execution=execution,
                 job_id=dead_letter.job.id,
                 publication_fence=dead_letter.publication_fence,
                 expected_current_version_id=dead_letter.expected_current_version_id,
@@ -575,7 +564,7 @@ class DocumentCatalogTests(unittest.TestCase):
             retry_delay_seconds=0,
         )
         with self.Session() as db:
-            self.assertEqual(4, db.query(IndexManifest).count())
+            self.assertEqual(2, db.query(DocumentVersion).count())
 
         self.catalog.complete_cleanup_job(**self.claim_cleanup(stale_cleanup_id))
         self.assertEqual(
@@ -593,10 +582,7 @@ class DocumentCatalogTests(unittest.TestCase):
             self.assertIsNone(old)
             self.assertIsNone(db.get(IndexJob, first.job.id))
             self.assertEqual(DocumentVersionStatus.READY, new.status)
-            self.assertEqual(
-                [new.id, new.id],
-                [entry.document_version_id for entry in db.query(IndexManifest)],
-            )
+            self.assertEqual((1, 1), (new.chunk_count, new.parent_chunk_count))
 
     def test_retirement_counts_only_confirmed_deletions_without_historical_versions(
         self,
@@ -629,7 +615,7 @@ class DocumentCatalogTests(unittest.TestCase):
                     ids, {job.document_version_id for job in operation.cleanup_jobs}
                 )
         with self.Session() as db:
-            for table in (DocumentVersion, IndexJob, DocumentCleanupJob, IndexManifest):
+            for table in (DocumentVersion, IndexJob, DocumentCleanupJob):
                 self.assertEqual(0, db.query(table).count(), table.__tablename__)
 
     def test_document_list_loads_both_versions_without_job_or_catalog_queries(self):
@@ -681,11 +667,11 @@ class DocumentCatalogTests(unittest.TestCase):
     def test_retrieval_reads_only_published_versions_in_one_statement(self):
         current = self.reserve("manual", name="first.pdf")
         self.publish(current)
-        self.reserve("pending", name="first.pdf")
         another = self.reserve("guide", name="second.pdf", collection="archive")
         self.publish(another)
         retired = self.reserve("old", name="third.pdf")
         self.publish(retired)
+        self.reserve("pending", name="first.pdf")
         self.catalog.retire(
             tenant_id="tenant-a",
             knowledge_base_id=self.knowledge_base.id,
@@ -709,7 +695,6 @@ class DocumentCatalogTests(unittest.TestCase):
         self.catalog.check_readiness(tenant_id="tenant-a")
         self.assertEqual(2, len(queries))
         for query in queries:
-            self.assertNotIn("index_manifests", query)
             self.assertNotIn("index_jobs", query)
             self.assertNotIn("for share", query)
         self.assertFalse(self.catalog.published_versions(tenant_id="tenant-b"))

@@ -111,7 +111,7 @@ uv run --locked python -m backend.tools.registry_cli validate
 
 **三个序号各自表示什么？** `rrf_rank` 是本次查询在单个 Milvus 集合里的名次，合并后的父块沿用得分最高的叶子的名次。`candidate_rank` 是该分支合并后、送去重排前的位置。回答里的 `[n]` 则始终指向最后引用列表的第 n 个段落。多分支轮流贡献候选，同一块只占第一次出现的位置，保留获选分支的整条分数记录。见[候选合并](backend/rag/utils.py)和[引用编号](backend/rag/evidence.py)。
 
-有些状态需要独立保存。用于检索的新版本可以替换旧索引，但旧消息需要保留当时的原文。投递失败的事件需要重试，已经完成的对话无需再写一份完整回答。为什么索引、校验清单、清理和退役分开管理，以及怎样减少重复存储，见[数据库表与实测数据](docs/adr/0027-storage-and-replay.md)。
+有些状态需要独立保存。用于检索的新版本可以替换旧索引，但旧消息需要保留当时的原文。投递失败的事件需要重试，已经完成的对话无需再写一份完整回答。为什么索引、清理和退役分开管理，以及怎样减少重复存储，见[数据库表与实测数据](docs/adr/0027-storage-and-replay.md)。
 
 [![SuperMew 系统架构](docs/architecture/assets/supermew-system-architecture.png)](docs/architecture/supermew-system-architecture.html)
 

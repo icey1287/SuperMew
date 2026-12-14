@@ -57,6 +57,10 @@ def _exercise_baseline(url, tmp_path):
         with engine.connect() as db:
             assert schema_revisions(db) == (scripts.get_current_head(),) * 2
             inspector = sa.inspect(db)
+            assert "index_manifests" not in inspector.get_table_names()
+            assert "catalog_revision" not in {
+                c["name"] for c in inspector.get_columns("knowledge_bases")
+            }
             assert set(inspector.get_table_names()) == set(Base.metadata.tables) | {
                 "alembic_version"
             }

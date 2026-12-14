@@ -606,11 +606,6 @@ class DocumentVersion(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
-    manifests = relationship(
-        "IndexManifest",
-        back_populates="document_version",
-        cascade="all, delete-orphan",
-    )
 
 
 class IndexJob(Base):
@@ -797,36 +792,6 @@ class DocumentRetirementJob(Base):
     )
 
     document = relationship("Document", back_populates="retirement_jobs")
-
-
-class IndexManifest(Base):
-    __tablename__ = "index_manifests"
-    __table_args__ = (
-        UniqueConstraint(
-            "document_version_id",
-            "store_kind",
-            "chunk_id",
-            name="uq_index_manifest_chunk",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    document_version_id: Mapped[str] = mapped_column(
-        ForeignKey("document_versions.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    chunk_id: Mapped[str] = mapped_column(String(512), nullable=False)
-    store_kind: Mapped[str] = mapped_column(
-        String(32), default="vector", nullable=False
-    )
-    section_id: Mapped[str] = mapped_column(String(256), default="", nullable=False)
-    chunk_level: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    indexed_at: Mapped[datetime] = mapped_column(
-        DateTime, default=utcnow, nullable=False
-    )
-
-    document_version = relationship("DocumentVersion", back_populates="manifests")
 
 
 class ParentChunk(Base):

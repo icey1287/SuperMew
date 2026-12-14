@@ -17,7 +17,6 @@ from backend.db.models import (
     DocumentCleanupJob,
     DocumentVersion,
     IndexJob,
-    IndexManifest,
     User,
     utcnow,
 )
@@ -27,7 +26,6 @@ from backend.documents.catalog import (
     DocumentCatalog,
     IndexJobExecution,
     IndexJobStatus,
-    ManifestEntry,
     VersionBuild,
 )
 from backend.documents.publication import (
@@ -109,28 +107,10 @@ def _reserve(
     )
 
 
-def _manifest(version_id: str) -> list[ManifestEntry]:
-    return [
-        ManifestEntry(
-            chunk_id=f"{version_id}:leaf:0",
-            store_kind="vector",
-            section_id="section-1",
-            chunk_level=3,
-        ),
-        ManifestEntry(
-            chunk_id=f"{version_id}:parent:0",
-            store_kind="parent",
-            section_id="section-1",
-            chunk_level=2,
-        ),
-    ]
-
-
-def _stage(env, reservation, *, execution: IndexJobExecution | None = None):
-    return env.catalog.record_manifest(
+def _stage(env, reservation, *, execution):
+    env.catalog.mark_staged(
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
-        entries=_manifest(reservation.version.id),
         vector_chunk_count=1,
         parent_chunk_count=1,
         execution=execution,
@@ -138,8 +118,11 @@ def _stage(env, reservation, *, execution: IndexJobExecution | None = None):
 
 
 def _publish(env, reservation):
-    _stage(env, reservation)
+    build = env.catalog.claim_index_job(worker_id="builder", lease_seconds=30)
+    execution = _index_execution(build)
+    _stage(env, reservation, execution=execution)
     return env.catalog.publish(
+        execution=execution,
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
         expected_current_version_id=reservation.expected_current_version_id,
@@ -256,7 +239,7 @@ def test_reclaimed_job_rejects_every_stale_execution_write(catalog_env):
             progress=20,
             execution=stale_execution,
         )
-    with pytest.raises(AppError) as manifest_error:
+    with pytest.raises(AppError) as stage_error:
         _stage(catalog_env, reservation, execution=stale_execution)
     with pytest.raises(AppError) as failure_error:
         catalog_env.catalog.fail(
@@ -268,7 +251,7 @@ def test_reclaimed_job_rejects_every_stale_execution_write(catalog_env):
 
     assert missing_execution.value.code == ErrorCode.CONFLICT
     assert update_error.value.code == ErrorCode.CONFLICT
-    assert manifest_error.value.code == ErrorCode.CONFLICT
+    assert stage_error.value.code == ErrorCode.CONFLICT
     assert failure_error.value.code == ErrorCode.CONFLICT
     current = catalog_env.catalog.get_job(job_id=reservation.job.id)
     assert current.owner_worker_id == "index-worker-b"
@@ -494,13 +477,12 @@ def test_cleanup_readiness_only_reports_currently_claimable_backlog(catalog_env)
     assert claimable.oldest_ready_at is not None
 
 
-def test_staged_retry_preserves_exact_manifest_and_only_retries_publish(catalog_env):
+def test_staged_retry_preserves_verified_counts_and_only_retries_publish(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
-    _stage(catalog_env, reservation)
     first = catalog_env.catalog.claim_index_job(
-        worker_id="index-worker-a",
-        lease_seconds=30,
+        worker_id="index-worker-a", lease_seconds=30
     )
+    _stage(catalog_env, reservation, execution=_index_execution(first))
     retry_clock = utcnow()
     retry_at = retry_clock + timedelta(minutes=5)
 
@@ -523,12 +505,8 @@ def test_staged_retry_preserves_exact_manifest_and_only_retries_publish(catalog_
         is None
     )
     with catalog_env.Session() as db:
-        assert (
-            db.query(IndexManifest)
-            .filter(IndexManifest.document_version_id == reservation.version.id)
-            .count()
-            == 2
-        )
+        staged = db.get(DocumentVersion, reservation.version.id)
+        assert (staged.chunk_count, staged.parent_chunk_count) == (1, 1)
     assert (
         catalog_env.catalog.claim_index_job(
             worker_id="index-worker-b",
@@ -595,12 +573,13 @@ class _ExplodingParentStore:
 
 def test_staged_reclaim_only_publishes_and_old_execution_cannot_commit(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
-    _stage(catalog_env, reservation)
     first = catalog_env.catalog.claim_index_job(
-        worker_id="index-worker-a",
-        lease_seconds=30,
+        worker_id="index-worker-a", lease_seconds=30
     )
-    assert first.job.status == IndexJobStatus.STAGED
+    _stage(catalog_env, reservation, execution=_index_execution(first))
+    assert (
+        catalog_env.catalog.get_job(job_id=first.job.id).status == IndexJobStatus.STAGED
+    )
     stale_execution = _index_execution(first)
     _expire_index_lease(catalog_env, first.job.id)
     reclaimed = catalog_env.catalog.claim_index_job(
@@ -688,7 +667,7 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
         )
     assert stale_complete.value.code == ErrorCode.CONFLICT
     with catalog_env.Session() as db:
-        assert db.query(IndexManifest).count() == 4
+        assert db.query(DocumentVersion).count() == 2
 
     catalog_env.catalog.complete_cleanup_job(
         job_id=reclaimed.job.id,
@@ -700,15 +679,13 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
         assert db.get(DocumentCleanupJob, reclaimed.job.id) is None
         assert db.get(IndexJob, first.job.id) is None
         assert db.get(DocumentVersion, second.version.id) is not None
-        remaining = db.query(IndexManifest).all()
-        assert [entry.document_version_id for entry in remaining] == [
-            second.version.id
-        ] * 2
 
 
 def test_other_worker_cannot_finalize_the_active_cleanup(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
+    build = catalog_env.catalog.claim_index_job(worker_id="builder", lease_seconds=30)
     catalog_env.catalog.fail(
+        execution=_index_execution(build),
         job_id=reservation.job.id,
         publication_fence=reservation.publication_fence,
         error_code="DOCUMENT_PARSE_FAILED",

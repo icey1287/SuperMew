@@ -604,31 +604,6 @@ def upgrade() -> None:
     )
     op.create_index(op.f("ix_index_jobs_document_id"), "index_jobs", ["document_id"])
     op.create_index(op.f("ix_index_jobs_status"), "index_jobs", ["status"])
-    op.create_table(
-        "index_manifests",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column("document_version_id", sa.String(length=64), nullable=False),
-        sa.Column("chunk_id", sa.String(length=512), nullable=False),
-        sa.Column("store_kind", sa.String(length=32), nullable=False),
-        sa.Column("section_id", sa.String(length=256), nullable=False),
-        sa.Column("chunk_level", sa.Integer(), nullable=False),
-        sa.Column("indexed_at", sa.DateTime(), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["document_version_id"], ["document_versions.id"], ondelete="CASCADE"
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "document_version_id",
-            "store_kind",
-            "chunk_id",
-            name="uq_index_manifest_chunk",
-        ),
-    )
-    op.create_index(
-        op.f("ix_index_manifests_document_version_id"),
-        "index_manifests",
-        ["document_version_id"],
-    )
 
     # documents 和 document_versions 互相引用。SQLite 内联创建外键，
     # PostgreSQL 等到两个表都创建后再绑定当前版本和候选版本。
@@ -647,7 +622,6 @@ def downgrade() -> None:
             "fk_documents_pending_version", "documents", type_="foreignkey"
         )
 
-    op.drop_table("index_manifests")
     op.drop_table("index_jobs")
     op.drop_table("document_cleanup_jobs")
     op.drop_table("tool_audits")
