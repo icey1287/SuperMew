@@ -46,19 +46,6 @@ from backend.tools.contracts import ToolResultV1, new_tool_failure
 from backend.web_research.citations import WebSourceLedgerError
 
 
-DEFAULT_MIDDLEWARE_ORDER = (
-    "RequestContextMiddleware",
-    "RuntimeTracingMiddleware",
-    "DynamicContextMiddleware",
-    "ContextBudgetMiddleware",
-    "ToolPolicyMiddleware",
-    "AuditedToolCallLimitMiddleware",
-    "AuditedToolCallLimitMiddleware[search_knowledge_base]",
-    "RunModelCallLimitMiddleware",
-    "LoopDetectionMiddleware",
-    "TerminalResponseMiddleware",
-)
-
 _DYNAMIC_CONTEXT_MARKER = "supermew_dynamic_context"
 _ACTIVE_SKILL_MARKER = "supermew_active_skill"
 _WEB_TOOL_NAMES = frozenset({"web_fetch", "web_search"})
@@ -717,16 +704,8 @@ class DynamicContextMiddleware(AgentMiddleware):
     def _override(request: ModelRequest) -> ModelRequest:
         context = _runtime_context(request.runtime)
         final_response = _requires_final_response(request)
-        if final_response:
-            request = _final_response_request(request)
-        visible_tools = (
-            None
-            if request.tools is None
-            else [
-                tool
-                for tool in request.tools
-                if context.is_tool_allowed(_tool_name(tool))
-            ]
+        request_tokens = estimate_request_tokens(
+            request.messages, system_message=request.system_message, tools=request.tools
         )
         active_skill = context.has_active_skill()
 
@@ -748,12 +727,7 @@ class DynamicContextMiddleware(AgentMiddleware):
                     _ACTIVE_SKILL_MARKER: active_skill,
                 },
             )
-            estimated = estimate_request_tokens(
-                [message, *request.messages],
-                system_message=request.system_message,
-                tools=visible_tools,
-            )
-            return message, estimated
+            return message, request_tokens + estimate_request_tokens([message])
 
         note_length = len(context.persistent_note.strip())
         dynamic_message, estimated = project(
@@ -811,21 +785,12 @@ class ContextBudgetMiddleware(AgentMiddleware):
     @staticmethod
     def _override(request: ModelRequest) -> ModelRequest:
         context = _runtime_context(request.runtime)
-        visible_tools = (
-            None
-            if request.tools is None
-            else [
-                tool
-                for tool in request.tools
-                if context.is_tool_allowed(_tool_name(tool))
-            ]
-        )
         try:
             packed = trim_messages_to_budget(
                 request.messages,
                 context.budget.input_token_budget,
                 system_message=request.system_message,
-                tools=visible_tools,
+                tools=request.tools,
             )
         except RuntimeError as exc:
             if isinstance(exc, _ContextPackingError) and exc.atomic_web_tool_result:
@@ -1176,12 +1141,12 @@ class RunModelCallLimitMiddleware(ModelCallLimitMiddleware):
 
 
 def build_default_middleware(budget: RuntimeBudget) -> tuple[AgentMiddleware, ...]:
-    middleware: tuple[AgentMiddleware, ...] = (
+    return (
         RequestContextMiddleware(),
         RuntimeTracingMiddleware(),
+        ToolPolicyMiddleware(),
         DynamicContextMiddleware(),
         ContextBudgetMiddleware(),
-        ToolPolicyMiddleware(),
         AuditedToolCallLimitMiddleware(
             run_limit=budget.max_tool_calls,
             exit_behavior="continue",
@@ -1198,7 +1163,3 @@ def build_default_middleware(budget: RuntimeBudget) -> tuple[AgentMiddleware, ..
         LoopDetectionMiddleware(),
         TerminalResponseMiddleware(),
     )
-    names = tuple(item.name for item in middleware)
-    if names != DEFAULT_MIDDLEWARE_ORDER:
-        raise RuntimeError(f"Unexpected middleware order: {names}")
-    return middleware

@@ -27,16 +27,16 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 
 1. `RequestContextMiddleware`
 2. `RuntimeTracingMiddleware`
-3. `DynamicContextMiddleware`
-4. `ContextBudgetMiddleware`
-5. `ToolPolicyMiddleware`
+3. `ToolPolicyMiddleware`
+4. `DynamicContextMiddleware`
+5. `ContextBudgetMiddleware`
 6. `AuditedToolCallLimitMiddleware`（全局额度）
 7. `AuditedToolCallLimitMiddleware[search_knowledge_base]`（每轮一次）
 8. `RunModelCallLimitMiddleware`
 9. `LoopDetectionMiddleware`
 10. `TerminalResponseMiddleware`
 
-该顺序由测试锁定。修改顺序必须同时更新本 ADR，并说明新顺序如何保持下列不变量。
+每次调用先按当前技能和权限筛选工具，再把同一份工具描述用于动态上下文、预算计算和模型请求。执行工具时仍独立核对当前权限和审批。该顺序由测试锁定。修改顺序必须同时更新本 ADR，并说明新顺序如何保持下列不变量。
 
 模型返回工具调用后，[LangChain 限次中间件](https://docs.langchain.com/oss/python/langchain/middleware/built-in)在并行分发前检查整批调用，计数保存在当前图执行中。两个限制同时命中时，同一个调用 ID 只保留一条拒绝结果和一条审计。实际执行的工具继续经过授权与循环检测。
 
@@ -73,10 +73,8 @@ HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证�
 - 工具权限先过滤暴露给模型的 schema，执行前再次 fail-closed 检查。
 - deadline、模型调用、工具调用和循环预算都必须能稳定终止执行。
 - 模型预算的最后一轮只用于回答；工具调用额度耗尽时，下一轮也只用于回答。
-  DynamicContext 在输入预算计算前移除工具 schema、通过 `model_settings` 向 Provider 显式传递
-  `tool_choice="none"`，并加入基于现有结果
-  总结及披露证据缺口的指令；ToolPolicy 再次限制工具暴露。两者只读取现有 middleware 的
-  Run-local 调用计数，不新增计数器或修改固定顺序。
+  ToolPolicy 在计算预算前移除工具描述，通过 `model_settings` 显式传递 `tool_choice="none"`。
+  DynamicContext 补充基于现有结果总结和披露证据缺口的指令。两者共用 LangChain 的调用计数。
 - 无工具 schema 时，LangChain 的普通模型绑定不转发 `ModelRequest.tool_choice`；因此必须
   在最终 HTTP 请求验证 `tool_choice="none"`，不能只用假模型或工具可见性断言证明收尾生效。
 - 最后一轮模型若仍返回工具调用，ToolPolicy 在执行前以模型预算错误拒绝；不执行该工具，

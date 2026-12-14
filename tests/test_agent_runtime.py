@@ -26,7 +26,6 @@ from pydantic import Field
 from backend.agent.context import AgentRuntimeContext, RuntimeBudget
 from backend.agent.factory import AgentRuntimeFactory
 from backend.agent.middleware import (
-    DEFAULT_MIDDLEWARE_ORDER,
     ContextBudgetMiddleware,
     DynamicContextMiddleware,
     LoopDetectionMiddleware,
@@ -63,6 +62,20 @@ from backend.providers import (
 from backend.tools.contracts import new_tool_failure, new_tool_success
 from backend.web_research.contracts import WebEvidence, WebResearchResult
 from tests.support import TEST_MODEL_SNAPSHOT, stream_result
+
+
+DEFAULT_MIDDLEWARE_ORDER = (
+    "RequestContextMiddleware",
+    "RuntimeTracingMiddleware",
+    "ToolPolicyMiddleware",
+    "DynamicContextMiddleware",
+    "ContextBudgetMiddleware",
+    "AuditedToolCallLimitMiddleware",
+    "AuditedToolCallLimitMiddleware[search_knowledge_base]",
+    "RunModelCallLimitMiddleware",
+    "LoopDetectionMiddleware",
+    "TerminalResponseMiddleware",
+)
 
 
 def test_tool_audit_key_never_fingerprints_argument_values():
@@ -300,9 +313,14 @@ async def _return_request(request):
 
 
 async def _apply_context_budget(request, handler=_return_request):
-    return await DynamicContextMiddleware().awrap_model_call(
+    return await ToolPolicyMiddleware().awrap_model_call(
         request,
-        lambda dynamic: ContextBudgetMiddleware().awrap_model_call(dynamic, handler),
+        lambda scoped: DynamicContextMiddleware().awrap_model_call(
+            scoped,
+            lambda dynamic: ContextBudgetMiddleware().awrap_model_call(
+                dynamic, handler
+            ),
+        ),
     )
 
 
@@ -324,15 +342,7 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             runtime=SimpleNamespace(context=context),
         )
         try:
-            modified = await DynamicContextMiddleware().awrap_model_call(
-                request,
-                lambda dynamic: ContextBudgetMiddleware().awrap_model_call(
-                    dynamic,
-                    lambda bounded: ToolPolicyMiddleware().awrap_model_call(
-                        bounded, _return_request
-                    ),
-                ),
-            )
+            modified = await _apply_context_budget(request)
             self.assertEqual([], modified.tools)
             self.assertIsNone(modified.tool_choice)
             self.assertEqual(
@@ -356,6 +366,27 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("none", policy_request.model_settings["tool_choice"])
         finally:
             request_context.close()
+
+    async def test_context_budget_counts_only_tools_exposed_by_this_round(self):
+        ctx, context = _context(allowed_tools={"echo"}, budget=_graph_budget())
+        self.addCleanup(ctx.close)
+        context.is_tool_allowed = Mock(wraps=context.is_tool_allowed)
+        visible = {"type": "function", "function": {"name": "echo"}}
+        hidden = {
+            "type": "function",
+            "function": {"name": "hidden", "description": "长" * 8000},
+        }
+        request = ModelRequest(
+            model=Mock(),
+            messages=[HumanMessage(content="keep this question")],
+            tools=[visible, hidden],
+            runtime=SimpleNamespace(context=context),
+        )
+        prepared = await _apply_context_budget(request)
+        self.assertEqual([visible], prepared.tools)
+        self.assertEqual(2, context.is_tool_allowed.call_count)
+        self.assertEqual(0, context.trimmed_message_count)
+        self.assertEqual([visible, hidden], request.tools)
 
     def test_default_order_is_locked(self):
         middleware = build_default_middleware(_budget())
@@ -1494,7 +1525,6 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ]
         arrived = set()
         both_arrived = asyncio.Event()
-        middleware = DynamicContextMiddleware()
 
         async def capture(request):
             arrived.add(request.runtime.context.run_id)
@@ -1506,10 +1536,7 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         try:
             final_request, active_request = await asyncio.wait_for(
                 asyncio.gather(
-                    *(
-                        middleware.awrap_model_call(request, capture)
-                        for request in requests
-                    )
+                    *(_apply_context_budget(request, capture) for request in requests)
                 ),
                 timeout=2,
             )

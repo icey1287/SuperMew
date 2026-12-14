@@ -71,12 +71,10 @@ durable Run 将 Skill name、version、content hash 和 activation source 与 ow
 Secret availability 与 hash；内容漂移或撤权时 fail-closed。只持久 Secret 名称的可用性
 判断，不持久也不输出 Secret 值。
 
-Skill 激活发生在 `AgentRuntime` 进入 graph 之前，或由 control tool 在一次 tool round
-中完成。因此 ADR-0011 的 middleware 顺序保持不变；`DynamicContextMiddleware` 每次模型
-调用重新投影当前激活状态，随后 `ContextBudgetMiddleware` 统一计入预算，最后
-`ToolPolicyMiddleware` 读取同一个 `ToolSession`。动态预算可以先省略不可信记忆和
-summary catalog，但 active Skill instructions 必须作为不可分割块完整保留；放不下时
-在模型调用前 fail-closed。
+Skill 可以在进入图之前激活，也可以由控制工具在执行中激活。下一次调用模型前，
+`ToolPolicyMiddleware` 从当前 `ToolSession` 取得可见工具。`DynamicContextMiddleware`
+注入技能指令和记忆，`ContextBudgetMiddleware` 用同一份工具描述核算输入预算。
+记忆和技能目录可以缩短或省略。激活的技能指令必须完整保留，空间不足时在调用模型前报错。
 
 ## 结果
 
