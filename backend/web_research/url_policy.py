@@ -186,7 +186,7 @@ class SystemWebDnsResolver:
                     type=socket.SOCK_STREAM,
                     proto=socket.IPPROTO_TCP,
                 )
-                future.set_result(tuple(record[4][0] for record in records))
+                future.set_result(tuple(str(address[0]) for *_, address in records))
             except BaseException as exc:
                 if future.running():
                     future.set_exception(exc)
@@ -684,6 +684,7 @@ class WebUrlPolicy:
                 safe_details={"max_url_bytes": self.max_url_bytes},
             )
 
+        addresses: tuple[str, ...]
         if is_ip_literal:
             addresses = (host,)
         else:

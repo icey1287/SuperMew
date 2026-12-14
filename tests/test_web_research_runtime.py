@@ -217,7 +217,8 @@ def test_tavily_extract_request_uses_fixed_endpoint_and_required_parameters() ->
             json={
                 "results": [
                     {
-                        "url": "https://example.org/source",
+                        "url": None,
+                        "title": False,
                         "raw_content": ["chunk one", "chunk two"],
                     }
                 ]
@@ -253,7 +254,9 @@ def test_tavily_extract_request_uses_fixed_endpoint_and_required_parameters() ->
         },
         "access_mode": "keyless",
     }
-    assert result.chunks == ("chunk one", "chunk two")
+    assert result == WebExtractResult(
+        "https://example.org/source", ("chunk one", "chunk two")
+    )
 
 
 def test_tavily_search_uses_only_fixed_search_endpoint() -> None:
@@ -265,11 +268,18 @@ def test_tavily_search_uses_only_fixed_search_endpoint() -> None:
             200,
             json={
                 "results": [
+                    {"url": None},
+                    {"url": "   "},
+                    {
+                        "url": "https://example.org/no-title",
+                        "content": [],
+                        "title": None,
+                    },
                     {
                         "url": "https://example.org/result",
                         "title": "Result",
                         "content": "Summary",
-                    }
+                    },
                 ]
             },
         )
@@ -283,7 +293,7 @@ def test_tavily_search_uses_only_fixed_search_endpoint() -> None:
     try:
         hits = provider.search(
             "query",
-            limit=1,
+            limit=2,
             allowed_domains=(),
             timeout_seconds=2.0,
             deadline_at=None,
@@ -293,7 +303,10 @@ def test_tavily_search_uses_only_fixed_search_endpoint() -> None:
         client.close()
 
     assert observed == ["https://api.tavily.com/search"]
-    assert hits == (WebSearchHit("https://example.org/result", "Result", "Summary"),)
+    assert hits == (
+        WebSearchHit("https://example.org/no-title"),
+        WebSearchHit("https://example.org/result", "Result", "Summary"),
+    )
 
 
 def test_build_runtime_maps_only_current_web_research_settings() -> None:

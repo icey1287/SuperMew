@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Protocol
 
 from langchain_core.tools import BaseTool, tool
 
@@ -14,27 +13,7 @@ from backend.web_research.contracts import (
     WebEvidence,
     WebResearchResult,
 )
-
-
-class WebResearchRuntime(Protocol):
-    def search(
-        self,
-        query: str,
-        *,
-        limit: int | None,
-        allowed_domains: tuple[str, ...] = (),
-        deadline_at: float | None,
-        cancellation_probe,
-    ) -> WebResearchResult: ...
-
-    def fetch(
-        self,
-        url: str,
-        *,
-        query: str,
-        deadline_at: float | None,
-        cancellation_probe,
-    ) -> WebResearchResult: ...
+from backend.web_research.runtime import WebResearchRuntime
 
 
 WEB_RESEARCH_METADATA_KEYS = frozenset({"source_count", "output_bytes", "truncated"})

@@ -6,7 +6,7 @@ import asyncio
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -176,6 +176,10 @@ class WebResearchRuntimeConfig:
             raise TypeError("limits must be WebResearchLimits")
 
 
+def _text_or(value: object, default: str = "") -> str:
+    return value if isinstance(value, str) else default
+
+
 class TavilyKeylessProvider:
     """Fixed-origin Tavily provider for search and query-ranked extraction."""
 
@@ -239,13 +243,14 @@ class TavilyKeylessProvider:
                 break
             if not isinstance(raw, dict):
                 continue
-            url = raw.get("url")
-            if not isinstance(url, str) or not url.strip():
-                continue
-            title = raw.get("title") if isinstance(raw.get("title"), str) else ""
-            snippet = raw.get("content") if isinstance(raw.get("content"), str) else ""
             try:
-                results.append(WebSearchHit(url=url, title=title, snippet=snippet))
+                results.append(
+                    WebSearchHit(
+                        url=raw.get("url", ""),
+                        title=_text_or(raw.get("title")),
+                        snippet=_text_or(raw.get("content")),
+                    )
+                )
             except (TypeError, ValueError):
                 continue
         return tuple(results)
@@ -289,19 +294,19 @@ class TavilyKeylessProvider:
         raw_content = first.get("raw_content")
         if isinstance(raw_content, str):
             chunks = (raw_content,)
-        elif isinstance(raw_content, list) and all(
-            isinstance(chunk, str) for chunk in raw_content
-        ):
+        elif isinstance(raw_content, list):
             chunks = tuple(raw_content)
         else:
             raise WebResearchError(
                 WebResearchErrorCode.INVALID_EXTRACT_RESPONSE,
                 retryable=True,
             )
-        result_url = first.get("url") if isinstance(first.get("url"), str) else url
-        title = first.get("title") if isinstance(first.get("title"), str) else ""
         try:
-            return WebExtractResult(url=result_url, chunks=chunks, title=title)
+            return WebExtractResult(
+                url=_text_or(first.get("url"), url),
+                chunks=chunks,
+                title=_text_or(first.get("title")),
+            )
         except (TypeError, ValueError) as exc:
             raise WebResearchError(
                 WebResearchErrorCode.INVALID_EXTRACT_RESPONSE,
@@ -638,7 +643,7 @@ class WebResearchRuntime:
         *,
         deadline_at: float,
         cancellation_probe: CancellationProbe | None,
-    ):
+    ) -> Iterator[None]:
         acquired = False
         while not acquired:
             self._guard(
