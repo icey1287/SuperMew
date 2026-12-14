@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import math
 import os
+import sys
 import time
 import unicodedata
 from collections import OrderedDict
@@ -808,6 +809,9 @@ class EmbeddingRuntime:
         from sentence_transformers import SentenceTransformer
 
         kwargs: dict[str, Any] = {"device": self.device}
+        if sys.platform == "darwin" and self.device == "cpu":
+            # macOS CPU 上按检查点默认的 BF16 计算长文本会显著变慢。
+            kwargs["model_kwargs"] = {"dtype": "float32"}
         if self.model_revision:
             kwargs["revision"] = self.model_revision
         return SentenceTransformer(self.model_name, **kwargs)

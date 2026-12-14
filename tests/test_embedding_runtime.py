@@ -1,8 +1,11 @@
 import asyncio
 import math
+import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from backend.providers.core import ProviderCode, ProviderError, ProviderPolicy
 from backend.providers.embedding import (
@@ -54,6 +57,32 @@ class InvalidVectorModel(RecordingModel):
 
 
 class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_macos_cpu_uses_fp32_without_overriding_the_gpu_or_linux(self):
+        for platform, device, kwargs in (
+            ("darwin", "cpu", {"model_kwargs": {"dtype": "float32"}}),
+            ("darwin", "mps", {}),
+            ("linux", "cpu", {}),
+        ):
+            with self.subTest(platform=platform, device=device):
+                model = Mock(return_value=RecordingModel())
+                runtime = EmbeddingRuntime(
+                    model_name="test-model", model_revision="abc123", device=device
+                )
+                self.addAsyncCleanup(runtime.close)
+                with (
+                    patch.object(sys, "platform", platform),
+                    patch.dict(
+                        sys.modules,
+                        sentence_transformers=SimpleNamespace(
+                            SentenceTransformer=model
+                        ),
+                    ),
+                ):
+                    await runtime.embed_documents(["中文文档"])
+                model.assert_called_once_with(
+                    "test-model", revision="abc123", device=device, **kwargs
+                )
+
     async def test_lazy_query_encoding_normalizes_text_and_keeps_loop_responsive(self):
         model = RecordingModel(delay=0.05)
         factory_threads = []
