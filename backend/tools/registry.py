@@ -271,11 +271,6 @@ class _RegisteredTool:
     gate: threading.BoundedSemaphore = field(compare=False, repr=False)
 
 
-def _adapter_name(adapter: object) -> str | None:
-    name = getattr(adapter, "name", None)
-    return name if isinstance(name, str) else None
-
-
 def _search_score(descriptor: ToolDescriptor, query: str) -> int:
     normalized_query = query.casefold().strip()
     if not normalized_query:
@@ -740,36 +735,17 @@ class ToolRegistry:
         self,
         request_context: object,
         access: ToolAccess,
-        *,
-        overrides: Mapping[str, object] | None = None,
     ) -> ToolSession:
         with self._lock:
             self._frozen = True
-            override_map = dict(overrides or {})
-            for name, adapter in override_map.items():
-                if name not in self._registrations:
-                    raise KeyError(f"override references an unregistered tool: {name}")
-                actual_name = _adapter_name(adapter)
-                if actual_name != name:
-                    raise ValueError(
-                        f"tool override name mismatch: expected {name!r}, "
-                        f"got {actual_name!r}"
-                    )
-
             registrations = {
                 name: registration
                 for name, registration in self._registrations.items()
                 if self.authorize(name, access)
             }
-            authorized_overrides = {
-                name: adapter
-                for name, adapter in override_map.items()
-                if name in registrations
-            }
         return ToolSession(
             request_context=request_context,
             registrations=registrations,
-            overrides=authorized_overrides,
         )
 
     @property
@@ -803,11 +779,9 @@ class ToolSession:
         *,
         request_context: object,
         registrations: Mapping[str, _RegisteredTool],
-        overrides: Mapping[str, object],
     ) -> None:
         self._request_context = request_context
         self._registrations = dict(registrations)
-        self._overrides = dict(overrides)
         self._adapters: dict[str, object] = {}
         self._lock = threading.RLock()
         self._authorized_names = frozenset(self._registrations)
@@ -855,22 +829,18 @@ class ToolSession:
             if cached is not None:
                 return cached
 
-            if name in self._overrides:
-                adapter = self._overrides[name]
-            else:
-                adapter = self._registrations[name].factory(self._request_context)
-            actual_name = _adapter_name(adapter)
-            if actual_name != name:
-                raise ValueError(
-                    f"tool factory name mismatch: expected {name!r}, "
-                    f"got {actual_name!r}"
-                )
+            registration = self._registrations[name]
+            adapter = registration.factory(self._request_context)
             if not isinstance(adapter, BaseTool):
                 raise TypeError(
                     f"tool factory must return BaseTool for {name!r}, "
                     f"got {type(adapter).__name__}"
                 )
-            adapter = _govern_base_tool(adapter, self._registrations[name])
+            if adapter.name != name:
+                raise ValueError(
+                    f"tool factory name mismatch: expected {name!r}, got {adapter.name!r}"
+                )
+            adapter = _govern_base_tool(adapter, registration)
             self._adapters[name] = adapter
             return adapter
 

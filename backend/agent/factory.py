@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -278,7 +278,6 @@ class AgentRuntimeFactory:
             {"none", "restricted", "private-data"}
         ),
         deadline_seconds: float | None = None,
-        tool_overrides: Mapping[str, object] | None = None,
         pinned_skill: SkillPin | None = None,
         pinned_skill_source: str | None = None,
         routed_skill: str | None = None,
@@ -334,11 +333,7 @@ class AgentRuntimeFactory:
             approved_tools=approved_tools,
             allowed_network_policies=allowed_network_policies,
         )
-        tool_session = self.tools.bind(
-            request_context,
-            access,
-            overrides=tool_overrides,
-        )
+        tool_session = self.tools.bind(request_context, access)
 
         def _record_activation(activated: ActivatedSkill) -> None:
             # 仅内置的明确知识库模式约定首步检索。管理员修改过的 Skill 仍由模型按指令执行。

@@ -715,15 +715,20 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
 )
 async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skill(
     scenario,
+    monkeypatch,
 ):
     calls = []
 
-    @tool("search_knowledge_base")
-    def search(query: str) -> str:
-        """Record the exact question handed to the request-owned Adapter."""
-        calls.append(query)
-        return "[1] P2.html\n原文：150 分钟，65 W。\n\n[2] Mini.html\n原文：180 分钟，45 W。"
+    def search(query, context):
+        calls.append((query, context))
+        return {
+            "docs": [
+                {"filename": "P2.html", "text": "150 分钟，65 W。"},
+                {"filename": "Mini.html", "text": "180 分钟，45 W。"},
+            ]
+        }
 
+    monkeypatch.setattr("backend.rag.pipeline.run_rag_graph", search)
     registry = build_default_tool_registry()
     definitions = _load_project_skills(registry).definitions()
     if scenario == "edited":
@@ -758,7 +763,6 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
             allowed_tools=frozenset()
             if scenario == "disabled"
             else factory.tool_ceiling,
-            tool_overrides={"search_knowledge_base": search},
             model_snapshot=TEST_MODEL_SNAPSHOT,
             tenant_id="default",
             run_id="run_knowledge",
@@ -770,7 +774,7 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
 
     assert model.response_index == 1
     if scenario == "explicit":
-        assert calls == [question]
+        assert calls == [(question, ctx)]
         incoming = model.received_messages[0]
         instructions = " ".join(
             str(msg.content) for msg in incoming if isinstance(msg, SystemMessage)
@@ -788,15 +792,11 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
         assert calls == []
 
 
-async def test_slash_skill_activates_before_first_model_call_and_denies_forged_weather():
-    weather_calls: list[str] = []
-
-    @tool("get_current_weather")
-    def fake_weather(location: str, extensions: str = "base") -> str:
-        """A weather Adapter that must remain unreachable after Skill activation."""
-
-        weather_calls.append(f"{location}:{extensions}")
-        return "unexpected weather"
+async def test_slash_skill_activates_before_first_model_call_and_denies_forged_weather(
+    monkeypatch,
+):
+    weather = Mock(return_value="unexpected weather")
+    monkeypatch.setattr("backend.tools.weather._query_weather", weather)
 
     model = ScriptedChatModel(
         responses=[
@@ -820,7 +820,9 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         models=_FixedModels(model),
         tools=registry,
         skills=_load_project_skills(registry),
-        secret_names_provider=lambda _registry: frozenset(),
+        secret_names_provider=lambda _registry: frozenset(
+            {"AMAP_WEATHER_API", "AMAP_API_KEY"}
+        ),
     )
     request_context = RunRequestContext.create(
         user_id="alice",
@@ -829,12 +831,12 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
     runtime = factory.create(
         request_context,
         allowed_tools=factory.tool_ceiling,
-        available_secrets=frozenset({"AMAP_WEATHER_API", "AMAP_API_KEY"}),
-        tool_overrides={"get_current_weather": fake_weather},
+        persistent_note="测试技能内的工具权限",
         model_snapshot=TEST_MODEL_SNAPSHOT,
         tenant_id="default",
         run_id="run_" + request_context.thread_id,
     )
+    assert "get_current_weather" in runtime.context.tool_session.authorized_names
     try:
         result = await stream_result(
             runtime,
@@ -847,7 +849,7 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         request_context.close()
 
     assert result.content == "weather denied safely"
-    assert weather_calls == []
+    weather.assert_not_called()
     assert runtime.context.skill_session.active.name == "knowledge-base"
     assert runtime.context.skill_session.active.source == "explicit_slash"
     assert "get_current_weather" not in runtime.context.visible_tool_names()

@@ -253,36 +253,21 @@ async def test_governed_tool_receives_only_the_current_graph_runtime():
     await asyncio.gather(run("alice"), run("bob"))
 
 
-def test_overrides_and_factory_results_must_match_registered_name():
+def test_factory_results_must_match_registered_name():
     registry = ToolRegistry()
     registry.register(_descriptor("sql_query"), _factory("wrong_name"))
-
-    with pytest.raises(ValueError, match="override name mismatch"):
-        registry.bind(
-            object(),
-            _access("sql_query"),
-            overrides={"sql_query": SimpleNamespace(name="wrong_name")},
-        )
-    with pytest.raises(KeyError, match="unregistered"):
-        registry.bind(
-            object(),
-            _access("sql_query"),
-            overrides={"invented": SimpleNamespace(name="invented")},
-        )
 
     session = registry.bind(object(), _access("sql_query"))
     with pytest.raises(ValueError, match="factory name mismatch"):
         _ = session.tools
 
 
-def test_override_with_matching_name_must_still_be_a_base_tool():
+def test_factory_result_with_matching_name_must_still_be_a_base_tool():
     registry = ToolRegistry()
-    registry.register(_descriptor("sql_query"), _factory("sql_query"))
-    session = registry.bind(
-        object(),
-        _access("sql_query"),
-        overrides={"sql_query": SimpleNamespace(name="sql_query")},
+    registry.register(
+        _descriptor("sql_query"), lambda _: SimpleNamespace(name="sql_query")
     )
+    session = registry.bind(object(), _access("sql_query"))
 
     with pytest.raises(TypeError, match="must return BaseTool"):
         _ = session.tools
