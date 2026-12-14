@@ -16,13 +16,7 @@ CancellationProbe = Callable[[], bool]
 
 
 class ProviderLoopBridge:
-    """Run synchronous Provider callers on one long-lived background loop.
-
-    Async server paths should call providers directly. This bridge exists for
-    synchronous callers that cannot own an event loop. A factory is accepted
-    instead of an already-created coroutine so rejected calls never leak an
-    un-awaited coroutine object.
-    """
+    """让同步检索和索引线程复用同一组异步模型资源。"""
 
     def __init__(
         self,
@@ -47,13 +41,12 @@ class ProviderLoopBridge:
         self._startup_timeout_seconds = float(startup_timeout_seconds)
         self._shutdown_timeout_seconds = float(shutdown_timeout_seconds)
         self._clock = clock
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._ready = threading.Event()
-        self._stopped = threading.Event()
+        self._shutdown = asyncio.Event()
         self._state = "new"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._submitted: set[concurrent.futures.Future[object]] = set()
 
     @property
     def running(self) -> bool:
@@ -121,6 +114,8 @@ class ProviderLoopBridge:
             )
 
         resolved_deadline = self._validate_deadline(deadline)
+        if not self.running:
+            self.start()
         future = self._submit(factory)
         try:
             return self._wait_sync(
@@ -133,111 +128,48 @@ class ProviderLoopBridge:
                 future.cancel()
             raise
 
-    async def call_async(
-        self,
-        factory: AwaitableFactory[T],
-        *,
-        deadline: float | None = None,
-        cancellation: CancellationProbe | None = None,
-    ) -> T:
-        """Await work owned by the bridge loop without blocking the caller loop."""
-
-        resolved_deadline = self._validate_deadline(deadline)
-        if not callable(factory):
-            raise TypeError("factory must be callable")
+    async def call_async(self, factory: AwaitableFactory[T]) -> T:
+        """FastAPI 启停资源时，等待后台循环，不阻塞主循环。"""
         if not self.running:
             await asyncio.to_thread(self.start)
-        future = self._submit(factory)
-        wrapped = asyncio.wrap_future(future)
-        try:
-            while True:
-                if self._is_cancelled(cancellation):
-                    future.cancel()
-                    raise asyncio.CancelledError("provider bridge call cancelled")
-
-                timeout = self._next_wait_timeout(resolved_deadline, cancellation)
-                if timeout is not None and timeout <= 0:
-                    future.cancel()
-                    raise TimeoutError("provider loop bridge deadline exceeded")
-
-                if timeout is None:
-                    return await wrapped
-
-                done, _ = await asyncio.wait({wrapped}, timeout=timeout)
-                if done:
-                    return wrapped.result()
-        except BaseException:
-            future.cancel()
-            raise
+        return await asyncio.wrap_future(self._submit(factory))
 
     def close(self) -> None:
-        """Cancel outstanding work, stop the loop, and reject later calls."""
-
         with self._lock:
             if self._state == "closed":
                 return
             if self._state == "new":
                 self._state = "closed"
-                self._ready.set()
-                self._stopped.set()
                 return
-
+            if self._state == "running" and self._loop is not None:
+                self._loop.call_soon_threadsafe(self._shutdown.set)
             self._state = "closing"
-            submitted = tuple(self._submitted)
-            loop = self._loop
             thread = self._thread
-
-        for future in submitted:
-            future.cancel()
-
-        if loop is not None:
-            try:
-                loop.call_soon_threadsafe(loop.stop)
-            except RuntimeError:
-                pass
 
         if thread is not None and thread is not threading.current_thread():
             thread.join(self._shutdown_timeout_seconds)
             if thread.is_alive():
                 raise RuntimeError("provider loop bridge did not stop in time")
 
-        with self._lock:
-            self._state = "closed"
-            self._loop = None
-            self._ready.set()
-            self._stopped.set()
-
     def _run_loop(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        with self._lock:
-            closing = self._state == "closing"
-            self._loop = loop
-            if not closing:
-                self._state = "running"
-            self._ready.set()
-
-        if closing:
-            loop.call_soon(loop.stop)
-
         try:
-            loop.run_forever()
+            # 整个线程只运行一次。退出时由 asyncio 取消任务、等待 finally、
+            # 关闭异步生成器和线程池。重复 cancel 会打断协程里的清理操作。
+            asyncio.run(self._serve())
         finally:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(
-                    asyncio.gather(*pending, return_exceptions=True)
-                )
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.run_until_complete(loop.shutdown_default_executor())
-            asyncio.set_event_loop(None)
-            loop.close()
             with self._lock:
                 self._loop = None
                 self._state = "closed"
-                self._stopped.set()
+                self._ready.set()
+
+    async def _serve(self) -> None:
+        with self._lock:
+            if self._state == "closing":
+                return
+            self._loop = asyncio.get_running_loop()
+            self._state = "running"
+            self._ready.set()
+        await self._shutdown.wait()
 
     async def _invoke_factory(self, factory: AwaitableFactory[T]) -> T:
         produced = factory()
@@ -246,27 +178,12 @@ class ProviderLoopBridge:
         return await produced
 
     def _submit(self, factory: AwaitableFactory[T]) -> concurrent.futures.Future[T]:
-        if not callable(factory):
-            raise TypeError("factory must be callable")
-        self.start()
         with self._lock:
             if self._state != "running" or self._loop is None:
                 raise RuntimeError("provider loop bridge is not accepting calls")
-            loop = self._loop
-            coroutine = self._invoke_factory(factory)
-            try:
-                future = asyncio.run_coroutine_threadsafe(coroutine, loop)
-            except BaseException:
-                coroutine.close()
-                raise
-            self._submitted.add(future)
-
-        def discard(completed: concurrent.futures.Future[object]) -> None:
-            with self._lock:
-                self._submitted.discard(completed)
-
-        future.add_done_callback(discard)
-        return future
+            return asyncio.run_coroutine_threadsafe(
+                self._invoke_factory(factory), self._loop
+            )
 
     def _wait_sync(
         self,
@@ -276,13 +193,11 @@ class ProviderLoopBridge:
         cancellation: CancellationProbe | None,
     ) -> T:
         while True:
-            if self._is_cancelled(cancellation):
-                future.cancel()
+            if cancellation is not None and cancellation():
                 raise asyncio.CancelledError("provider bridge call cancelled")
 
             timeout = self._next_wait_timeout(deadline, cancellation)
             if timeout is not None and timeout <= 0:
-                future.cancel()
                 raise TimeoutError("provider loop bridge deadline exceeded")
 
             # exception() 只在等待本身超时时抛错。Provider 自己的 TimeoutError
@@ -306,10 +221,6 @@ class ProviderLoopBridge:
         if cancellation is None:
             return remaining
         return min(remaining, self._poll_seconds)
-
-    @staticmethod
-    def _is_cancelled(cancellation: CancellationProbe | None) -> bool:
-        return bool(cancellation and cancellation())
 
     @staticmethod
     def _validate_deadline(deadline: float | None) -> float | None:

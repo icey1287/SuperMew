@@ -148,6 +148,27 @@ class ProviderLoopBridgeAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(called)
         self.assertFalse(self.bridge.running)
 
+    async def test_shutdown_lets_cancelled_work_finish_async_cleanup(self):
+        started = threading.Event()
+        released = threading.Event()
+
+        async def work():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                released.set()
+
+        task = asyncio.create_task(self.bridge.call_async(work))
+        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+        await asyncio.to_thread(self.bridge.close)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        self.assertTrue(released.is_set())
+        self.assertTrue(self.bridge.closed)
+
     async def test_cancelling_async_caller_cancels_bridge_work(self):
         cleaned_up = threading.Event()
 

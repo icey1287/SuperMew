@@ -72,7 +72,6 @@ class ProviderRuntime:
         async with self._get_lifecycle_lock():
             if self._closed:
                 raise RuntimeError("provider runtime is closed")
-            await asyncio.to_thread(self.bridge.start)
             try:
                 await self.bridge.call_async(self._start_on_owner_loop)
             except BaseException:
@@ -84,7 +83,6 @@ class ProviderRuntime:
             raise RuntimeError("provider runtime is closed")
         if self._started and self.bridge.running:
             return
-        self.bridge.start()
         try:
             self.bridge.call_sync(self._start_on_owner_loop)
         except BaseException:
@@ -135,8 +133,6 @@ class ProviderRuntime:
         if self._closed:
             return
         try:
-            if not self.bridge.running:
-                await asyncio.to_thread(self.bridge.start)
             await self.bridge.call_async(self._close_on_owner_loop)
         finally:
             await asyncio.to_thread(self.bridge.close)
@@ -147,7 +143,6 @@ class ProviderRuntime:
         if self._closed:
             return
         try:
-            self.bridge.start()
             self.bridge.call_sync(self._close_on_owner_loop)
         finally:
             self.bridge.close()
