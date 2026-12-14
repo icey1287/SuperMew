@@ -72,3 +72,15 @@ def registry_with_approval_tool():
     register_custom_http_tools(registry, (profile,), Mock())
     registry.freeze()
     return registry
+
+
+async def stream_result(runtime, request):
+    """Exercise the production stream and require one terminal result."""
+    results = [
+        event.result
+        async for event in runtime.astream(request)
+        if event.type == "completed"
+    ]
+    (result,) = results
+    assert result is not None
+    return result

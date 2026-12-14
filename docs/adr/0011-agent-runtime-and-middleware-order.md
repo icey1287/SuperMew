@@ -69,7 +69,7 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
   在最终 HTTP 请求验证 `tool_choice="none"`，不能只用假模型或工具可见性断言证明收尾生效。
 - 最后一轮模型若仍返回工具调用，ToolPolicy 在执行前以模型预算错误拒绝；不执行该工具，
   不追加额外模型调用。既有模型硬上限、deadline、取消和权威终态事务保持不变。
-- 同步、异步与流式调用都从图的最终状态读取助手正文。增量只用于显示和回放。缺少最终回答或仅有空白时，Run 以 `MODEL_UNAVAILABLE` 失败。已持久化的 HITL 暂停可以没有正文，继续等待用户补充。
+- 外层 Agent 只有 `astream` 一个执行入口，从图的最终状态读取助手正文。增量只用于显示和回放。缺少最终回答或仅有空白时，Run 以 `MODEL_UNAVAILABLE` 失败。已持久化的 HITL 暂停可以没有正文，继续等待用户补充。
 - `message.completed` 与 Run terminal Event 只能由持久化事务产生，不能由 SSE producer 单独发布。
 - `RunAgentExecutor` 必须使用数据库 owner、lease 和 fencing token；delta、progress 和 trace 也必须携带 owner/fence，terminal 后拒绝旧 writer。
 - Run 版知识工具必须使用持久化 `CheckpointedRagRunner`；`waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。

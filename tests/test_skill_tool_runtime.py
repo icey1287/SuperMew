@@ -30,7 +30,7 @@ from backend.skills import SkillAccess, SkillPin, SkillRegistry
 from backend.tools.catalog import build_default_tool_registry
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
 from backend.tools.registry import ToolDescriptor, ToolExposure, ToolRegistry
-from tests.support import TEST_MODEL_SNAPSHOT
+from tests.support import TEST_MODEL_SNAPSHOT, stream_result
 
 
 class ScriptedChatModel(BaseChatModel):
@@ -710,7 +710,6 @@ def test_factory_resume_validation_rechecks_role_secrets_and_skill_hash(tmp_path
     "scenario",
     [
         "explicit",
-        "sync",
         "history",
         "note",
         "edited",
@@ -771,16 +770,12 @@ async def test_knowledge_mode_uses_original_first_question_only_for_builtin_skil
             run_id="run_knowledge",
             persistent_note="保留之前的型号" if scenario == "note" else "",
         )
-        result = (
-            runtime.invoke(request)
-            if scenario == "sync"
-            else await runtime.ainvoke(request)
-        )
+        result = await stream_result(runtime, request)
     finally:
         ctx.close()
 
     assert model.response_index == 1
-    if scenario in {"explicit", "sync"}:
+    if scenario == "explicit":
         assert calls == [question]
         incoming = model.received_messages[0]
         instructions = " ".join(
@@ -847,11 +842,12 @@ async def test_slash_skill_activates_before_first_model_call_and_denies_forged_w
         run_id="run_" + request_context.thread_id,
     )
     try:
-        result = await runtime.ainvoke(
+        result = await stream_result(
+            runtime,
             AgentRuntimeInput(
                 history=[],
                 user_text="/knowledge-base\n请查询上传文档中的发布流程",
-            )
+            ),
         )
     finally:
         request_context.close()
@@ -943,8 +939,8 @@ async def test_tool_search_remains_available_without_an_active_skill(
         run_id="run_" + request_context.thread_id,
     )
     try:
-        result = await runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Count the orders")
+        result = await stream_result(
+            runtime, AgentRuntimeInput(history=[], user_text="Count the orders")
         )
     finally:
         request_context.close()
@@ -1009,8 +1005,9 @@ async def test_describe_skill_returns_only_activation_acknowledgement():
         run_id="run_" + request_context.thread_id,
     )
     try:
-        result = await runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Use the knowledge-base skill")
+        result = await stream_result(
+            runtime,
+            AgentRuntimeInput(history=[], user_text="Use the knowledge-base skill"),
         )
     finally:
         request_context.close()
@@ -1089,14 +1086,15 @@ async def test_runtime_skill_and_reveal_state_do_not_leak_between_runs(
         run_id="run_" + second_request_context.thread_id,
     )
     try:
-        first_result = await first_runtime.ainvoke(
+        first_result = await stream_result(
+            first_runtime,
             AgentRuntimeInput(
                 history=[],
                 user_text="/analysis\nFind order totals",
-            )
+            ),
         )
-        second_result = await second_runtime.ainvoke(
-            AgentRuntimeInput(history=[], user_text="Say hello")
+        second_result = await stream_result(
+            second_runtime, AgentRuntimeInput(history=[], user_text="Say hello")
         )
     finally:
         first_request_context.close()

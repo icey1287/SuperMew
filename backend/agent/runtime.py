@@ -21,22 +21,6 @@ from backend.skills import SkillRegistryError
 
 
 class CompiledAgent(Protocol):
-    def invoke(
-        self,
-        payload: dict[str, list[BaseMessage]],
-        *,
-        config: dict[str, int],
-        context: AgentRuntimeContext,
-    ) -> object: ...
-
-    async def ainvoke(
-        self,
-        payload: dict[str, list[BaseMessage]],
-        *,
-        config: dict[str, int],
-        context: AgentRuntimeContext,
-    ) -> object: ...
-
     def astream(
         self,
         payload: dict[str, list[BaseMessage]],
@@ -93,20 +77,7 @@ class AgentRuntime:
             or self.context.request_context.web_research_requires_source_rendering()
         )
 
-    def _prepare(self, request: AgentRuntimeInput) -> AgentRuntimeInput:
-        try:
-            user_text = self.context.prepare_user_text(request.user_text)
-        except SkillRegistryError as exc:
-            raise AppError(
-                ErrorCode.POLICY_DENIED,
-                "该 Skill 不可用或当前 Run 已激活其他 Skill。",
-                status_code=403,
-                category="skill",
-                stage="activation",
-            ) from exc
-        return AgentRuntimeInput(history=request.history, user_text=user_text)
-
-    async def _aprepare(self, request: AgentRuntimeInput) -> AgentRuntimeInput:
+    async def _prepare(self, request: AgentRuntimeInput) -> AgentRuntimeInput:
         if self.context.skill_session is None:
             return request
         try:
@@ -165,34 +136,6 @@ class AgentRuntime:
             checkpoint_pause=pause,
         )
 
-    def invoke(self, request: AgentRuntimeInput) -> AgentRuntimeResult:
-        try:
-            request = self._prepare(request)
-            self.context.check_deadline()
-            result = self.agent.invoke(
-                {"messages": request.messages},
-                config=self._config(),
-                context=self.context,
-            )
-            self.context.check_deadline()
-        except TimeoutError as exc:
-            raise self._timeout_error(exc) from exc
-        return self._finish(result)
-
-    async def ainvoke(self, request: AgentRuntimeInput) -> AgentRuntimeResult:
-        try:
-            request = await self._aprepare(request)
-            self.context.check_deadline()
-            async with asyncio.timeout(self.context.remaining_seconds()):
-                result = await self.agent.ainvoke(
-                    {"messages": request.messages},
-                    config=self._config(),
-                    context=self.context,
-                )
-        except TimeoutError as exc:
-            raise self._timeout_error(exc) from exc
-        return self._finish(result)
-
     async def astream(
         self,
         request: AgentRuntimeInput,
@@ -200,7 +143,7 @@ class AgentRuntime:
         final_state: object | None = None
         terminal_buffering = False
         try:
-            request = await self._aprepare(request)
+            request = await self._prepare(request)
             terminal_buffering = self._requires_terminal_buffering()
             self.context.check_deadline()
             async with asyncio.timeout(self.context.remaining_seconds()):

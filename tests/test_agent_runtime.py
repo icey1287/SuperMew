@@ -62,7 +62,7 @@ from backend.providers import (
 )
 from backend.tools.contracts import new_tool_failure, new_tool_success
 from backend.web_research.contracts import WebEvidence, WebResearchResult
-from tests.support import TEST_MODEL_SNAPSHOT
+from tests.support import TEST_MODEL_SNAPSHOT, stream_result
 
 
 def test_tool_audit_key_never_fingerprints_argument_values():
@@ -1227,34 +1227,24 @@ class FakeCompiledAgent:
     def __init__(self):
         self.invocations = []
 
-    def invoke(self, payload, *, config, context):
-        self.invocations.append((payload, config, context))
-        return {"messages": [AIMessage(content="sync answer")]}
-
     async def astream(self, payload, *, stream_mode, config, context):
         self.invocations.append((payload, config, context))
         for chunk in ("stream ", "answer"):
             yield "messages", (AIMessageChunk(content=chunk), {})
         yield "values", {"messages": [AIMessage(content="stream answer")]}
 
-    async def ainvoke(self, payload, *, config, context):
-        await asyncio.sleep(0)
-        return {"messages": [AIMessage(content="async answer")]}
-
 
 class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_sync_and_stream_share_result_contract(self):
+    async def test_stream_emits_deltas_and_final_state(self):
         request_context, context = _context()
         agent = FakeCompiledAgent()
         runtime = AgentRuntime(agent=agent, context=context)
         request = AgentRuntimeInput(history=[], user_text="hello")
         try:
-            sync_result = runtime.invoke(request)
             events = [event async for event in runtime.astream(request)]
         finally:
             request_context.close()
 
-        self.assertEqual("sync answer", sync_result.content)
         self.assertEqual(
             ["stream ", "answer"],
             [item.content for item in events if item.type == "content"],
@@ -1376,141 +1366,111 @@ class ScriptedChatModel(BaseChatModel):
 
 class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_final_answer_http_request_explicitly_disables_tools(self):
-        for mode in ("sync", "async", "stream"):
-            for limit in (1, 5):
-                with self.subTest(mode=mode, limit=limit):
-                    requests = []
-                    tool_calls = []
+        for limit in (1, 5):
+            with self.subTest(limit=limit):
+                requests = []
+                tool_calls = []
 
-                    def respond(request: httpx.Request) -> httpx.Response:
-                        body = json.loads(request.content)
-                        requests.append(body)
-                        finishing = body.get("tool_choice") == "none"
-                        message = {"role": "assistant", "content": None}
-                        if finishing:
-                            message["content"] = "Summary from existing evidence"
-                        else:
-                            message["tool_calls"] = [
-                                {
-                                    "id": f"http-call-{len(requests)}",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "echo",
-                                        "arguments": json.dumps(
-                                            {"step": len(requests)}
-                                        ),
-                                    },
-                                }
-                            ]
-                        finish_reason = "stop" if finishing else "tool_calls"
-                        envelope = {
-                            "id": f"chatcmpl-offline-{len(requests)}",
-                            "model": "offline-budget-model",
-                            "created": 0,
-                        }
-                        if not body.get("stream"):
-                            return httpx.Response(
-                                200,
-                                json={
-                                    **envelope,
-                                    "object": "chat.completion",
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "message": message,
-                                            "finish_reason": finish_reason,
-                                        }
-                                    ],
+                def respond(request: httpx.Request) -> httpx.Response:
+                    body = json.loads(request.content)
+                    requests.append(body)
+                    finishing = body.get("tool_choice") == "none"
+                    message = {"role": "assistant", "content": None}
+                    if finishing:
+                        message["content"] = "Summary from existing evidence"
+                    else:
+                        message["tool_calls"] = [
+                            {
+                                "id": f"http-call-{len(requests)}",
+                                "type": "function",
+                                "function": {
+                                    "name": "echo",
+                                    "arguments": json.dumps({"step": len(requests)}),
                                 },
-                            )
-                        delta = dict(message)
-                        if "tool_calls" in delta:
-                            delta["tool_calls"] = [
-                                {"index": 0, **delta["tool_calls"][0]}
-                            ]
-                        chunks = [
-                            {
-                                **envelope,
-                                "object": "chat.completion.chunk",
-                                "choices": [
-                                    {"index": 0, "delta": delta, "finish_reason": None},
-                                ],
-                            },
-                            {
-                                **envelope,
-                                "object": "chat.completion.chunk",
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "delta": {},
-                                        "finish_reason": finish_reason,
-                                    },
-                                ],
-                            },
+                            }
                         ]
-                        stream = "".join(
-                            f"data: {json.dumps(chunk)}\n\n" for chunk in chunks
-                        )
-                        return httpx.Response(
-                            200,
-                            headers={"Content-Type": "text/event-stream"},
-                            content=stream + "data: [DONE]\n\n",
-                        )
-
-                    @tool("echo")
-                    def echo(step: int) -> str:
-                        """Return offline evidence for the final answer."""
-                        tool_calls.append(step)
-                        return new_tool_success(data={"step": step}).model_dump_json()
-
-                    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                        async with httpx.AsyncClient(
-                            transport=httpx.MockTransport(respond)
-                        ) as async_client:
-                            model = ChatOpenAI(
-                                model="offline-budget-model",
-                                api_key="offline-test-key",
-                                base_url="https://model.invalid/v1",
-                                max_retries=0,
-                                stream_usage=False,
-                                http_client=client,
-                                http_async_client=async_client,
-                            )
-                            request_context, _, runtime = self._runtime(
-                                model,
-                                [echo],
-                                budget=_graph_budget(max_model_calls=limit),
-                            )
-                            request = AgentRuntimeInput(
-                                history=[], user_text="Summarize available evidence"
-                            )
-                            try:
-                                if mode == "sync":
-                                    result = runtime.invoke(request)
-                                elif mode == "async":
-                                    result = await runtime.ainvoke(request)
-                                else:
-                                    events = [
-                                        event
-                                        async for event in runtime.astream(request)
-                                    ]
-                                    result = events[-1].result
-                            finally:
-                                request_context.close()
-                    self.assertEqual("Summary from existing evidence", result.content)
-                    self.assertEqual(limit, len(requests))
-                    self.assertEqual(list(range(1, limit)), tool_calls)
-                    self.assertEqual("none", requests[-1].get("tool_choice"))
-                    self.assertFalse(requests[-1].get("tools"))
-                    self.assertTrue(
-                        all(request.get("tools") for request in requests[:-1])
+                    finish_reason = "stop" if finishing else "tool_calls"
+                    envelope = {
+                        "id": f"chatcmpl-offline-{len(requests)}",
+                        "model": "offline-budget-model",
+                        "created": 0,
+                    }
+                    self.assertTrue(body.get("stream"))
+                    delta = dict(message)
+                    if "tool_calls" in delta:
+                        delta["tool_calls"] = [{"index": 0, **delta["tool_calls"][0]}]
+                    chunks = [
+                        {
+                            **envelope,
+                            "object": "chat.completion.chunk",
+                            "choices": [
+                                {"index": 0, "delta": delta, "finish_reason": None},
+                            ],
+                        },
+                        {
+                            **envelope,
+                            "object": "chat.completion.chunk",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": finish_reason,
+                                },
+                            ],
+                        },
+                    ]
+                    stream = "".join(
+                        f"data: {json.dumps(chunk)}\n\n" for chunk in chunks
                     )
-                    self.assertTrue(
-                        all(
-                            request.get("tool_choice") != "none"
-                            for request in requests[:-1]
-                        )
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Type": "text/event-stream"},
+                        content=stream + "data: [DONE]\n\n",
                     )
+
+                @tool("echo")
+                def echo(step: int) -> str:
+                    """Return offline evidence for the final answer."""
+                    tool_calls.append(step)
+                    return new_tool_success(data={"step": step}).model_dump_json()
+
+                with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(respond)
+                    ) as async_client:
+                        model = ChatOpenAI(
+                            model="offline-budget-model",
+                            api_key="offline-test-key",
+                            base_url="https://model.invalid/v1",
+                            max_retries=0,
+                            stream_usage=False,
+                            http_client=client,
+                            http_async_client=async_client,
+                        )
+                        request_context, _, runtime = self._runtime(
+                            model,
+                            [echo],
+                            budget=_graph_budget(max_model_calls=limit),
+                        )
+                        request = AgentRuntimeInput(
+                            history=[], user_text="Summarize available evidence"
+                        )
+                        try:
+                            result = await stream_result(runtime, request)
+                        finally:
+                            request_context.close()
+                self.assertEqual("Summary from existing evidence", result.content)
+                self.assertEqual(limit, len(requests))
+                self.assertEqual(list(range(1, limit)), tool_calls)
+                self.assertEqual("none", requests[-1].get("tool_choice"))
+                self.assertFalse(requests[-1].get("tools"))
+                self.assertTrue(all(request.get("tools") for request in requests[:-1]))
+                self.assertTrue(
+                    all(
+                        request.get("tool_choice") != "none"
+                        for request in requests[:-1]
+                    )
+                )
 
     async def test_final_response_projection_is_isolated_between_concurrent_runs(self):
         contexts = [
@@ -1569,45 +1529,6 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             for request_context, _ in contexts:
                 request_context.close()
-
-    def test_sync_runtime_reserves_final_model_call_for_summary(self):
-        calls = []
-
-        @tool("echo")
-        def echo() -> str:
-            """Return evidence for a summary."""
-            calls.append("echo")
-            return "evidence"
-
-        model = ScriptedChatModel(
-            responses=[
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "echo",
-                            "args": {},
-                            "id": "sync-call",
-                            "type": "tool_call",
-                        }
-                    ],
-                ),
-                AIMessage(content="Summary"),
-            ]
-        )
-        request_context, _, runtime = self._runtime(
-            model, [echo], budget=_graph_budget(max_model_calls=2)
-        )
-        try:
-            result = runtime.invoke(AgentRuntimeInput(history=[], user_text="research"))
-        finally:
-            request_context.close()
-        self.assertEqual("Summary", result.content)
-        self.assertEqual(["echo"], calls)
-        self.assertEqual(1, len(model.bound_tool_names))
-        self.assertIn(
-            "Do not call any more tools", "\n".join(model.received_system_messages[-1])
-        )
 
     async def test_last_model_call_summarizes_existing_results_without_tools(self):
         for fail_last_tool in (False, True):
@@ -1689,8 +1610,8 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             model, [echo], budget=_graph_budget(max_model_calls=5, max_tool_calls=1)
         )
         try:
-            result = await runtime.ainvoke(
-                AgentRuntimeInput(history=[], user_text="research")
+            result = await stream_result(
+                runtime, AgentRuntimeInput(history=[], user_text="research")
             )
         finally:
             request_context.close()
@@ -1714,8 +1635,8 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             model, [echo], budget=_graph_budget(max_model_calls=1)
         )
         try:
-            result = await runtime.ainvoke(
-                AgentRuntimeInput(history=[], user_text="research")
+            result = await stream_result(
+                runtime, AgentRuntimeInput(history=[], user_text="research")
             )
         finally:
             request_context.close()
@@ -1897,8 +1818,8 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
         request_context, context, runtime = self._runtime(model, [echo])
         try:
-            result = await runtime.ainvoke(
-                AgentRuntimeInput(history=[], user_text="use echo")
+            result = await stream_result(
+                runtime, AgentRuntimeInput(history=[], user_text="use echo")
             )
         finally:
             request_context.close()
@@ -1943,8 +1864,8 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             allowed_tools=frozenset({"allowed"}),
         )
         try:
-            result = await runtime.ainvoke(
-                AgentRuntimeInput(history=[], user_text="call forbidden")
+            result = await stream_result(
+                runtime, AgentRuntimeInput(history=[], user_text="call forbidden")
             )
         finally:
             request_context.close()
@@ -1999,35 +1920,30 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, exceeded.exception.run_limit)
         self.assertEqual([], calls)
 
-    async def test_empty_final_answer_is_a_provider_failure_in_every_mode(self):
-        for mode in ("sync", "async", "stream"):
-            with self.subTest(mode=mode):
-                model = ScriptedChatModel(responses=[AIMessage(content="   ")])
-                request_context, _, runtime = self._runtime(model, [])
-                self.addCleanup(request_context.close)
-                request = AgentRuntimeInput(history=[], user_text="answer")
-                with self.assertRaises(ProviderError) as failed:
-                    if mode == "sync":
-                        runtime.invoke(request)
-                    elif mode == "async":
-                        await runtime.ainvoke(request)
-                    else:
-                        async for event in runtime.astream(request):
-                            self.assertNotEqual("completed", event.type)
-                self.assertEqual(ProviderCode.MODEL_UNAVAILABLE, failed.exception.code)
+    async def test_empty_final_answer_is_a_provider_failure(self):
+        model = ScriptedChatModel(responses=[AIMessage(content="   ")])
+        request_context, _, runtime = self._runtime(model, [])
+        self.addCleanup(request_context.close)
+        request = AgentRuntimeInput(history=[], user_text="answer")
+        with self.assertRaises(ProviderError) as failed:
+            async for event in runtime.astream(request):
+                self.assertNotEqual("completed", event.type)
+        self.assertEqual(ProviderCode.MODEL_UNAVAILABLE, failed.exception.code)
 
     async def test_async_deadline_actively_times_out_model_call(self):
         class SlowAgent(FakeCompiledAgent):
-            async def ainvoke(self, payload, *, config, context):
+            async def astream(self, payload, **kwargs):
                 await asyncio.sleep(0.1)
-                return {"messages": [AIMessage(content="late")]}
+                yield "values", {"messages": [AIMessage(content="late")]}
 
         request_context, context = _context()
         context.deadline_at = asyncio.get_running_loop().time() + 0.02
         runtime = AgentRuntime(agent=SlowAgent(), context=context)
         try:
             with self.assertRaises(ProviderError) as raised:
-                await runtime.ainvoke(AgentRuntimeInput(history=[], user_text="hello"))
+                await stream_result(
+                    runtime, AgentRuntimeInput(history=[], user_text="hello")
+                )
         finally:
             request_context.close()
 
@@ -2035,7 +1951,8 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_model_timeout_keeps_model_timeout_code(self):
         class TimeoutAgent(FakeCompiledAgent):
-            async def ainvoke(self, payload, *, config, context):
+            async def astream(self, payload, **kwargs):
+                yield "values", {"messages": []}
                 raise TimeoutError("secret provider timeout")
 
         request_context, context = _context()
@@ -2043,7 +1960,9 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime = AgentRuntime(agent=TimeoutAgent(), context=context)
         try:
             with self.assertRaises(ProviderError) as raised:
-                await runtime.ainvoke(AgentRuntimeInput(history=[], user_text="hello"))
+                await stream_result(
+                    runtime, AgentRuntimeInput(history=[], user_text="hello")
+                )
         finally:
             request_context.close()
 
