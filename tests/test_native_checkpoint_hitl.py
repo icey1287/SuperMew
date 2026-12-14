@@ -179,16 +179,15 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=claimed.id,
             worker_id="worker-1",
             fencing_token=claimed.fencing_token,
-            checkpoint_id=f"checkpoint-{request_key}",
-            interrupt_id=f"interrupt-{request_key}",
-            interrupt_value={
-                "prompt": "请补充角色名",
-                "options": ["丹瑾", "丹恒"],
+            state={
+                "original_question": "这个角色是什么属性？",
+                "hitl_answers": [],
+                "hitl_prompt": "请补充角色名",
+                "hitl_options": ["丹瑾", "丹恒"],
                 "route": "clarify",
                 "retrieval_status": "needs_clarification",
+                "tenant_id": "default",
             },
-            state={"question": "这个角色是什么属性？", "runtime_context_id": "ctx"},
-            next_nodes=("await_hitl",),
         )
         return claimed, pause
 
@@ -198,14 +197,12 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             run_id=claimed.id,
             worker_id="worker-1",
             fencing_token=claimed.fencing_token,
-            checkpoint_id="checkpoint-request-1",
-            interrupt_id="interrupt-request-1",
-            interrupt_value={"prompt": "请补充角色名"},
-            state={"question": "这个角色是什么属性？"},
-            next_nodes=("await_hitl",),
+            state={"hitl_answers": [], "hitl_prompt": "不应替换已提交的问题"},
         )
 
-        self.assertEqual(pause.hitl_token, repeated.hitl_token)
+        self.assertEqual(pause, repeated)
+        self.assertEqual(["丹瑾", "丹恒"], repeated.options)
+        self.assertEqual("请补充角色名", repeated.prompt)
         with self.Session() as db:
             run = db.query(Run).filter(Run.id == claimed.id).one()
             message = (

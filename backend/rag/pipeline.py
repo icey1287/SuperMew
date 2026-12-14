@@ -153,18 +153,6 @@ def _pack_grader_docs(docs: List[dict]) -> EvidencePack:
     )
 
 
-def _is_hitl_result(result: dict | None) -> bool:
-    if not isinstance(result, dict):
-        return False
-    trace = result.get("rag_trace") or {}
-    status = result.get("retrieval_status") or trace.get("retrieval_status")
-    route = result.get("route") or trace.get("route")
-    return status in ("needs_clarification", "needs_scope_selection") or route in (
-        "clarify",
-        "scope_select",
-    )
-
-
 def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
     ctx = get_rag_runtime_context()
     ctx.emit_rag_step(

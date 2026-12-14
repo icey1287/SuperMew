@@ -358,11 +358,14 @@ class RunServiceTests(unittest.TestCase):
             run_id=claimed.id,
             worker_id="worker-1",
             fencing_token=claimed.fencing_token,
-            checkpoint_id="checkpoint-1",
-            interrupt_id="interrupt-1",
-            interrupt_value={"prompt": "请补充角色名"},
-            state={"question": "hello"},
-            next_nodes=("await_hitl",),
+            state={
+                "original_question": "hello",
+                "hitl_answers": [],
+                "hitl_prompt": "请补充角色名",
+                "hitl_options": [],
+                "route": "clarify",
+                "retrieval_status": "needs_clarification",
+            },
         )
         waiting = self.service.get_run(username="alice", run_id=claimed.id)
 

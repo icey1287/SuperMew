@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 
+from backend.rag.outcomes import needs_human_input
 from backend.agent.context import AgentRuntimeContext
 from backend.core.errors import AppError, ErrorCode
 from backend.providers import (
@@ -45,15 +46,6 @@ class CompiledAgent(Protocol):
         config: dict[str, int],
         context: AgentRuntimeContext,
     ) -> AsyncIterator[tuple[str, dict | tuple]]: ...
-
-
-def _is_hitl_trace(trace: Mapping[str, object] | None) -> bool:
-    if not trace:
-        return False
-    return trace.get("retrieval_status") in {
-        "needs_clarification",
-        "needs_scope_selection",
-    } or trace.get("route") in {"clarify", "scope_select"}
 
 
 @dataclass(frozen=True)
@@ -228,7 +220,7 @@ class AgentRuntime:
                     content = str(message.text)
                     if not content:
                         continue
-                    if _is_hitl_trace(self.context.request_context.peek_rag_trace()):
+                    if needs_human_input(self.context.request_context.peek_rag_trace()):
                         continue
                     terminal_buffering = (
                         terminal_buffering or self._requires_terminal_buffering()

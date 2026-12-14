@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 import re
 
 from langchain_core.tools import tool
@@ -137,18 +138,7 @@ def make_checkpointed_search_knowledge_base(
             worker_id=worker_id,
             fencing_token=fencing_token,
         )
-        pause = None
-        if outcome.pause is not None:
-            pause = {
-                "run_id": outcome.pause.run_id,
-                "checkpoint_id": outcome.pause.checkpoint_id,
-                "interrupt_id": outcome.pause.interrupt_id,
-                "hitl_token": outcome.pause.hitl_token,
-                "prompt": outcome.pause.prompt,
-                "options": outcome.pause.options,
-                "route": outcome.pause.route,
-                "retrieval_status": outcome.pause.retrieval_status,
-            }
+        pause = asdict(outcome.pause) if outcome.pause is not None else None
         return _render_rag_result(ctx, outcome.result, checkpoint_pause=pause)
 
     return search_knowledge_base

@@ -33,17 +33,10 @@ RAG Module 以同步 LangGraph 节点运行，正式 HITL 状态由 `HitlCheckpo
 - Query cache key 至少包含 model、revision、规范化 query、namespace、tenant 和 index version。只有成功且形状合法的向量可进入缓存。
 - Rerank malformed response、重复/越界 index、缺失或非有限 score 都是 typed Provider failure，不能表现为健康空检索。
 - `ProviderLoopBridge` Adapter 在 running event loop 中必须 fail fast，不能通过阻塞等待制造死锁。
-- 正式对话从 PostgreSQL 的 `run_checkpoints` 恢复。进程内的 LangGraph 测试图通过 `Command(resume=...)` 恢复。
-
-## 后续异步图迁移条件
-
-若未来把 checkpoint 图改为 async，必须一次性提供 async checkpoint saver、async start/resume/outcome，以及所有模型、检索、rewrite、grader、子问题和 HITL targeted retrieval 节点的 async Implementation。不得只切换 `graph.ainvoke()` 留下同步节点。
+- 检索图同步返回。需要用户澄清时，Run 将问题、选项、令牌和恢复状态写入 PostgreSQL。重复暂停读取已保存的数据。用户补充后，执行器加载同一个 Run 的模型快照，先做针对性检索，再继续回答。
 
 ## 结果
 
-未使用的 `PostgresSaver` 工厂及 `langgraph-checkpoint-postgres` 依赖已删除；
-既有 Alembic checkpoint 表迁移保留，历史数据库仍可沿完整迁移链升级。
-
 调用者跨越一个小的 Provider Runtime Interface，即获得连接池、查询语义、微批、缓存、并发限制、deadline、取消、重试和生命周期的 Leverage。模型与 HTTP 资源集中在一个 Module，提高 Locality；同步图只跨越一个明确的 bridge seam，不再决定 Provider 的运行方式。
 
-代价是进程内增加一个专用 loop 线程，且本地模型已经进入底层推理后仍不能硬取消。相比在每次调用创建 event loop，专用 owner loop 保持 AsyncClient 与微批状态稳定；相比当前立即迁移整张 async 图，它避免破坏同步 checkpointer 和持久 HITL 语义。
+代价是进程内增加一个专用 loop 线程，且本地模型已经进入底层推理后仍不能硬取消。相比在每次调用创建 event loop，专用 owner loop 保持 AsyncClient 与微批状态稳定；相比当前立即迁移整张 async 图，它避免破坏持久化 HITL 的恢复语义。

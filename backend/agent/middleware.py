@@ -41,6 +41,7 @@ from backend.providers import (
     ProviderPolicy,
     provider_executor,
 )
+from backend.rag.outcomes import needs_human_input
 from backend.tools.contracts import ToolResultV1, new_tool_failure
 from backend.web_research.citations import WebSourceLedgerError
 
@@ -1262,11 +1263,7 @@ class ClarificationHITLMiddleware(AgentMiddleware):
     @staticmethod
     def _observe(runtime):
         context = _runtime_context(runtime)
-        trace = context.request_context.peek_rag_trace() or {}
-        if trace.get("retrieval_status") in {
-            "needs_clarification",
-            "needs_scope_selection",
-        } or trace.get("route") in {"clarify", "scope_select"}:
+        if needs_human_input(context.request_context.peek_rag_trace()):
             context.record_trace("agent.waiting_input")
         return None
 
