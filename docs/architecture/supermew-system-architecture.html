@@ -5036,7 +5036,7 @@
         <path data-edge-from="user" data-edge-to="frontend" data-edge-label="HTTPS" data-edge-key="0" data-edge-id="user_frontend" data-composition-points="150,373;190,373" d="M 150 373 L 190 373" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="frontend" data-edge-to="api" data-edge-label="REST / SSE" data-edge-key="1" data-edge-id="frontend_api" data-composition-points="360,373;410,373" d="M 360 373 L 410 373" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="api" data-edge-to="run_engine" data-edge-label="启动或恢复" data-edge-key="2" data-edge-id="api_run" data-composition-points="590,373;640,373" d="M 590 373 L 640 373" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="run_engine" data-edge-to="providers" data-edge-label="读取模型快照" data-edge-key="3" data-edge-id="run_provider" data-composition-points="742.5,328;742.5,168" d="M 742.5 328 L 742.5 168" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="run_engine" data-edge-to="providers" data-edge-label="按角色选模型" data-edge-key="3" data-edge-id="run_provider" data-composition-points="742.5,328;742.5,168" d="M 742.5 328 L 742.5 168" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         <path data-edge-from="run_engine" data-edge-to="postgres" data-edge-label="提交消息与事件" data-edge-key="4" data-edge-id="run_postgres" data-composition-points="845,373;930,373" d="M 845 373 L 930 373" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         <path data-edge-from="run_engine" data-edge-to="rag" data-edge-label="拆分问题" data-edge-key="5" data-edge-id="run_rag" data-composition-points="845,373;887.5,373;887.5,134;930,134" d="M 845 373 L 879.5 373 Q 887.5 373 887.5 365 L 887.5 142 Q 887.5 134 895.5 134 L 930 134" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         <path data-edge-from="rag" data-edge-to="milvus" data-edge-label="混合检索" data-edge-key="6" data-edge-id="rag_milvus" data-composition-points="1135,134;1220,134" d="M 1135 134 L 1220 134" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
@@ -5205,9 +5205,9 @@
           <rect x="586" y="422" width="58" height="14" rx="3" class="c-mask"/>
           <text x="615" y="432" class="t-backend" font-size="8" text-anchor="middle">启动或恢复</text>
         </g>
-        <g data-detail="context" data-edge-from="run_engine" data-edge-to="providers" data-edge-label="读取模型快照" data-edge-key="3" data-edge-id="run_provider">
+        <g data-detail="context" data-edge-from="run_engine" data-edge-to="providers" data-edge-label="按角色选模型" data-edge-key="3" data-edge-id="run_provider">
           <rect x="708.7" y="308" width="67.6" height="14" rx="3" class="c-mask"/>
-          <text x="742.5" y="318" class="t-muted" font-size="8" text-anchor="middle">读取模型快照</text>
+          <text x="742.5" y="318" class="t-muted" font-size="8" text-anchor="middle">按角色选模型</text>
         </g>
         <g data-detail="context" data-edge-from="run_engine" data-edge-to="postgres" data-edge-label="提交消息与事件" data-edge-key="4" data-edge-id="run_postgres">
           <rect x="849.4" y="422" width="77.2" height="14" rx="3" class="c-mask"/>

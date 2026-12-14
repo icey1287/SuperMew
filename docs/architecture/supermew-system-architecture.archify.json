@@ -202,7 +202,7 @@
       "id": "run_provider",
       "from": "run_engine",
       "to": "providers",
-      "label": "读取模型快照"
+      "label": "按角色选模型"
     },
     {
       "id": "run_postgres",
