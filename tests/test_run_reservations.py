@@ -37,10 +37,14 @@ class RunReservationTests(unittest.TestCase):
             thread_id=thread_id,
             message=message,
             idempotency_key=key,
-            request_hash=hash_run_request(message),
             model_snapshot=TEST_MODEL_SNAPSHOT,
             **kwargs,
         )
+
+    def test_reservation_reads_model_identity_from_the_snapshot(self):
+        run = self.reserve("model-identity").run
+        self.assertEqual("answer-model", run.model_name)
+        self.assertEqual(TEST_MODEL_SNAPSHOT.catalog_hash, run.model_catalog_hash)
 
     def test_same_key_and_hash_returns_same_run_without_duplicate_messages(self):
         first = self.reserve("request-1")
@@ -112,15 +116,19 @@ class RunReservationTests(unittest.TestCase):
         self.assertEqual(RunStatus.PENDING, second.run.status)
 
     def test_security_context_participates_in_request_idempotency_hash(self):
-        base = hash_run_request("hello")
+        base = hash_run_request(
+            "hello", model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash
+        )
         approved = hash_run_request(
             "hello",
+            model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
             tenant_id="tenant-a",
             channel="run",
             approved_tools=frozenset({"export_report"}),
         )
         other_channel = hash_run_request(
             "hello",
+            model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
             tenant_id="tenant-a",
             channel="worker",
             approved_tools=frozenset({"export_report"}),

@@ -33,10 +33,7 @@ from backend.db.models import (
 from backend.events.generated.run_event_v1 import RunEventType, RunEventV1
 from backend.events.journal import append_event_in_session
 from backend.infra.database import SessionLocal
-from backend.model_control import (
-    EMPTY_MODEL_CATALOG_SNAPSHOT,
-    ModelCatalogSnapshot,
-)
+from backend.model_control import ModelCatalogSnapshot, ModelRole
 from backend.rag.checkpoint_state import link_final_evidence
 from backend.runs.state import (
     ACTIVE_RUN_STATUSES,
@@ -116,8 +113,7 @@ class RunExecutionSnapshot:
 def hash_run_request(
     message: str,
     *,
-    model_name: str = "",
-    model_catalog_hash: str = EMPTY_MODEL_CATALOG_SNAPSHOT.catalog_hash,
+    model_catalog_hash: str,
     tenant_id: str = "default",
     channel: str = "run",
     approved_tools: frozenset[str] = frozenset(),
@@ -126,7 +122,6 @@ def hash_run_request(
     payload = json.dumps(
         {
             "message": message,
-            "model_name": model_name,
             "model_catalog_hash": model_catalog_hash,
             "tenant_id": tenant_id,
             "channel": channel,
@@ -337,9 +332,7 @@ class RunRepository:
         thread_id: str,
         message: str,
         idempotency_key: str,
-        request_hash: str | None = None,
         expected_thread_version: int | None = None,
-        model_name: str = "",
         model_snapshot: ModelCatalogSnapshot,
         on_disconnect: str | None = None,
         multitask_strategy: MultitaskStrategy | str | None = None,
@@ -361,9 +354,8 @@ class RunRepository:
             maximum=32,
         )
         normalized_approved_tools = self._approved_tools(approved_tools)
-        calculated_hash = request_hash or hash_run_request(
+        calculated_hash = hash_run_request(
             message,
-            model_name=model_name,
             model_catalog_hash=model_snapshot.catalog_hash,
             tenant_id=normalized_tenant,
             channel=normalized_channel,
@@ -439,7 +431,7 @@ class RunRepository:
                     status=initial_status,
                     idempotency_key=key,
                     request_hash=calculated_hash,
-                    model_name=model_name,
+                    model_name=model_snapshot.require(ModelRole.ANSWER).model_name,
                     model_catalog_hash=model_snapshot.catalog_hash,
                     model_snapshot_json=model_snapshot.model_dump(mode="json"),
                     on_disconnect=on_disconnect or settings.disconnect_policy,

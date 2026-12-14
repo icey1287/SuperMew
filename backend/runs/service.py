@@ -45,14 +45,12 @@ class RunService:
         model_snapshot = self.model_control.runtime_snapshot(
             required_roles=frozenset({ModelRole.ANSWER})
         )
-        answer_model = model_snapshot.require(ModelRole.ANSWER)
         return self.repository.reserve(
             username=username,
             thread_id=thread_id,
             message=compact_message,
             idempotency_key=idempotency_key,
             expected_thread_version=expected_thread_version,
-            model_name=answer_model.model_name,
             model_snapshot=model_snapshot,
             on_disconnect=on_disconnect,
             multitask_strategy=multitask_strategy,

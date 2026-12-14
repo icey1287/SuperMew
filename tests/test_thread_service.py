@@ -13,7 +13,7 @@ from backend.core.errors import AppError, ErrorCode
 from backend.db.models import Base, Message, Thread, Run, User
 from backend.runs.repository import RunRepository
 from backend.runs.service import RunService
-from tests.support import static_model_control
+from tests.support import TEST_MODEL_SNAPSHOT, static_model_control
 from backend.runs.state import RunStatus
 from backend.threads.contracts import THREAD_ID_PATTERN
 from backend.threads.service import ThreadService
@@ -193,6 +193,9 @@ def test_delete_fails_closed_for_every_nonterminal_status(
                 id=f"run_{run_status}",
                 thread_ref_id=thread.id,
                 user_id=user.id,
+                model_name=TEST_MODEL_SNAPSHOT.require("answer").model_name,
+                model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
+                model_snapshot_json=TEST_MODEL_SNAPSHOT.model_dump(mode="json"),
                 status=run_status,
                 idempotency_key=f"request-{run_status}",
                 request_hash="a" * 64,
@@ -224,6 +227,9 @@ def test_delete_is_owner_scoped_and_allows_terminal_history(
                 id="run_terminal",
                 thread_ref_id=thread.id,
                 user_id=user.id,
+                model_name=TEST_MODEL_SNAPSHOT.require("answer").model_name,
+                model_catalog_hash=TEST_MODEL_SNAPSHOT.catalog_hash,
+                model_snapshot_json=TEST_MODEL_SNAPSHOT.model_dump(mode="json"),
                 status=RunStatus.SUCCEEDED.value,
                 idempotency_key="request-terminal",
                 request_hash="b" * 64,
