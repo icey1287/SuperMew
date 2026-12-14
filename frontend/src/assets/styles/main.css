@@ -3275,6 +3275,7 @@ html[data-theme='light'] .btn-primary {
 }
 
 .upload-progress-header small {
+  font-variant-numeric: tabular-nums;
   margin-top: 3px;
   color: var(--muted);
   font-size: 7px;
@@ -3334,6 +3335,7 @@ html[data-theme='light'] .btn-primary {
   color: var(--mint);
 }
 
+.upload-progress-header .upload-error,
 .upload-step-failed .upload-step-label,
 .upload-step-failed .upload-step-message {
   color: var(--danger);

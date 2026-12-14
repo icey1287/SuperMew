@@ -66,7 +66,9 @@
           <strong v-if="!uploadName && documentStore.uploadFilename">{{
             documentStore.uploadFilename
           }}</strong>
-          <strong>{{ documentStore.uploadProgress || '上传进度' }}</strong>
+          <strong :class="{ 'upload-error': hasFailed }">{{
+            documentStore.uploadProgress || '上传进度'
+          }}</strong>
           <template v-if="vectors">
             <small
               >已计算 {{ vectors.encoded }} / {{ vectors.total }} · 已写入 {{ vectors.written }} /
@@ -106,7 +108,12 @@
           <div class="upload-step-bar">
             <div class="upload-step-fill" :style="{ width: step.percent + '%' }"></div>
           </div>
-          <div v-if="step.message" class="upload-step-message">{{ step.message }}</div>
+          <div
+            v-if="step.message && !documentStore.uploadProgress.startsWith(step.message)"
+            class="upload-step-message"
+          >
+            {{ step.message }}
+          </div>
         </div>
       </div>
     </div>
@@ -157,6 +164,9 @@ const estimate = computed(() => {
   return `${rate} 片段/秒 · 预计剩余 ${formatRemaining(eta)}`;
 });
 
+const hasFailed = computed(() =>
+  documentStore.uploadSteps.some((step) => step.status === 'failed')
+);
 const completedSteps = computed(
   () => documentStore.uploadSteps.filter((step) => step.status === 'completed').length
 );

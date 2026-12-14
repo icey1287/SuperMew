@@ -66,5 +66,14 @@ describe('UploadSection', () => {
       expect(text).not.toMatch(/片段\/秒|估算中|预计剩余/);
     }
     expect(store.vectorProgress).toBeNull();
+
+    const message = '入库失败，单个片段的向量计算超时（EMBEDDING_TIMEOUT）';
+    const steps = store.createUploadSteps();
+    steps[4] = { ...steps[4], status: 'failed', message };
+    store.uploadProgressCollapsed = false;
+    await render({ status: 'failed', message, steps });
+    expect(root.textContent?.match(/EMBEDDING_TIMEOUT/g)).toHaveLength(1);
+    expect(root.querySelector('.upload-step-failed')).not.toBeNull();
+    expect(root.querySelector('.upload-error')?.textContent).toBe(message);
   });
 });
