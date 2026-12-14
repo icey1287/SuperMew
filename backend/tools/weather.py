@@ -3,7 +3,7 @@ import time
 from typing import Optional
 
 import requests
-from langchain_core.tools import tool
+from langchain_core.tools import BaseTool, tool
 
 from backend.runs.request_context import RunRequestContext
 from backend.providers import (
@@ -155,7 +155,7 @@ def get_current_weather_tool(location: str, extensions: Optional[str] = "base") 
     return get_current_weather(location, extensions)
 
 
-def make_weather_tool(ctx: RunRequestContext):
+def make_weather_tool(ctx: RunRequestContext) -> BaseTool:
     """Build a request-owned weather Adapter with Run deadline/cancellation."""
 
     @tool("get_current_weather")

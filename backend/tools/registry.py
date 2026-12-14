@@ -19,7 +19,7 @@ from functools import wraps
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
@@ -27,6 +27,9 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.runnables.config import ContextThreadPoolExecutor
 
 from backend.tools.contracts import ToolResultV1, new_tool_failure, new_tool_success
+
+if TYPE_CHECKING:
+    from backend.runs.request_context import RunRequestContext
 
 
 _TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
@@ -225,7 +228,7 @@ class ToolAccess:
             )
 
 
-ToolFactory = Callable[[object], BaseTool]
+ToolFactory = Callable[["RunRequestContext"], BaseTool]
 
 
 def _descriptor_copy(descriptor: ToolDescriptor) -> ToolDescriptor:
@@ -331,10 +334,10 @@ def _exception_failure_text(
 
 def _validate_result(
     descriptor: ToolDescriptor,
-    result: Any,
+    result: object,
     *,
     duration_ms: int,
-) -> Any:
+) -> str:
     if isinstance(result, ToolResultV1):
         payload = result.model_dump(mode="json")
         try:
@@ -436,7 +439,7 @@ def _govern_base_tool(
 ) -> BaseTool:
     descriptor = registration.descriptor
 
-    def invoke(**kwargs):
+    def invoke(**kwargs: object) -> str:
         started = time.monotonic()
         if not registration.gate.acquire(timeout=descriptor.timeout):
             return _failure_text(
@@ -474,7 +477,7 @@ def _govern_base_tool(
         duration_ms = int((time.monotonic() - started) * 1000)
         return _validate_result(descriptor, result, duration_ms=duration_ms)
 
-    async def ainvoke(**kwargs):
+    async def ainvoke(**kwargs: object) -> str:
         loop = asyncio.get_running_loop()
         started = loop.time()
         acquired = False
@@ -707,7 +710,7 @@ class ToolRegistry:
 
     def bind(
         self,
-        request_context: object,
+        request_context: RunRequestContext,
         access: ToolAccess,
     ) -> ToolSession:
         with self._lock:
@@ -729,12 +732,12 @@ class ToolSession:
     def __init__(
         self,
         *,
-        request_context: object,
+        request_context: RunRequestContext,
         registrations: Mapping[str, _RegisteredTool],
     ) -> None:
         self._request_context = request_context
         self._registrations = dict(registrations)
-        self._adapters: dict[str, object] = {}
+        self._adapters: dict[str, BaseTool] = {}
         self._lock = threading.RLock()
         self._authorized_names = frozenset(self._registrations)
         self._skill_scope = self._authorized_names
@@ -761,7 +764,7 @@ class ToolSession:
             return frozenset(self._executable_names)
 
     @property
-    def tools(self) -> tuple[object, ...]:
+    def tools(self) -> tuple[BaseTool, ...]:
         """Return every authorized Adapter for graph compilation.
 
         Deferred Adapters are intentionally included.  Model schema filtering
@@ -771,7 +774,7 @@ class ToolSession:
         with self._lock:
             return tuple(self._adapter(name) for name in sorted(self._authorized_names))
 
-    def _adapter(self, name: str) -> object:
+    def _adapter(self, name: str) -> BaseTool:
         with self._lock:
             if name not in self._authorized_names:
                 raise PermissionError(
@@ -802,7 +805,7 @@ class ToolSession:
         with self._lock:
             return name in self._executable_names
 
-    def resolve(self, name: str) -> object:
+    def resolve(self, name: str) -> BaseTool:
         if not self.is_allowed(name):
             raise PermissionError(f"tool is not executable in this session: {name}")
         return self._adapter(name)

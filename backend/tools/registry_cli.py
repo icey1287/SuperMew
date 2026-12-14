@@ -44,7 +44,7 @@ def _load_skills() -> SkillRegistry:
     )
 
 
-def _access(args) -> tuple[ToolAccess, SkillAccess]:
+def _access(args: argparse.Namespace) -> tuple[ToolAccess, SkillAccess]:
     roles = frozenset(args.role or ["user"])
     configured = configured_secret_names(tool_registry)
     requested = frozenset(args.secret_name)
@@ -83,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "version": descriptor.version,
                     "group": descriptor.group,
                     "description": descriptor.description,
-                    "exposure": tool_registry.exposure(name).value,
+                    "exposure": tool_registry.exposure(name),
                 }
                 for name in tool_registry.names
                 if (descriptor := tool_registry.describe(name, tool_access)) is not None

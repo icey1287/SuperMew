@@ -28,11 +28,11 @@ from backend.tools.sql import (
 )
 from backend.tools.web import (
     WEB_RESEARCH_METADATA_KEYS,
-    WebResearchRuntime,
     make_web_fetch,
     make_web_search,
 )
 from backend.tools.weather import make_weather_tool
+from backend.web_research.runtime import WebResearchRuntime
 
 
 class _StrictInput(BaseModel):

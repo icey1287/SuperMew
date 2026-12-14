@@ -37,6 +37,9 @@ def test_registry_cli_requires_explicit_private_data_policy(monkeypatch, capsys)
     assert main(["list-tools", "--role", "admin"]) == 0
     default_tools = json.loads(capsys.readouterr().out)["tools"]
     assert "sql_query" not in {item["name"] for item in default_tools}
+    exposure = {item["name"]: item["exposure"] for item in default_tools}
+    assert exposure["search_knowledge_base"] == "resident"
+    assert exposure["tool_search"] == "control"
 
     assert (
         main(
