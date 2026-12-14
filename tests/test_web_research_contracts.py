@@ -139,7 +139,6 @@ def test_search_projection_contains_only_compact_source_fields() -> None:
         "citations",
         "citation_id",
         "citation_token",
-        "content_sha256",
         "content",
         "evidence_id",
         "retrieved_at",
