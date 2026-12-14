@@ -25,7 +25,6 @@ export interface RetrievedChunk {
 
 export interface RetrievalTargetTrace {
   collection_name: string;
-  mode: 'hybrid' | 'dense_fallback';
   hit_count: number;
 }
 
@@ -95,7 +94,6 @@ export interface RagTraceFields {
   post_rerank_count?: number;
   post_threshold_count?: number;
   retrieval_empty?: boolean;
-  retrieval_degraded_code?: string;
   provider_error_code?: string;
   provider_error_stage?: string;
   coverage_gap_codes?: string[];

@@ -42,13 +42,11 @@ class RagTraceSchemaTests(unittest.TestCase):
                 "retrieval_target_results": [
                     {
                         "collection_name": "embeddings_collection_catalog_v1",
-                        "mode": "hybrid",
                         "hit_count": 3,
                         "raw_filter": "must-not-persist",
                     },
                     {
                         "collection_name": "archive_catalog_v1",
-                        "mode": "hybrid",
                         "hit_count": 0,
                     },
                 ],

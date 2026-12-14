@@ -32,7 +32,7 @@ SuperMew 的 Thread、Run、Event、Document Version 与认证生命周期都以
 
 唯一允许的延迟清理是 Document Version 原子发布后 previous current 的固定 1 小时 grace。该规则封装在 `DocumentCatalog` Implementation 内，不是配置项，也不暴露给调用者。用户主动删除、失败、取消、dead-letter 与候选覆盖全部立即进入可领取的物理清理。
 
-Provider 的能力降级不是版本回退：例如 Hybrid 明确不受支持时改用 Dense、Rerank 失败时保留召回排序，仍属于同一正式 RAG Interface，并且必须在 RAG Trace 中显式记录。任何未声明、静默或指向另一套 Implementation 的 fallback 均不允许。
+Milvus 的正式检索路径固定使用向量和 BM25 混合召回。缺失索引或集合会产生可见故障。System One 失败时交给 Grader，Rerank 失败时保留召回排序，两者均记录降级原因。
 
 ## 不变量
 

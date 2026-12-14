@@ -106,8 +106,8 @@ def main() -> int:
         with store.session() as client:
             client.flush(collection_name=collection)
             # A shorter query must not close the in-flight writer's channel.
-            with store.search_session() as other:
-                if not other.has_collection():
+            with store.session() as other:
+                if not other.has_collection(collection):
                     raise AssertionError(
                         "overlapping session cannot see the collection"
                     )
@@ -123,23 +123,21 @@ def main() -> int:
             ),
             eq_filter("chunk_level", 3),
         )
-        with store.search_session() as search:
-            dense = search.dense_retrieve(
-                [1.0, 0.0, 0.0, 0.0],
-                top_k=2,
-                filter_expr=retrieval_filter,
-            )
-            hybrid = search.hybrid_retrieve(
-                [1.0, 0.0, 0.0, 0.0],
-                "alpha architecture",
-                top_k=2,
-                filter_expr=retrieval_filter,
-            )
-        if not dense or dense[0]["chunk_id"] != "chunk-alpha":
-            raise AssertionError(f"unexpected dense result: {dense!r}")
+        # 保持向量不变。无词项命中时应选 beta，给出 alpha 的精确词项后由 BM25 扭转排名。
+        beta_vector = [0.0, 1.0, 0.0, 0.0]
+        vector_match = store.hybrid_retrieve(
+            beta_vector, "unmatchedlexeme", top_k=2, filter_expr=retrieval_filter
+        )
+        hybrid = store.hybrid_retrieve(
+            beta_vector, "alpha architecture", top_k=2, filter_expr=retrieval_filter
+        )
+        if not vector_match or vector_match[0]["chunk_id"] != "chunk-beta":
+            raise AssertionError(f"unexpected vector ranking: {vector_match!r}")
         if not hybrid or hybrid[0]["chunk_id"] != "chunk-alpha":
             raise AssertionError(f"unexpected hybrid result: {hybrid!r}")
-
+        for hits in (vector_match, hybrid):
+            if {hit["chunk_id"] for hit in hits} != {"chunk-alpha", "chunk-beta"}:
+                raise AssertionError("unexpected cross-tenant or incomplete results")
         if any(hit["acl_tags"] != ["public"] for hit in hybrid):
             raise AssertionError("Milvus ARRAY tags were lost")
 
@@ -182,7 +180,7 @@ def main() -> int:
                 {
                     "client": f"pymilvus:{pymilvus.__version__}",
                     "deleted": deleted,
-                    "dense_top": dense[0]["chunk_id"],
+                    "vector_match_top": vector_match[0]["chunk_id"],
                     "hybrid_top": hybrid[0]["chunk_id"],
                     "insert_count": inserted["insert_count"],
                 },

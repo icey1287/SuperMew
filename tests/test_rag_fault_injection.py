@@ -93,21 +93,16 @@ class RagFaultInjectionTests(unittest.TestCase):
         self.assertNotIn("secret", raised.exception.message)
         self.assertNotIn("secret", str(raised.exception.safe_details))
 
-    def test_vector_failure_does_not_trigger_dense_fallback_or_no_knowledge(self):
+    def test_vector_failure_is_not_reported_as_no_knowledge(self):
         utils = self._utils()
 
         class Store(FakeMilvusStore):
             def __init__(self):
                 self.hybrid_calls = 0
-                self.dense_calls = 0
 
             def hybrid_retrieve(self, **kwargs):
                 self.hybrid_calls += 1
                 raise ConnectionError("secret milvus address")
-
-            def dense_retrieve(self, **kwargs):
-                self.dense_calls += 1
-                return []
 
         store = Store()
         utils._embedding_service = _HealthyEmbedding()
@@ -118,7 +113,6 @@ class RagFaultInjectionTests(unittest.TestCase):
 
         self.assertEqual(ProviderCode.VECTOR_STORE_UNAVAILABLE, raised.exception.code)
         self.assertEqual(2, store.hybrid_calls)
-        self.assertEqual(0, store.dense_calls)
 
     def test_malformed_vector_response_is_typed_provider_failure(self):
         utils = self._utils()
@@ -141,9 +135,6 @@ class RagFaultInjectionTests(unittest.TestCase):
         class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
                 return []
-
-            def dense_retrieve(self, **kwargs):
-                raise AssertionError("dense fallback is not expected")
 
         utils._embedding_service = _HealthyEmbedding()
         utils._milvus_manager = Store()
@@ -270,7 +261,7 @@ class RagFaultInjectionTests(unittest.TestCase):
         self.assertFalse(result["meta"]["retrieval_empty"])
         self.assertFalse(result["meta"]["rerank_threshold_applied"])
 
-    def test_dense_fallback_reuses_the_same_vector_stage_deadline(self):
+    def test_hybrid_retry_reuses_the_same_vector_stage_deadline(self):
         utils = self._utils()
 
         class Clock:
@@ -283,15 +274,14 @@ class RagFaultInjectionTests(unittest.TestCase):
                 self.now += seconds
 
         clock = Clock()
-        dense_timeouts = []
+        timeouts = []
 
         class Store(FakeMilvusStore):
             def hybrid_retrieve(self, **kwargs):
-                clock.now = 9.0
-                raise utils.HybridRetrievalUnsupported()
-
-            def dense_retrieve(self, **kwargs):
-                dense_timeouts.append(kwargs["timeout"])
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) == 1:
+                    clock.now = 9.0
+                    raise ConnectionError("retry on the same budget")
                 return []
 
         utils._embedding_service = _HealthyEmbedding()
@@ -305,8 +295,8 @@ class RagFaultInjectionTests(unittest.TestCase):
             result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual([], result["docs"])
-        self.assertEqual(1, len(dense_timeouts))
-        self.assertLessEqual(dense_timeouts[0], 1.0)
+        self.assertEqual(2, len(timeouts))
+        self.assertLessEqual(timeouts[1], 1.0)
 
 
 if __name__ == "__main__":

@@ -45,7 +45,6 @@ class RetrievalTargetTrace(StrictSchema):
         max_length=160,
         pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,159}$",
     )
-    mode: Literal["hybrid", "dense_fallback"]
     hit_count: int = Field(ge=0)
 
 
@@ -101,7 +100,6 @@ class RagSubTrace(StrictSchema):
     post_rerank_count: Optional[int] = None
     post_threshold_count: Optional[int] = None
     retrieval_empty: Optional[bool] = None
-    retrieval_degraded_code: Optional[str] = None
     provider_error_code: Optional[str] = None
     provider_error_stage: Optional[str] = None
     coverage_gap_codes: Optional[List[str]] = None

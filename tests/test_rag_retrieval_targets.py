@@ -1,7 +1,7 @@
-from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
+from pymilvus.exceptions import ErrorCode, MilvusException
 
 from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
 from backend.indexing import milvus_client
@@ -64,31 +64,16 @@ class Embedding:
 
 
 class TargetStore:
-    def __init__(self, *, exists=True, hybrid=None, hybrid_error=None, dense=None):
-        self.exists = exists
+    def __init__(self, *, hybrid=None, hybrid_error=None):
         self.hybrid = list(hybrid or [])
         self.hybrid_error = hybrid_error
-        self.dense = list(dense or [])
-        self.has_calls = 0
         self.hybrid_calls = []
-        self.dense_calls = []
-
-    def search_session(self):
-        return nullcontext(self)
-
-    def has_collection(self):
-        self.has_calls += 1
-        return self.exists
 
     def hybrid_retrieve(self, **kwargs):
         self.hybrid_calls.append(kwargs)
         if self.hybrid_error:
             raise self.hybrid_error
         return list(self.hybrid)
-
-    def dense_retrieve(self, **kwargs):
-        self.dense_calls.append(kwargs)
-        return list(self.dense)
 
 
 class RoutedStore:
@@ -142,33 +127,43 @@ def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
     assert result["meta"]["retrieval_target_count"] == 1
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_one_client_per_target_including_collection_check_and_dense_fallback(fallback):
+def test_one_hybrid_call_per_target_without_existence_probe():
     utils = _utils()
     utils._milvus_manager = milvus_client.MilvusStore()
     with patch.object(milvus_client, "MilvusClient") as connect:
         client = connect.return_value
-        client.has_collection.return_value = True
-        if fallback:
-            client.hybrid_search.side_effect = milvus_client.FunctionsTypeException(
-                message="BM25 unavailable"
-            )
         client.hybrid_search.return_value = [[]]
-        client.search.return_value = [[]]
         result = utils.retrieve_documents(
             "question",
             tenant_id="tenant-a",
             retrieval_snapshot=_snapshot(_target("catalog_v1")),
         )
-
     connect.assert_called_once()
-    client.has_collection.assert_called_once_with("catalog_v1")
+    client.has_collection.assert_not_called()
     client.hybrid_search.assert_called_once()
-    assert client.search.call_count == int(fallback)
+    client.search.assert_not_called()
     client.close.assert_called_once()
-    assert result["meta"]["retrieval_mode"] == (
-        "dense_fallback" if fallback else "hybrid"
-    )
+    assert result["meta"]["retrieval_mode"] == "hybrid"
+
+
+def test_index_not_found_is_an_explicit_failure_even_if_dense_search_would_succeed():
+    utils = _utils()
+    utils._milvus_manager = milvus_client.MilvusStore()
+    with patch.object(milvus_client, "MilvusClient") as connect:
+        client = connect.return_value
+        client.hybrid_search.side_effect = MilvusException(
+            code=ErrorCode.INDEX_NOT_FOUND, message="index missing"
+        )
+        client.search.return_value = [[]]
+        with pytest.raises(ProviderError) as raised:
+            utils.retrieve_documents(
+                "question",
+                tenant_id="tenant-a",
+                retrieval_snapshot=_snapshot(_target("catalog_v1")),
+            )
+    assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
+    client.search.assert_not_called()
+    assert client.close.call_count == connect.call_count
 
 
 def test_pre_resolved_snapshot_skips_catalog_resolution():
@@ -274,48 +269,30 @@ def test_multiple_catalog_collections_are_routed_and_deduplicated():
     assert result["meta"]["recall_count"] == 4
     assert result["meta"]["deduplicated_recall_count"] == 3
     assert result["meta"]["retrieval_target_results"] == [
-        {"collection_name": "catalog_v1", "mode": "hybrid", "hit_count": 2},
-        {"collection_name": "archive_catalog_v1", "mode": "hybrid", "hit_count": 2},
+        {"collection_name": "catalog_v1", "hit_count": 2},
+        {"collection_name": "archive_catalog_v1", "hit_count": 2},
     ]
     assert len(utils._embedding_service.calls) == 1
 
 
-def test_multi_collection_hybrid_fallback_is_isolated_to_one_target():
+def test_missing_collection_never_turns_partial_recall_into_a_success():
     utils = _utils()
-    first = _target("catalog_a")
-    second = _target("catalog_b")
-    first_store = TargetStore(hybrid=[_doc("a-1", "alpha")])
-    second_store = TargetStore(
-        hybrid_error=utils.HybridRetrievalUnsupported(),
-        dense=[_doc("b-1", "beta")],
-    )
-    utils._document_retrieval_scope = Scope(_snapshot(first, second))
+    primary, archive = _target("current"), _target("archive")
+    utils._document_retrieval_scope = Scope(_snapshot(primary, archive))
     utils._embedding_service = Embedding()
-    utils._milvus_manager = RoutedStore(
-        {"catalog_a": first_store, "catalog_b": second_store}
+    current = TargetStore(hybrid=[_doc("v2::hit", "evidence")])
+    missing = TargetStore(
+        hybrid_error=MilvusException(code=100, message="collection not found")
     )
-
-    result = utils.retrieve_documents("question", top_k=3, tenant_id="tenant-a")
-
-    assert [item["chunk_id"] for item in result["docs"]] == ["a-1", "b-1"]
-    assert first_store.dense_calls == []
-    assert len(second_store.dense_calls) == 1
-    assert result["meta"]["retrieval_mode"] == "hybrid_dense_fusion"
-    assert result["meta"]["retrieval_degraded_code"] == ("HYBRID_RETRIEVAL_DEGRADED")
-
-
-def test_required_missing_collection_is_typed_provider_failure():
-    utils = _utils()
-    utils._document_retrieval_scope = Scope(_snapshot(_target("required")))
-    utils._embedding_service = Embedding()
-    store = TargetStore(exists=False)
-    utils._milvus_manager = RoutedStore({"required": store})
+    utils._milvus_manager = RoutedStore({"current": current, "archive": missing})
 
     with pytest.raises(ProviderError) as raised:
         utils.retrieve_documents("question", top_k=1, tenant_id="tenant-a")
 
     assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
-    assert store.has_calls == 2
+    assert len(current.hybrid_calls) == 1
+    assert len(missing.hybrid_calls) == 2
+    assert len(utils._embedding_service.calls) == 1
 
 
 def test_catalog_failure_is_typed_before_embedding_and_never_becomes_empty():

@@ -1,7 +1,6 @@
 import importlib.util
 import os
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +13,6 @@ from tests.support import TEST_MODEL_SNAPSHOT
 from backend.documents import retrieval as retrieval_module
 from backend.documents.retrieval import RetrievalSnapshot, RetrievalTarget
 from backend.indexing import milvus_client, parent_chunk_store
-from backend.indexing.milvus_client import HybridRetrievalUnsupported
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,24 +28,13 @@ class FakeEmbeddingService:
 
 
 class FakeMilvusStore:
-    hybrid_error_type = HybridRetrievalUnsupported
-
     def with_collection(self, collection_name):
         return self
 
-    def search_session(self):
-        return nullcontext(self)
-
-    def has_collection(self):
-        return True
-
     def hybrid_retrieve(self, **kwargs):
-        raise self.hybrid_error_type("hybrid unavailable")
-
-    def dense_retrieve(self, **kwargs):
         return [
             {
-                "text": "fallback result",
+                "text": "hybrid result",
                 "filename": "doc.md",
                 "page_number": 1,
                 "chunk_id": "chunk-1",
@@ -144,7 +131,7 @@ class RagLatencyGuardTests(unittest.TestCase):
                 self.assertEqual(expected, count)
                 self.assertEqual(source, meta["candidate_k_source"])
 
-    def test_dense_fallback_reuses_the_query_embedding(self):
+    def test_hybrid_retrieval_embeds_the_query_once(self):
         utils, embedding_service = load_utils(
             {
                 "RERANK_MODEL": "",
@@ -157,7 +144,7 @@ class RagLatencyGuardTests(unittest.TestCase):
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual(1, embedding_service.calls)
-        self.assertEqual("dense_fallback", result["meta"]["retrieval_mode"])
+        self.assertEqual("hybrid", result["meta"]["retrieval_mode"])
         self.assertEqual(1, len(result["docs"]))
 
     def test_retrieval_uses_query_embedding_semantics(self):
@@ -193,7 +180,7 @@ class RagLatencyGuardTests(unittest.TestCase):
         self.assertEqual(1, len(embedding.calls))
         self.assertEqual("query text", embedding.calls[0][0])
         self.assertIn("scope", embedding.calls[0][1])
-        self.assertEqual("dense_fallback", result["meta"]["retrieval_mode"])
+        self.assertEqual("hybrid", result["meta"]["retrieval_mode"])
 
     def test_rewrite_single_choice_uses_one_model_call(self):
         ctx = RunRequestContext.for_sync(

@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 from pymilvus.exceptions import ParamError
@@ -33,8 +34,9 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
     def _store(self, response):
         client = Mock()
         client.hybrid_search.return_value = response
-        client.search.return_value = response
-        return milvus.MilvusSearch(client, "test_collection")
+        store = milvus.MilvusStore().with_collection("test_collection")
+        store.session = lambda: nullcontext(client)
+        return store
 
     def _hybrid(self, store):
         return store.hybrid_retrieve(
@@ -43,16 +45,8 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
             top_k=1,
         )
 
-    def _dense(self, store):
-        return store.dense_retrieve(
-            dense_embedding=[0.1, 0.2],
-            top_k=1,
-        )
-
     def test_healthy_empty_response_requires_one_empty_query_result(self):
-        for invoke in (self._hybrid, self._dense):
-            with self.subTest(invoke=invoke.__name__):
-                self.assertEqual([], invoke(self._store([[]])))
+        self.assertEqual([], self._hybrid(self._store([[]])))
 
     def test_malformed_outer_and_hit_shapes_raise_instead_of_becoming_empty(self):
         malformed = [
@@ -72,10 +66,8 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
             ],
         ]
         for response in malformed:
-            for invoke in (self._hybrid, self._dense):
-                with self.subTest(response=response, invoke=invoke.__name__):
-                    with self.assertRaises(ValueError):
-                        invoke(self._store(response))
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                self._hybrid(self._store(response))
 
     def test_versioned_hit_preserves_only_requested_fields(self):
         entity = versioned_entity()
@@ -113,19 +105,14 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._hybrid(self._store([[{"id": 8, "distance": 0.9, "entity": entity}]]))
 
-    def test_generic_param_error_is_not_misclassified_as_hybrid_capability(self):
+    def test_invalid_hybrid_parameters_propagate(self):
         store = self._store([[]])
-
-        store.client.hybrid_search.side_effect = ParamError(
-            message="invalid request parameters"
-        )
+        with store.session() as client:
+            client.hybrid_search.side_effect = ParamError(
+                message="invalid request parameters"
+            )
         with self.assertRaises(ParamError):
             self._hybrid(store)
-        self.assertFalse(
-            milvus._is_hybrid_capability_error(
-                ParamError(message="invalid request parameters")
-            )
-        )
 
 
 class MilvusVersionPrimitiveTests(unittest.TestCase):

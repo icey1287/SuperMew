@@ -176,7 +176,7 @@ def _emit(state: RAGState, icon: str, label: str, detail: str = "") -> None:
     )
 
 
-def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
+def _emit_retrieval_warnings(meta: dict) -> None:
     ctx = get_rag_runtime_context()
     rerank_code = meta.get("rerank_error_code")
     if rerank_code:
@@ -186,14 +186,6 @@ def _emit_retrieval_warnings(state: RAGState, meta: dict) -> None:
             retryable=bool(meta.get("rerank_retryable")),
             fallback_applied=bool(meta.get("rerank_fallback_applied")),
             attempts=int(meta.get("rerank_attempts") or 0),
-        )
-    degraded_code = meta.get("retrieval_degraded_code")
-    if degraded_code:
-        ctx.emit_rag_warning(
-            code=str(degraded_code),
-            stage="vector_search",
-            retryable=False,
-            fallback_applied=True,
         )
 
 
@@ -206,7 +198,7 @@ def _provider_deadline(run_deadline: float | None, timeout_seconds: float) -> fl
     )
 
 
-def _retrieve_for_state(state: RAGState, query: str) -> tuple[list[dict], dict]:
+def _retrieve(query: str) -> tuple[list[dict], dict]:
     ctx = get_rag_runtime_context()
     deadline, cancellation = ctx.provider_runtime()
     tenant_id = ctx.require_tenant_id()
@@ -226,7 +218,7 @@ def _retrieve_for_state(state: RAGState, query: str) -> tuple[list[dict], dict]:
         cancellation=cancellation,
     )
     meta = retrieved.get("meta", {})
-    _emit_retrieval_warnings(state, meta)
+    _emit_retrieval_warnings(meta)
     return retrieved.get("docs", []), meta
 
 
@@ -297,7 +289,7 @@ def retrieve_question(state: RAGState, *, after_hitl: bool = False) -> RAGState:
         _emit(state, "🔎", "使用 HITL 补充进行针对性检索", "跳过复杂度判断与子问题分解")
     else:
         _emit(state, "🔍", "正在检索知识库...", "初始检索")
-    docs, meta = _retrieve_for_state(state, query)
+    docs, meta = _retrieve(query)
     _emit(
         state,
         "🧱",
@@ -701,7 +693,7 @@ def retrieve_rewritten(state: RAGState) -> RAGState:
         raise ValueError("rewritten_query is required for rewritten retrieval")
     method_label = "Step-back" if rewrite_method == "step_back" else "HyDE"
     _emit(state, "🔄", f"使用 {method_label} 查询重新检索...")
-    results, retrieve_meta = _retrieve_for_state(state, rewritten_query)
+    results, retrieve_meta = _retrieve(rewritten_query)
     _emit(
         state,
         "🧱",

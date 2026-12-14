@@ -1,5 +1,6 @@
 from collections import defaultdict
 from collections.abc import Callable
+from itertools import zip_longest
 import asyncio
 import time
 from typing import List, Tuple, Dict, Any, Optional
@@ -9,10 +10,7 @@ from backend.documents.retrieval import (
     RetrievalSnapshot,
     RetrievalTarget,
 )
-from backend.indexing.milvus_client import (
-    HybridRetrievalUnsupported,
-    get_milvus_store,
-)
+from backend.indexing.milvus_client import get_milvus_store
 from backend.indexing.parent_chunk_store import ParentChunkStore
 from backend.providers import (
     EmbeddingScope,
@@ -76,7 +74,6 @@ RETRIEVAL_TRACE_FIELDS = (
     "post_rerank_count",
     "post_threshold_count",
     "retrieval_empty",
-    "retrieval_degraded_code",
 )
 
 _embedding_service = provider_runtime.embedding_service
@@ -402,32 +399,18 @@ def _retrieve_target(
     candidate_k: int,
     vector_deadline: float,
     cancellation: Callable[[], bool] | None,
-) -> tuple[str, List[dict]]:
-    """读取单个 target；hybrid capability 降级只影响这个 target。"""
+) -> list[dict]:
+    store = _milvus_manager.with_collection(target.collection_name)
 
-    def _call() -> tuple[str, List[dict]]:
-        store = _milvus_manager.with_collection(target.collection_name)
-        with store.search_session() as search:
-            if not search.has_collection():
-                raise RuntimeError("Milvus target collection is missing")
-            try:
-                documents = search.hybrid_retrieve(
-                    dense_embedding=dense_embedding,
-                    query=query,
-                    top_k=candidate_k,
-                    filter_expr=target.filter_expr,
-                    timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
-                )
-                mode = "hybrid"
-            except HybridRetrievalUnsupported:
-                documents = search.dense_retrieve(
-                    dense_embedding=dense_embedding,
-                    top_k=candidate_k,
-                    filter_expr=target.filter_expr,
-                    timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
-                )
-                mode = "dense_fallback"
-            return mode, _validate_retrieved_documents(documents)
+    def _call() -> list[dict]:
+        documents = store.hybrid_retrieve(
+            dense_embedding=dense_embedding,
+            query=query,
+            top_k=candidate_k,
+            filter_expr=target.filter_expr,
+            timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
+        )
+        return _validate_retrieved_documents(documents)
 
     return _provider_executor.call(
         _call,
@@ -441,109 +424,16 @@ def _retrieve_target(
     )
 
 
-def _interleave_target_documents(groups: List[List[dict]]) -> List[dict]:
-    """按 target 内排名交错合并，避免禁用 rerank 时单 collection 独占候选。"""
-
-    if not groups:
-        return []
-    fused: List[dict] = []
-    for rank in range(max((len(group) for group in groups), default=0)):
-        for group in groups:
-            if rank < len(group):
-                fused.append(group[rank])
-    return fused
-
-
-def _finalize_retrieval(
+def _recall_targets(
     query: str,
-    retrieved: List[dict],
-    top_k: int,
-    retrieval_mode: str,
+    snapshot: RetrievalSnapshot,
     candidate_k: int,
-    candidate_config: Dict[str, Any],
-    *,
-    deadline: float | None = None,
-    cancellation: Callable[[], bool] | None = None,
-    retrieval_degraded_code: str | None = None,
-    retrieval_context: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
-    """生产流水线：召回候选 → Auto-merge → Rerank（top_k）→ 阈值过滤。"""
-    deduplicated = dedupe_documents(retrieved)
-    candidates, merge_meta = _auto_merge_candidates(
-        deduplicated,
-        deadline=deadline,
-        cancellation=cancellation,
-    )
-    reranked_docs, rerank_meta = _rerank_documents(
-        query=query,
-        docs=candidates,
-        top_k=top_k,
-        deadline=deadline,
-        cancellation=cancellation,
-    )
-    post_rerank_count = int(rerank_meta.get("post_rerank_count", len(reranked_docs)))
-    threshold_applied = bool(rerank_meta.get("rerank_threshold_applied"))
-    final_docs = reranked_docs
-    meta = {
-        **rerank_meta,
-        **merge_meta,
-        **candidate_config,
-        **dict(retrieval_context or {}),
-        "retrieval_mode": retrieval_mode,
-        "retrieval_pipeline": "recall_merge_rerank",
-        "candidate_k": candidate_k,
-        "retrieval_top_k": top_k,
-        "leaf_retrieve_level": LEAF_RETRIEVE_LEVEL,
-        "recall_count": len(retrieved),
-        "deduplicated_recall_count": len(deduplicated),
-        "rerank_min_score": RERANK_MIN_SCORE,
-        "rerank_threshold_applied": threshold_applied,
-        "post_rerank_count": post_rerank_count,
-        "post_threshold_count": len(final_docs),
-        "retrieval_empty": len(final_docs) == 0,
-        "retrieval_degraded_code": retrieval_degraded_code,
-    }
-    return {"docs": final_docs, "meta": meta}
-
-
-def retrieve_documents(
-    query: str,
-    top_k: int = RETRIEVAL_TOP_K,
-    *,
-    tenant_id: str,
-    knowledge_base_id: str | None = None,
-    retrieval_snapshot: RetrievalSnapshot | None = None,
-    deadline: float | None = None,
-    cancellation: Callable[[], bool] | None = None,
-) -> Dict[str, Any]:
-    tenant_id = _required_tenant_id(tenant_id)
-    snapshot = retrieval_snapshot
-    if snapshot is None:
-        snapshot = resolve_retrieval_snapshot(
-            tenant_id=tenant_id,
-            knowledge_base_id=knowledge_base_id,
-            deadline=deadline,
-            cancellation=cancellation,
-        )
-    elif snapshot.tenant_id != tenant_id:
-        raise ValueError("retrieval snapshot tenant does not match request tenant")
-    candidate_k, candidate_config = resolve_candidate_k(top_k)
+    deadline: float | None,
+    cancellation: Callable[[], bool] | None,
+) -> list[list[dict]]:
+    """多个集合共用一次向量化和同一检索时间预算。"""
     if not snapshot.targets:
-        return _finalize_retrieval(
-            query=query,
-            retrieved=[],
-            candidate_k=candidate_k,
-            candidate_config=candidate_config,
-            top_k=top_k,
-            retrieval_mode="catalog_empty",
-            deadline=deadline,
-            cancellation=cancellation,
-            retrieval_context={
-                "retrieval_index_id": snapshot.index_id,
-                "retrieval_target_count": 0,
-                "retrieval_target_results": [],
-            },
-        )
+        return []
     embedding_deadline = _bounded_deadline(deadline, EMBEDDING_TIMEOUT_SECONDS)
     embedding_context = ProviderCallContext(
         provider=EMBEDDING_PROVIDER_ID,
@@ -577,11 +467,8 @@ def retrieve_documents(
         ) from exc
 
     vector_deadline = _bounded_deadline(deadline, VECTOR_TIMEOUT_SECONDS)
-    target_groups: List[List[dict]] = []
-    target_results: list[dict[str, Any]] = []
-    active_modes: list[str] = []
-    for target in snapshot.targets:
-        mode, documents = _retrieve_target(
+    return [
+        _retrieve_target(
             target,
             dense_embedding=dense_embedding,
             query=query,
@@ -589,42 +476,73 @@ def retrieve_documents(
             vector_deadline=vector_deadline,
             cancellation=cancellation,
         )
-        active_modes.append(mode)
-        target_groups.append(documents)
-        target_results.append(
-            {
-                "collection_name": target.collection_name,
-                "mode": mode,
-                "hit_count": len(documents),
-            }
+        for target in snapshot.targets
+    ]
+
+
+def retrieve_documents(
+    query: str,
+    top_k: int = RETRIEVAL_TOP_K,
+    *,
+    tenant_id: str,
+    knowledge_base_id: str | None = None,
+    retrieval_snapshot: RetrievalSnapshot | None = None,
+    deadline: float | None = None,
+    cancellation: Callable[[], bool] | None = None,
+) -> Dict[str, Any]:
+    tenant_id = _required_tenant_id(tenant_id)
+    snapshot = retrieval_snapshot
+    if snapshot is None:
+        snapshot = resolve_retrieval_snapshot(
+            tenant_id=tenant_id,
+            knowledge_base_id=knowledge_base_id,
+            deadline=deadline,
+            cancellation=cancellation,
         )
-
-    retrieved = _interleave_target_documents(target_groups)
-    mode_set = set(active_modes)
-    if mode_set == {"hybrid"}:
-        retrieval_mode = "hybrid"
-    elif mode_set == {"dense_fallback"}:
-        retrieval_mode = "dense_fallback"
-    else:
-        retrieval_mode = "hybrid_dense_fusion"
-    degraded_code = (
-        "HYBRID_RETRIEVAL_DEGRADED" if "dense_fallback" in mode_set else None
-    )
-    retrieval_context = {
-        "retrieval_index_id": snapshot.index_id,
-        "retrieval_target_count": len(snapshot.targets),
-        "retrieval_target_results": target_results,
-    }
-
-    return _finalize_retrieval(
-        query=query,
-        retrieved=retrieved,
-        top_k=top_k,
-        retrieval_mode=retrieval_mode,
-        candidate_k=candidate_k,
-        candidate_config=candidate_config,
+    elif snapshot.tenant_id != tenant_id:
+        raise ValueError("retrieval snapshot tenant does not match request tenant")
+    candidate_k, candidate_config = resolve_candidate_k(top_k)
+    groups = _recall_targets(query, snapshot, candidate_k, deadline, cancellation)
+    # 交错合并各集合的同一排名，避免关闭重排时某个集合独占结果。
+    retrieved = [
+        doc for rank in zip_longest(*groups) for doc in rank if doc is not None
+    ]
+    deduplicated = dedupe_documents(retrieved)
+    candidates, merge_meta = _auto_merge_candidates(
+        deduplicated,
         deadline=deadline,
         cancellation=cancellation,
-        retrieval_degraded_code=degraded_code,
-        retrieval_context=retrieval_context,
     )
+    final_docs, rerank_meta = _rerank_documents(
+        query=query,
+        docs=candidates,
+        top_k=top_k,
+        deadline=deadline,
+        cancellation=cancellation,
+    )
+    post_rerank_count = int(rerank_meta.get("post_rerank_count", len(final_docs)))
+    threshold_applied = bool(rerank_meta.get("rerank_threshold_applied"))
+    meta = {
+        **rerank_meta,
+        **merge_meta,
+        **candidate_config,
+        "retrieval_index_id": snapshot.index_id,
+        "retrieval_mode": "hybrid" if snapshot.targets else "catalog_empty",
+        "retrieval_target_count": len(snapshot.targets),
+        "retrieval_target_results": [
+            {"collection_name": target.collection_name, "hit_count": len(documents)}
+            for target, documents in zip(snapshot.targets, groups, strict=True)
+        ],
+        "retrieval_pipeline": "recall_merge_rerank",
+        "candidate_k": candidate_k,
+        "retrieval_top_k": top_k,
+        "leaf_retrieve_level": LEAF_RETRIEVE_LEVEL,
+        "recall_count": len(retrieved),
+        "deduplicated_recall_count": len(deduplicated),
+        "rerank_min_score": RERANK_MIN_SCORE,
+        "rerank_threshold_applied": threshold_applied,
+        "post_rerank_count": post_rerank_count,
+        "post_threshold_count": len(final_docs),
+        "retrieval_empty": len(final_docs) == 0,
+    }
+    return {"docs": final_docs, "meta": meta}

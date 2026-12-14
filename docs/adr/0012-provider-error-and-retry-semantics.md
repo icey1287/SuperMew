@@ -27,7 +27,7 @@ RAG Module 采用下列语义：
 1. Embedding 与向量检索耗尽重试后抛出 typed `ProviderError`，不得返回空文档。
 2. `NO_KNOWLEDGE` 只表示 Provider 调用成功且健康检索确实为空。
 3. `INSUFFICIENT_EVIDENCE` 表示检索成功但证据不足、部分覆盖或需要澄清。
-4. Hybrid 仅在 Adapter 明确报告稀疏/混合能力不兼容时降级到 Dense；连接、超时和服务不可用不额外重复打击同一故障端。
+4. 每个已发布的集合都必须完成混合召回。集合或索引缺失、连接失败和超时统一进入向量存储错误处理，受同一阶段的时间预算约束。只有目录为空或所有集合均成功查询且没有命中，才可解释为空召回。
 5. Rerank 是可降级阶段。失败时保留召回排序，记录稳定 `rerank_error_code`、attempts 与 fallback 标志；不得记录 endpoint、响应正文或原始异常。
 6. 复杂问题允许部分子查询成功。成功证据与 Provider 故障并存时返回部分结果和 `coverage_gap_codes`；健康空结果与 Provider 故障并存且没有证据时返回 `INSUFFICIENT_EVIDENCE`，不能声称 `NO_KNOWLEDGE`；只有所有子查询均因 Provider 失败时才重抛 typed error。
    只要已有证据但任一规划子问题未被覆盖（包括健康空结果），整体也必须是 partial，并记录 `coverage_gap_questions`。

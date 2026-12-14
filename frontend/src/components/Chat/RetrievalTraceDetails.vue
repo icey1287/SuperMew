@@ -67,7 +67,7 @@
           :key="target.collection_name"
           class="trace-line"
         >
-          {{ target.collection_name }} · {{ target.mode }} · {{ target.hit_count }} 条
+          {{ target.collection_name }} · {{ target.hit_count }} 条
         </div>
         <div
           v-if="msg.ragTrace.candidate_k !== null && msg.ragTrace.candidate_k !== undefined"
@@ -153,9 +153,6 @@
           <span v-if="msg.ragTrace.rerank_attempts">
             （尝试 {{ msg.ragTrace.rerank_attempts }} 次）
           </span>
-        </div>
-        <div v-if="msg.ragTrace.retrieval_degraded_code" class="trace-line">
-          检索降级：{{ msg.ragTrace.retrieval_degraded_code }}
         </div>
         <div
           v-if="msg.ragTrace.coverage_gap_codes && msg.ragTrace.coverage_gap_codes.length"

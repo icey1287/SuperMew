@@ -20,14 +20,6 @@ from pymilvus import (
     Function,
     FunctionType,
 )
-from pymilvus.exceptions import (
-    DataTypeNotSupportException,
-    ErrorCode as MilvusErrorCode,
-    FunctionsTypeException,
-    MilvusException,
-    ServerVersionIncompatibleException,
-)
-
 from backend.security.milvus_filters import version_scope_filter
 
 QUERY_MAX_LIMIT = 16384
@@ -66,25 +58,6 @@ _CATALOG_SCHEMA_FIELDS = {
     "sparse_embedding",
     *RETRIEVAL_OUTPUT_FIELDS,
 }
-
-
-class HybridRetrievalUnsupported(RuntimeError):
-    """The connected Milvus deployment cannot execute sparse/hybrid recall."""
-
-
-_HYBRID_CAPABILITY_EXCEPTIONS = (
-    DataTypeNotSupportException,
-    FunctionsTypeException,
-    ServerVersionIncompatibleException,
-)
-
-
-def _is_hybrid_capability_error(exc: Exception) -> bool:
-    if isinstance(exc, _HYBRID_CAPABILITY_EXCEPTIONS):
-        return True
-    return (
-        isinstance(exc, MilvusException) and exc.code == MilvusErrorCode.INDEX_NOT_FOUND
-    )
 
 
 @dataclass(frozen=True)
@@ -191,74 +164,6 @@ def _format_retrieval_hit(hit: Mapping) -> dict:
     }
 
 
-@dataclass(frozen=True)
-class MilvusSearch:
-    """在一个集合上做一次检索，检查、混合召回和可选的稠密回退共用连接。"""
-
-    client: MilvusClient
-    collection_name: str
-
-    def has_collection(self) -> bool:
-        return self.client.has_collection(self.collection_name)
-
-    def hybrid_retrieve(
-        self,
-        dense_embedding: list[float],
-        query: str,
-        top_k: int = 5,
-        rrf_k: int = 60,
-        filter_expr: str = "",
-        timeout: float | None = None,
-    ) -> list[dict]:
-        try:
-            dense_search = AnnSearchRequest(
-                data=[dense_embedding],
-                anns_field="dense_embedding",
-                param={"metric_type": "IP", "params": {"ef": 64}},
-                limit=top_k * 2,
-                expr=filter_expr,
-            )
-            sparse_search = AnnSearchRequest(
-                data=[query],
-                anns_field="sparse_embedding",
-                param={"metric_type": "BM25", "params": {"drop_ratio_search": 0.2}},
-                limit=top_k * 2,
-                expr=filter_expr,
-            )
-            results = self.client.hybrid_search(
-                collection_name=self.collection_name,
-                reqs=[dense_search, sparse_search],
-                ranker=RRFRanker(k=rrf_k),
-                limit=top_k,
-                output_fields=RETRIEVAL_OUTPUT_FIELDS,
-                timeout=timeout,
-            )
-        except Exception as exc:
-            if _is_hybrid_capability_error(exc):
-                raise HybridRetrievalUnsupported from exc
-            raise
-        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
-
-    def dense_retrieve(
-        self,
-        dense_embedding: list[float],
-        top_k: int = 5,
-        filter_expr: str = "",
-        timeout: float | None = None,
-    ) -> list[dict]:
-        results = self.client.search(
-            collection_name=self.collection_name,
-            data=[dense_embedding],
-            anns_field="dense_embedding",
-            search_params={"metric_type": "IP", "params": {"ef": 64}},
-            limit=top_k,
-            output_fields=RETRIEVAL_OUTPUT_FIELDS,
-            filter=filter_expr,
-            timeout=timeout,
-        )
-        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
-
-
 class MilvusStore:
     """Milvus 集合读写；本身不持有连接，所有 IO 经 milvus_client_session。"""
 
@@ -287,10 +192,39 @@ class MilvusStore:
         with milvus_client_session(self._settings) as client:
             yield client
 
-    @contextmanager
-    def search_session(self) -> Iterator[MilvusSearch]:
+    def hybrid_retrieve(
+        self,
+        dense_embedding: list[float],
+        query: str,
+        top_k: int = 5,
+        rrf_k: int = 60,
+        filter_expr: str = "",
+        timeout: float | None = None,
+    ) -> list[dict]:
+        dense_search = AnnSearchRequest(
+            data=[dense_embedding],
+            anns_field="dense_embedding",
+            param={"metric_type": "IP", "params": {"ef": 64}},
+            limit=top_k * 2,
+            expr=filter_expr,
+        )
+        sparse_search = AnnSearchRequest(
+            data=[query],
+            anns_field="sparse_embedding",
+            param={"metric_type": "BM25", "params": {"drop_ratio_search": 0.2}},
+            limit=top_k * 2,
+            expr=filter_expr,
+        )
         with self.session() as client:
-            yield MilvusSearch(client, self.collection_name)
+            results = client.hybrid_search(
+                collection_name=self.collection_name,
+                reqs=[dense_search, sparse_search],
+                ranker=RRFRanker(k=rrf_k),
+                limit=top_k,
+                output_fields=RETRIEVAL_OUTPUT_FIELDS,
+                timeout=timeout,
+            )
+        return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
 
     @staticmethod
     def ensure_collection(
