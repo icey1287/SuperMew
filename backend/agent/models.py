@@ -102,6 +102,7 @@ class ModelRegistry:
                 timeout_seconds=model_settings.timeout_seconds,
                 supports_stream=True,
                 supports_structured_output=True,
+                structured_output_method="json_schema",
             )
         return build_model_catalog_snapshot(assignments)
 

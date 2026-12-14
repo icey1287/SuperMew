@@ -80,7 +80,7 @@ class ModelRuntimeSpec(BaseModel):
     timeout_seconds: float = Field(gt=0, le=600)
     supports_stream: bool
     supports_structured_output: bool
-    structured_output_method: StructuredOutputMethod = "json_schema"
+    structured_output_method: StructuredOutputMethod
 
     @classmethod
     def from_profile(cls, profile: ModelProfileRecord) -> ModelRuntimeSpec:
@@ -98,16 +98,12 @@ class ModelRuntimeSpec(BaseModel):
         )
 
 
-# 历史 Run 的摘要覆盖当时全部角色。允许读取旧快照，但不再为离线评测分配模型。
-SnapshotRole = ModelRole | Literal["evaluator"]
-
-
 class ModelCatalogSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal[1] = 1
     catalog_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    assignments: dict[SnapshotRole, ModelRuntimeSpec]
+    assignments: dict[ModelRole, ModelRuntimeSpec]
 
     @model_validator(mode="after")
     def hash_matches_payload(self) -> ModelCatalogSnapshot:
@@ -120,16 +116,10 @@ class ModelCatalogSnapshot(BaseModel):
         return self.assignments[ModelRole(role)]
 
 
-def model_catalog_hash(assignments: dict[SnapshotRole, ModelRuntimeSpec]) -> str:
+def model_catalog_hash(assignments: dict[ModelRole, ModelRuntimeSpec]) -> str:
     payload = {
         str(role): spec.model_dump(mode="json") for role, spec in assignments.items()
     }
-    # The additive v1 field defaults to the original JSON Schema protocol. Omitting
-    # that default from the canonical hash preserves existing Run/Checkpoint
-    # identities and idempotency hashes; a non-default method changes the hash.
-    for spec in payload.values():
-        if spec["structured_output_method"] == "json_schema":
-            del spec["structured_output_method"]
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -141,7 +131,7 @@ def model_catalog_hash(assignments: dict[SnapshotRole, ModelRuntimeSpec]) -> str
 
 
 def build_model_catalog_snapshot(
-    assignments: dict[SnapshotRole, ModelRuntimeSpec],
+    assignments: dict[ModelRole, ModelRuntimeSpec],
 ) -> ModelCatalogSnapshot:
     return ModelCatalogSnapshot(
         catalog_hash=model_catalog_hash(assignments),

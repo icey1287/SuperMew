@@ -255,6 +255,7 @@ class ModelRegistryTests(unittest.TestCase):
                         timeout_seconds=17,
                         supports_stream=True,
                         supports_structured_output=True,
+                        structured_output_method="json_schema",
                     )
                 }
             )

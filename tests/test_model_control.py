@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -12,7 +12,9 @@ from backend.core.errors import AppError, ErrorCode
 from backend.core.settings import ModelSettings
 from backend.db.models import Base, User
 from backend.model_control import (
+    ModelCatalogSnapshot,
     ModelControlRepository,
+    build_model_catalog_snapshot,
     ModelControlService,
     ModelRole,
 )
@@ -209,18 +211,21 @@ def test_mode_change_versions_profile_and_preserves_frozen_snapshot(model_contro
     assert model_control.runtime_snapshot().catalog_hash == after.catalog_hash
 
 
-def test_retired_evaluator_is_readable_only_in_a_frozen_run(model_control):
-    from backend.model_control.contracts import ModelCatalogSnapshot, model_catalog_hash
-
+def test_snapshot_preserves_exact_roles_and_structured_output_protocol(model_control):
     model_control.ensure_environment_defaults()
     snapshot = model_control.runtime_snapshot()
-    previous = {**snapshot.assignments, "evaluator": snapshot.require("grader")}
-    frozen = ModelCatalogSnapshot.model_validate(
-        {
-            "assignments": previous,
-            "catalog_hash": model_catalog_hash(previous),
-        }
-    )
-    assert frozen.require("grader") == snapshot.require("grader")
-    with pytest.raises(ValueError):
-        frozen.require("evaluator")
+    encoded = snapshot.model_dump(mode="json")
+    assert ModelCatalogSnapshot.model_validate(encoded) == snapshot
+
+    del encoded["assignments"]["grader"]["structured_output_method"]
+    with pytest.raises(ValidationError):
+        ModelCatalogSnapshot.model_validate(encoded)
+
+
+def test_snapshot_rejects_roles_outside_the_model_catalog(model_control):
+    model_control.ensure_environment_defaults()
+    snapshot = model_control.runtime_snapshot()
+    with pytest.raises(ValidationError):
+        build_model_catalog_snapshot(
+            {**snapshot.assignments, "evaluator": snapshot.require("grader")}
+        )

@@ -19,6 +19,7 @@ TEST_MODEL_SNAPSHOT = build_model_catalog_snapshot(
             timeout_seconds=15,
             supports_stream=True,
             supports_structured_output=True,
+            structured_output_method="json_schema",
         )
         for index, role in enumerate(ModelRole, 1)
     }
