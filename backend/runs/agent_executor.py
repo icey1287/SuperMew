@@ -50,7 +50,6 @@ from backend.runs.service import RunService, service
 from backend.runs.state import RunStatus
 from backend.skills import ActivatedSkill, SkillPin
 from backend.tools.contracts import ToolArtifactV1
-from backend.tools.knowledge import make_checkpointed_search_knowledge_base
 
 
 logger = logging.getLogger(__name__)
@@ -691,15 +690,6 @@ class RunAgentExecutor:
         )
         if initial_rag_trace:
             request_context.store_rag_trace(initial_rag_trace)
-        knowledge_tool = None
-        if not disable_tools:
-            knowledge_tool = make_checkpointed_search_knowledge_base(
-                request_context,
-                run_id=snapshot.run.id,
-                worker_id=self.worker_id,
-                fencing_token=snapshot.run.fencing_token,
-                runner=self.checkpoint_runner,
-            )
 
         def pin_skill(activated: ActivatedSkill) -> None:
             self.repository.pin_skill_activation(
@@ -738,11 +728,6 @@ class RunAgentExecutor:
                     tool_names=snapshot.approved_tools,
                 )
                 if snapshot.approved_tools
-                else None
-            ),
-            tool_overrides=(
-                {"search_knowledge_base": knowledge_tool}
-                if knowledge_tool is not None
                 else None
             ),
             pinned_skill=pinned_skill,
@@ -810,7 +795,17 @@ class RunAgentExecutor:
                     result = runtime_event.result
             if result is None:
                 raise RuntimeError("AgentRuntime did not produce a completed result")
-            if result.checkpoint_pause is not None:
+            if result.pending_clarification is not None:
+                await self._flush_event_queues(output_queue, trace_queue, pump_error)
+                await delta_batcher.close()
+                await token.checkpoint()
+                await asyncio.to_thread(
+                    self.checkpoint_runner.record_result,
+                    result=result.pending_clarification,
+                    run_id=snapshot.run.id,
+                    worker_id=self.worker_id,
+                    fencing_token=snapshot.run.fencing_token,
+                )
                 return RunExecutionOutcome(
                     kind="waiting_input",
                     fencing_token=snapshot.run.fencing_token,

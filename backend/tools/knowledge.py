@@ -1,31 +1,22 @@
 import json
-from dataclasses import asdict
 import re
+from typing import Any
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
+from backend.agent.context import AgentRuntimeContext
 from backend.rag.evidence import agent_evidence_character_budget, pack_evidence
+from backend.rag.outcomes import needs_human_input
 from backend.runs.request_context import RunRequestContext
 
 
 def _render_rag_result(
     ctx: RunRequestContext,
     rag_result: dict,
-    *,
-    checkpoint_pause: dict | None = None,
 ) -> str:
     docs = rag_result.get("docs", [])
     rag_trace = dict(rag_result.get("rag_trace") or {})
-    if checkpoint_pause:
-        rag_trace.update(
-            {
-                "retrieval_status": checkpoint_pause.get("retrieval_status"),
-                "route": checkpoint_pause.get("route"),
-                "hitl_prompt": checkpoint_pause.get("prompt"),
-                "hitl_options": checkpoint_pause.get("options") or [],
-            }
-        )
-        ctx.store_checkpoint_pause(checkpoint_pause)
     ctx.store_rag_trace(rag_trace)
 
     status = rag_trace.get("retrieval_status")
@@ -113,25 +104,15 @@ def _render_rag_result(
     return chunks
 
 
-def make_checkpointed_search_knowledge_base(
-    ctx: RunRequestContext,
-    *,
-    run_id: str,
-    worker_id: str,
-    fencing_token: int,
-    runner,
-):
-    @tool("search_knowledge_base")
-    def search_knowledge_base(query: str) -> str:
-        """Search the knowledge base with durable Run checkpoint support."""
-        outcome = runner.start(
-            run_id=run_id,
-            question=query,
-            context=ctx,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-        )
-        pause = asdict(outcome.pause) if outcome.pause is not None else None
-        return _render_rag_result(ctx, outcome.result, checkpoint_pause=pause)
+@tool("search_knowledge_base")
+def search_knowledge_base(query: str, runtime: ToolRuntime[Any]) -> str:
+    """Search the current document versions and return cited evidence."""
+    from backend.rag.pipeline import run_rag_graph
 
-    return search_knowledge_base
+    context: AgentRuntimeContext = runtime.context
+    ctx = context.request_context
+    result = run_rag_graph(query, ctx)
+    if needs_human_input(result):
+        # 调用方先提交进度和工具审计，再用持有的 worker 与 fencing token 落盘暂停。
+        ctx.store_pending_clarification(result)
+    return _render_rag_result(ctx, result)

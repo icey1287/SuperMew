@@ -490,10 +490,9 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         runner = CheckpointedRagRunner(checkpoint_repository=self.checkpoints)
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                outcome = runner.start(
+                outcome = runner.record_result(
                     run_id=claimed.id,
-                    question="丹瑾是什么属性？",
-                    context=context,
+                    result=pipeline.run_rag_graph("丹瑾是什么属性？", context),
                     worker_id="worker-normal",
                     fencing_token=claimed.fencing_token,
                 )
@@ -545,10 +544,11 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         )
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                paused = runner1.start(
+                paused = runner1.record_result(
                     run_id=claimed.id,
-                    question=NativeCheckpointGraphTests.QUESTION,
-                    context=context,
+                    result=pipeline.run_rag_graph(
+                        NativeCheckpointGraphTests.QUESTION, context
+                    ),
                     worker_id="worker-start",
                     fencing_token=claimed.fencing_token,
                 )
@@ -720,10 +720,11 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         ]
         try:
             with patch.dict(sys.modules, {"backend.rag.pipeline": pipeline}):
-                first = runners[0].start(
+                first = runners[0].record_result(
                     run_id=claimed.id,
-                    question=NativeCheckpointGraphTests.QUESTION,
-                    context=context,
+                    result=pipeline.run_rag_graph(
+                        NativeCheckpointGraphTests.QUESTION, context
+                    ),
                     worker_id="worker-start",
                     fencing_token=claimed.fencing_token,
                 )

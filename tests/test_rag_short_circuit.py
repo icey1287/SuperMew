@@ -963,7 +963,7 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual("请补充角色名", result["hitl_prompt"])
         self.assertEqual(["丹瑾", "丹恒"], result["hitl_options"])
         self.assertNotIn("hitl_resume_state", result)
-        self.assertIsNone(ctx.take_checkpoint_pause())
+        self.assertIsNone(ctx.take_pending_clarification())
 
     def test_explicit_version_question_with_options_uses_scope_select(self):
         def retrieve(query, top_k=5):

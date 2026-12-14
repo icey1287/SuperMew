@@ -46,7 +46,7 @@ class AgentRuntimeResult:
     content: str
     rag_trace: dict[str, object] | None
     runtime_trace: tuple[dict[str, object], ...]
-    checkpoint_pause: dict[str, object] | None = None
+    pending_clarification: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -114,13 +114,12 @@ class AgentRuntime:
         return classify_provider_exception(exc, context=provider_context)
 
     def _finish(self, state: object) -> AgentRuntimeResult:
-        pause = self.context.request_context.take_checkpoint_pause()
+        pause = self.context.request_context.take_pending_clarification()
         messages = state.get("messages") if isinstance(state, Mapping) else None
         last = messages[-1] if messages else None
         content = str(last.text) if isinstance(last, AIMessage) else ""
         if pause is not None:
             content = ""
-            self.context.record_trace("agent.waiting_input")
         else:
             if not content.strip():
                 raise ProviderError.from_code(
@@ -133,7 +132,7 @@ class AgentRuntime:
             content=content,
             rag_trace=self.context.request_context.take_rag_trace(),
             runtime_trace=tuple(self.context.trace_events),
-            checkpoint_pause=pause,
+            pending_clarification=pause,
         )
 
     async def astream(
@@ -165,7 +164,7 @@ class AgentRuntime:
                     content = str(message.text)
                     if not content:
                         continue
-                    if self.context.request_context.has_checkpoint_pause():
+                    if self.context.request_context.has_pending_clarification():
                         continue
                     terminal_buffering = (
                         terminal_buffering or self._requires_terminal_buffering()
@@ -176,6 +175,10 @@ class AgentRuntime:
             raise self._timeout_error(exc) from exc
 
         result = self._finish(final_state)
-        if terminal_buffering and result.content and result.checkpoint_pause is None:
+        if (
+            terminal_buffering
+            and result.content
+            and result.pending_clarification is None
+        ):
             yield AgentRuntimeEvent(type="content", content=result.content)
         yield AgentRuntimeEvent(type="completed", result=result)

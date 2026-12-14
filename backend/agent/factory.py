@@ -338,11 +338,10 @@ class AgentRuntimeFactory:
             approved_tools=approved_tools,
             allowed_network_policies=allowed_network_policies,
         )
-        overrides = dict(tool_overrides or {})
         tool_session = self.tools.bind(
             request_context,
             access,
-            overrides=overrides,
+            overrides=tool_overrides,
         )
 
         def _record_activation(activated: ActivatedSkill) -> None:
@@ -350,7 +349,6 @@ class AgentRuntimeFactory:
             context.direct_knowledge_search = (
                 activated.name == "knowledge-base"
                 and activated.source == "explicit_slash"
-                and "search_knowledge_base" in overrides
                 and runtime_factory.skills.matches_pin(activated.pin)
             )
             context.record_trace(

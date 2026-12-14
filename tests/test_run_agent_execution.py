@@ -187,51 +187,9 @@ class FakeRuntimeFactory:
         return FakeRuntime(self, request_context, kwargs.get("trace_queue"))
 
 
-class CheckpointRuntime:
-    def __init__(self, factory, request_context, knowledge_tool):
-        self.factory = factory
-        self.request_context = request_context
-        self.knowledge_tool = knowledge_tool
-
-    async def astream(self, request):
-        self.factory.requests.append(request)
-        if self.knowledge_tool is not None:
-            tool_result = await asyncio.to_thread(
-                self.knowledge_tool.invoke,
-                {"query": request.user_text},
-            )
-            self.factory.pause_recorded.set()
-            if self.factory.release_initial is not None:
-                await self.factory.release_initial.wait()
-            yield AgentRuntimeEvent(
-                type="completed",
-                result=AgentRuntimeResult(
-                    content=str(tool_result),
-                    rag_trace=self.request_context.take_rag_trace(),
-                    runtime_trace=(),
-                    checkpoint_pause=self.request_context.take_checkpoint_pause(),
-                ),
-            )
-            return
-
-        for chunk in ("恢复后的", "答案"):
-            yield AgentRuntimeEvent(type="content", content=chunk)
-        yield AgentRuntimeEvent(
-            type="completed",
-            result=AgentRuntimeResult(
-                content="恢复后的答案",
-                rag_trace=self.request_context.take_rag_trace(),
-                runtime_trace=(),
-            ),
-        )
-
-
 class CheckpointRuntimeFactory:
     def __init__(self):
-        self.requests = []
         self.create_kwargs = []
-        self.pause_recorded = asyncio.Event()
-        self.release_initial: asyncio.Event | None = None
         self.tools = build_default_tool_registry()
         self.tool_ceiling = frozenset({"search_knowledge_base"})
         self.validation_requests = []
@@ -264,11 +222,25 @@ class CheckpointRuntimeFactory:
 
     def create(self, request_context, **kwargs):
         self.create_kwargs.append(kwargs)
-        overrides = kwargs.get("tool_overrides") or {}
-        return CheckpointRuntime(
-            self,
-            request_context,
-            overrides.get("search_knowledge_base"),
+        search = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_knowledge_base",
+                    "args": {"query": NativeCheckpointGraphTests.QUESTION},
+                    "id": "call-search",
+                }
+            ],
+        )
+        responses = (
+            [search, AIMessage(content="等待用户输入时不应发送")]
+            if kwargs["allowed_tools"]
+            else [AIMessage(content="恢复后的答案")]
+        )
+        models = Mock()
+        models.get.return_value = ScriptedChatModel(responses=responses)
+        return AgentRuntimeFactory(models=models, tools=self.tools).create(
+            request_context, **kwargs
         )
 
 
@@ -1232,6 +1204,16 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             )
             hitl_event = next(item for item in events if item.type == "hitl.required")
             hitl_token = hitl_event.data["hitl_token"]
+            event_types = [item.type.value for item in events]
+            self.assertNotIn("message.delta", event_types)
+            self.assertNotIn("message.completed", event_types)
+            self.assertEqual("hitl.required", event_types[-1])
+            self.assertIn("tool.started", event_types)
+            self.assertIn("tool.progress", event_types)
+            with self.Session() as db:
+                audit = db.query(ToolAudit).filter_by(run_id=reservation.run.id).one()
+                self.assertEqual("search_knowledge_base", audit.tool_name)
+                self.assertTrue(audit.success)
             # 管理员此时切换了模型。重启恢复只能使用 Run 已保存的目录。
             self.service.model_control = Mock()
             self.service.model_control.runtime_snapshot.side_effect = AssertionError(
@@ -1302,7 +1284,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(2, len(calls["retrieve"]))
         self.assertEqual([TEST_MODEL_SNAPSHOT] * 3, pipeline.model_registry.snapshots)
-        self.assertEqual(2, len(runtime_factory.requests))
+        self.assertEqual(2, len(runtime_factory.create_kwargs))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual("user", runtime_factory.validation_requests[0].role)
         self.assertEqual("admin", runtime_factory.validation_requests[1].role)
@@ -1465,7 +1447,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("POLICY_DENIED", current.error_code)
         self.assertEqual(1, calls["complexity"])
         self.assertEqual(1, len(calls["retrieve"]))
-        self.assertEqual(1, len(runtime_factory.requests))
+        self.assertEqual(1, len(runtime_factory.create_kwargs))
         self.assertEqual(3, len(runtime_factory.validation_requests))
         self.assertEqual(
             ["user", "user", "admin"],
@@ -1475,7 +1457,17 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_hitl_reply_is_queued_after_initial_task(self):
         pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
         runtime_factory = CheckpointRuntimeFactory()
-        runtime_factory.release_initial = asyncio.Event()
+        pause_recorded = asyncio.Event()
+        release_initial = asyncio.Event()
+        execute = self.manager.execute
+
+        async def hold_initial_task(**kwargs):
+            await execute(**kwargs)
+            if not pause_recorded.is_set():
+                pause_recorded.set()
+                await release_initial.wait()
+
+        self.manager.execute = hold_initial_task
         self.executor.runtime_builder = lambda: nullcontext(runtime_factory)
         coordinator = RunResumeCoordinator(
             checkpoints=self.checkpoints,
@@ -1496,7 +1488,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 run_id=reservation.run.id,
             )
             self.assertIsNotNone(initial_task)
-            await runtime_factory.pause_recorded.wait()
+            await asyncio.wait_for(pause_recorded.wait(), timeout=10)
             events = self.journal.read_after(
                 username="alice",
                 run_id=reservation.run.id,
@@ -1521,7 +1513,7 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
                 idempotency_key="fast-hitl-resume-1",
             )
             self.assertIs(initial_task, reused)
-            runtime_factory.release_initial.set()
+            release_initial.set()
             await initial_task
             resume_task = self.executor._tasks.get(reservation.run.id)
             if resume_task is not None:

@@ -1205,13 +1205,13 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         request_context, context = _context()
         self.addCleanup(request_context.close)
         pause = {"prompt": "是哪一款投影仪？", "route": "clarify"}
-        request_context.store_checkpoint_pause(pause)
+        request_context.store_pending_clarification(pause)
         runtime = AgentRuntime(agent=PausedAgent(), context=context)
         events = [
             event async for event in runtime.astream(AgentRuntimeInput([], "续航"))
         ]
         self.assertFalse(any(e.content for e in events))
-        self.assertEqual(pause, events[-1].result.checkpoint_pause)
+        self.assertEqual(pause, events[-1].result.pending_clarification)
         self.assertEqual("", events[-1].result.content)
 
     async def test_web_stream_buffers_unvalidated_deltas_until_terminal_state(self):
@@ -1653,13 +1653,13 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
-    async def test_durable_pause_stops_before_the_next_answer_model_call(self):
+    async def test_pending_clarification_stops_before_the_next_answer_model_call(self):
         pause = {"prompt": "哪个项目？", "route": "clarify"}
 
         @tool("search_knowledge_base")
         def search(query: str) -> str:
             """Pause for a clarification."""
-            request_context.store_checkpoint_pause(pause)
+            request_context.store_pending_clarification(pause)
             return "waiting"
 
         model = ScriptedChatModel(responses=[AIMessage(content="未澄清前不应回答")])
@@ -1674,10 +1674,10 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(0, model.response_index)
         self.assertEqual([], [e.content for e in events if e.type == "content"])
-        self.assertEqual(pause, events[-1].result.checkpoint_pause)
+        self.assertEqual(pause, events[-1].result.pending_clarification)
         self.assertEqual("", events[-1].result.content)
         stages = [e["stage"] for e in context.trace_events]
-        self.assertEqual(1, stages.count("agent.waiting_input"))
+        self.assertNotIn("agent.waiting_input", stages)
         self.assertNotIn("agent.completed", stages)
 
     async def test_direct_knowledge_search_also_consumes_the_per_run_limit(self):

@@ -5,7 +5,6 @@ from collections.abc import Iterable
 from functools import partial
 from typing import Annotated, Literal
 
-from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.core.settings import (
@@ -14,6 +13,7 @@ from backend.core.settings import (
 )
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
 from backend.tools.control import describe_skill, tool_search
+from backend.tools.knowledge import search_knowledge_base
 from backend.tools.registry import (
     ToolDescriptor,
     ToolExposure,
@@ -103,19 +103,6 @@ class WebFetchInput(_StrictInput):
 _STRING_OUTPUT_SCHEMA = {"type": "string"}
 
 
-def _knowledge_placeholder(_request_context):
-    @tool("search_knowledge_base")
-    def search_knowledge_base(query: str) -> str:
-        """Search the current Document Version Catalog."""
-
-        del query
-        raise RuntimeError(
-            "search_knowledge_base requires the Run-owned checkpoint Adapter"
-        )
-
-    return search_knowledge_base
-
-
 def build_default_tool_registry(
     *,
     sql_assistant_settings: SqlAssistantSettings | None = None,
@@ -161,7 +148,7 @@ def build_default_tool_registry(
             result_size_limit=524_288,
             resource_scope="knowledge-read",
         ),
-        _knowledge_placeholder,
+        lambda _: search_knowledge_base,
         exposure=ToolExposure.RESIDENT,
     )
     registry.register(

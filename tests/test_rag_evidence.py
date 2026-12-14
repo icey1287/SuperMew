@@ -122,7 +122,6 @@ def test_grader_evidence_budget_is_independent_from_answer_context():
 
 def test_knowledge_tool_result_is_bounded_before_entering_agent_history():
     context = SimpleNamespace(
-        store_checkpoint_pause=lambda _pause: None,
         store_rag_trace=lambda _trace: None,
     )
     result = {

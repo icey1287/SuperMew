@@ -520,7 +520,7 @@ class CheckpointedRagRunner:
     ) -> None:
         self.checkpoints = checkpoint_repository or HitlCheckpointRepository()
 
-    def _outcome(
+    def record_result(
         self,
         *,
         result: dict,
@@ -546,25 +546,6 @@ class CheckpointedRagRunner:
                 state=result,
             )
         return RagRunOutcome(result=result, fencing_token=fencing_token, pause=pause)
-
-    def start(
-        self,
-        *,
-        run_id: str,
-        question: str,
-        context: RunRequestContext,
-        worker_id: str,
-        fencing_token: int,
-    ) -> RagRunOutcome:
-        from backend.rag.pipeline import run_rag_graph
-
-        result = run_rag_graph(question, context)
-        return self._outcome(
-            result=result,
-            run_id=run_id,
-            worker_id=worker_id,
-            fencing_token=fencing_token,
-        )
 
     def resume(
         self,
@@ -619,7 +600,7 @@ class CheckpointedRagRunner:
                 fencing_token=consumed.fencing_token,
             )
         result = resume_rag_state(state, consumed.answer, context)
-        return self._outcome(
+        return self.record_result(
             result=result,
             run_id=run_id,
             worker_id=worker_id,

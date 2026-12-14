@@ -1165,11 +1165,11 @@ class TerminalResponseMiddleware(AgentMiddleware):
 
 
 class RunModelCallLimitMiddleware(ModelCallLimitMiddleware):
-    """已有持久化暂停时，在下一轮模型调用之前结束图。"""
+    """有待澄清的问题时，在下一轮模型调用之前结束图。"""
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
-        if _runtime_context(runtime).request_context.has_checkpoint_pause():
+        if _runtime_context(runtime).request_context.has_pending_clarification():
             return {"jump_to": "end"}
         return super().before_model(state, runtime)
 

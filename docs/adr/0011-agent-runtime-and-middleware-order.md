@@ -42,7 +42,7 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 
 默认 5 次模型调用最多包含 4 轮工具。末轮留给回答模型，禁止新工具。按锁定版本编译图实测，首尾和最终回答需要 8 步，每轮工具增加 6 步，合计 32 步。调整节点时要复测最长路径。
 
-知识库工具写好澄清断点后，模型限次中间件在下一次调用前通过 `jump_to="end"` 结束图。运行时依据已保存的断点标记等待，屏蔽回答片段，避免额外请求模型。暂停、恢复和所有权仍由 PostgreSQL 的 Run 事务管理。
+知识库工具通过 LangChain 的 `ToolRuntime` 取得当前请求。需要澄清时，它将问题与检索状态暂存在请求内，模型限次中间件在下一次调用前通过 `jump_to="end"` 结束图。运行时屏蔽回答片段。执行器持有写权限时先提交检索进度和工具审计，再由 `CheckpointedRagRunner` 写入断点并释放执行权。只有 Run 事务可以宣布进入等待。
 
 ## 明确指定知识库的首轮请求
 
@@ -72,7 +72,7 @@ Run、Event、Checkpoint 是持久化事实来源，由执行器协调事件、�
 - 外层 Agent 只有 `astream` 一个执行入口，从图的最终状态读取助手正文。增量只用于显示和回放。缺少最终回答或仅有空白时，Run 以 `MODEL_UNAVAILABLE` 失败。已持久化的 HITL 暂停可以没有正文，继续等待用户补充。
 - `message.completed` 与 Run terminal Event 只能由持久化事务产生，不能由 SSE producer 单独发布。
 - `RunAgentExecutor` 必须使用数据库 owner、lease 和 fencing token；delta、progress 和 trace 也必须携带 owner/fence，terminal 后拒绝旧 writer。
-- Run 版知识工具必须使用持久化 `CheckpointedRagRunner`；`waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。
+- `waiting_input` 只有在 checkpoint、Run 状态和 `hitl.required` 已同事务落盘后才成立。
 - HITL 通过 `HitlCheckpointRepository` 恢复同一个 Run，直接针对用户补充检索。检索图在澄清时返回问题和选项，断点只由 Run 持久化。首次提问和续跑共用一张图。续跑从检索开始，跳过问题规划。图的 `Runtime.context` 提供本轮模型、租户、检索快照、截止时间和取消信号，`Send` 的并行分支共用这些信息。持久化状态不包含运行时对象。
 - shutdown、用户取消和 ownership 丢失是三种不同终止原因；部署关闭不得记录成用户取消。
 - 进程启动和周期 dispatcher 必须回收过期 owner，并唤醒持久化的 pending Run 与已接受的 checkpoint resume。

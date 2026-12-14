@@ -45,7 +45,7 @@ class RunRequestContext:
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _active: bool = True
     _rag_trace: Optional[dict] = None
-    _checkpoint_pause: Optional[dict] = None
+    _pending_clarification: Optional[dict] = None
     _provider_deadline_at: Optional[float] = None
     _provider_cancellation_probe: Optional[Callable[[], bool]] = None
     _model_snapshot: ModelCatalogSnapshot | None = field(default=None, repr=False)
@@ -223,19 +223,19 @@ class RunRequestContext:
             self._rag_trace = None
             return context
 
-    def has_checkpoint_pause(self) -> bool:
+    def has_pending_clarification(self) -> bool:
         with self._lock:
-            return self._checkpoint_pause is not None
+            return self._pending_clarification is not None
 
-    def store_checkpoint_pause(self, pause: dict) -> None:
+    def store_pending_clarification(self, pause: dict) -> None:
         with self._lock:
             if self._active:
-                self._checkpoint_pause = dict(pause)
+                self._pending_clarification = dict(pause)
 
-    def take_checkpoint_pause(self) -> Optional[dict]:
+    def take_pending_clarification(self) -> Optional[dict]:
         with self._lock:
-            pause = self._checkpoint_pause
-            self._checkpoint_pause = None
+            pause = self._pending_clarification
+            self._pending_clarification = None
             return pause
 
     def configure_provider_runtime(
