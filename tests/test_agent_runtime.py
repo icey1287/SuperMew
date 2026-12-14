@@ -1109,19 +1109,6 @@ class RuntimeMiddlewareTests(unittest.TestCase):
         self.assertIn("TOOL_LOOP_BLOCKED", third.content)
         self.assertEqual(2, handler.call_count)
 
-    def test_terminal_guard_adds_a_final_ai_message(self):
-        request_context, context = _context()
-        try:
-            update = TerminalResponseMiddleware().after_agent(
-                {"messages": [ToolMessage(content="done", tool_call_id="call-1")]},
-                SimpleNamespace(context=context),
-            )
-        finally:
-            request_context.close()
-
-        self.assertIsInstance(update["messages"][0], AIMessage)
-        self.assertIn("最终回答", update["messages"][0].content)
-
     def test_terminal_guard_renders_current_run_source_ids(self):
         request_context, context = _context()
         result = _web_result(content_bytes=32)
@@ -1274,6 +1261,39 @@ class AgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("stream answer", events[-1].result.content)
         self.assertEqual(32, agent.invocations[0][1]["recursion_limit"])
         self.assertIs(context, agent.invocations[0][2])
+
+    async def test_stream_delta_without_final_state_cannot_complete(self):
+        class InterruptedAgent(FakeCompiledAgent):
+            async def astream(self, payload, **kwargs):
+                yield "messages", (AIMessageChunk(content="partial"), {})
+
+        request_context, context = _context()
+        self.addCleanup(request_context.close)
+        runtime = AgentRuntime(agent=InterruptedAgent(), context=context)
+        events = []
+        with self.assertRaises(ProviderError):
+            async for event in runtime.astream(AgentRuntimeInput([], "answer")):
+                events.append(event)
+        self.assertEqual(["partial"], [event.content for event in events])
+
+    async def test_pending_checkpoint_needs_no_final_answer(self):
+        class PausedAgent(FakeCompiledAgent):
+            async def astream(self, payload, **kwargs):
+                yield (
+                    "values",
+                    {"messages": [ToolMessage(content="internal", tool_call_id="q")]},
+                )
+
+        request_context, context = _context()
+        self.addCleanup(request_context.close)
+        pause = {"prompt": "是哪一款投影仪？", "route": "clarify"}
+        request_context.store_checkpoint_pause(pause)
+        runtime = AgentRuntime(agent=PausedAgent(), context=context)
+        events = [
+            event async for event in runtime.astream(AgentRuntimeInput([], "续航"))
+        ]
+        self.assertEqual(pause, events[-1].result.checkpoint_pause)
+        self.assertEqual("", events[-1].result.content)
 
     async def test_web_stream_buffers_unvalidated_deltas_until_terminal_state(self):
         result = _web_result(content_bytes=32)
@@ -1845,20 +1865,22 @@ class CompiledAgentRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, exceeded.exception.run_limit)
         self.assertEqual([], calls)
 
-    async def test_stream_reads_terminal_fallback_from_final_state(self):
-        model = ScriptedChatModel(responses=[AIMessage(content="")])
-        request_context, _, runtime = self._runtime(model, [])
-        try:
-            events = [
-                item
-                async for item in runtime.astream(
-                    AgentRuntimeInput(history=[], user_text="answer")
-                )
-            ]
-        finally:
-            request_context.close()
-
-        self.assertIn("最终回答", events[-1].result.content)
+    async def test_empty_final_answer_is_a_provider_failure_in_every_mode(self):
+        for mode in ("sync", "async", "stream"):
+            with self.subTest(mode=mode):
+                model = ScriptedChatModel(responses=[AIMessage(content="   ")])
+                request_context, _, runtime = self._runtime(model, [])
+                self.addCleanup(request_context.close)
+                request = AgentRuntimeInput(history=[], user_text="answer")
+                with self.assertRaises(ProviderError) as failed:
+                    if mode == "sync":
+                        runtime.invoke(request)
+                    elif mode == "async":
+                        await runtime.ainvoke(request)
+                    else:
+                        async for event in runtime.astream(request):
+                            self.assertNotEqual("completed", event.type)
+                self.assertEqual(ProviderCode.MODEL_UNAVAILABLE, failed.exception.code)
 
     async def test_async_deadline_actively_times_out_model_call(self):
         class SlowAgent(FakeCompiledAgent):

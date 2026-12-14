@@ -2,13 +2,15 @@ import asyncio
 import sys
 import unittest
 from contextlib import nullcontext
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
+from langchain_core.messages import AIMessage
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
 
+from backend.agent.factory import AgentRuntimeFactory
 from backend.agent.runtime import (
     AgentRuntimeEvent,
     AgentRuntimeResult,
@@ -33,6 +35,7 @@ from backend.runs.state import MultitaskStrategy
 from backend.skills import ActivatedSkill, SkillPin
 from backend.tools.catalog import build_default_tool_registry
 from backend.guardrails import RunToolApprovalGrant
+from test_agent_runtime import ScriptedChatModel
 from test_native_checkpoint_hitl import NativeCheckpointGraphTests
 
 
@@ -668,6 +671,28 @@ class RunAgentExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("tenant-a", run.tenant_id)
             self.assertEqual("run", run.channel)
             self.assertEqual(["export_report"], run.approved_tools_json)
+
+    async def test_empty_final_answer_fails_run_and_replays_failure(self):
+        models = Mock()
+        models.get.return_value = ScriptedChatModel(responses=[AIMessage(content="")])
+        self.runtime_factory = AgentRuntimeFactory(models=models)
+        self.threads.create_thread(username="alice", thread_id="empty-answer")
+        run = self.service.create_run(
+            username="alice",
+            thread_id="empty-answer",
+            message="打个招呼",
+            idempotency_key="empty-answer",
+        ).run
+
+        await self.executor.execute(username="alice", run_id=run.id)
+
+        saved = self.service.get_run(username="alice", run_id=run.id)
+        self.assertEqual("failed", saved.status)
+        self.assertEqual("MODEL_UNAVAILABLE", saved.error_code)
+        events = self.journal.read_after(username="alice", run_id=run.id)
+        self.assertEqual("run.failed", events[-1].type.value)
+        self.assertNotIn("run.completed", [event.type.value for event in events])
+        self.assertEqual("MODEL_UNAVAILABLE", events[-1].data["error"]["code"])
 
     async def test_provider_failure_keeps_typed_code_and_redacted_terminal_payload(
         self,

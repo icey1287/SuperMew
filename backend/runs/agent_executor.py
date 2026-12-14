@@ -65,7 +65,6 @@ _TRACE_EVENT_TYPES = {
 _WARNING_TRACE_STAGES = {
     "context.trimmed",
     "model.failed",
-    "terminal.fallback",
     "tool.loop_blocked",
     "web.source_citation_rejected",
     "web.context_rejected",

@@ -1220,16 +1220,10 @@ class TerminalResponseMiddleware(AgentMiddleware):
     @staticmethod
     def _finish(state, runtime):
         context = _runtime_context(runtime)
-        messages = list(state.get("messages") or [])
-        last = messages[-1] if messages else None
-        if not isinstance(last, AIMessage) or not _message_text(last).strip():
-            context.record_trace("terminal.fallback")
-            return {
-                "messages": [
-                    AIMessage(content="任务未能生成有效的最终回答，请稍后重试。")
-                ]
-            }
-        content = _message_text(last)
+        messages = state.get("messages")
+        if not messages or not isinstance(messages[-1], AIMessage):
+            return None
+        content = messages[-1].text
         if context.request_context.web_research_requires_source_rendering():
             try:
                 rendered = context.request_context.render_web_source_citations(content)
@@ -1254,9 +1248,7 @@ class TerminalResponseMiddleware(AgentMiddleware):
                 source_count=context.request_context.web_source_count(),
             )
             if rendered != content:
-                context.record_trace("agent.completed")
                 return {"messages": [AIMessage(content=rendered)]}
-        context.record_trace("agent.completed")
         return None
 
     def after_agent(self, state, runtime):
