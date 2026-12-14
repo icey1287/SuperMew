@@ -53,7 +53,6 @@ class AgentRuntimeContext:
     skill_session: SkillActivationSession | None = None
     direct_knowledge_search: bool = False
     guardrail: ToolGuardrail | None = None
-    tool_catalog_hash: str = ""
     deadline_at: float | None = None
     current_date: str = field(
         default_factory=lambda: datetime.now(UTC).date().isoformat()

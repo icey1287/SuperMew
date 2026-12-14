@@ -9,7 +9,7 @@ def test_registry_cli_validates_and_lists_safe_catalog(capsys):
     validation = json.loads(capsys.readouterr().out)
     assert validation["valid"] is True
     assert validation["tool_count"] >= 4
-    assert len(validation["tool_catalog_hash"]) == 64
+    assert set(validation) == {"valid", "skill_count", "tool_count"}
 
     assert main(["list-skills", "--role", "user"]) == 0
     catalog = json.loads(capsys.readouterr().out)

@@ -73,7 +73,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "valid": True,
             "tool_count": len(tool_registry.names),
             "skill_count": len(skills.names),
-            "tool_catalog_hash": tool_registry.catalog_hash,
         }
     elif args.command == "list-tools":
         payload = {

@@ -23,7 +23,6 @@ class _Catalog:
         assert role == "admin"
         return CapabilitySnapshot(
             schema_version=1,
-            catalog_hash="a" * 64,
             skills=(
                 CapabilitySkill(
                     name="report",
@@ -166,6 +165,7 @@ def test_capabilities_return_only_the_strict_public_projection() -> None:
 
     assert response.status_code == 200
     payload = response.json()
+    assert set(payload) == {"schema_version", "skills", "tools"}
     expected = CapabilityResponse.model_validate(
         _Catalog().snapshot(role="admin")
     ).model_dump(mode="json")

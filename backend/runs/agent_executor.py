@@ -853,7 +853,6 @@ class RunAgentExecutor:
             "tool_group": (descriptor.group if descriptor is not None else ""),
             "skill_name": run.skill_name or "",
             "skill_version": run.skill_version or "",
-            "tool_catalog_hash": registry.catalog_hash,
         }
         audit_metadata = item.get("audit_metadata")
         if isinstance(audit_metadata, dict):

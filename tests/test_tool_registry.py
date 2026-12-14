@@ -400,14 +400,12 @@ def test_descriptor_schema_mutation_cannot_change_the_registry_snapshot():
         lambda _context: echo_result,
         exposure=ToolExposure.RESIDENT,
     )
-    original_hash = registry.catalog_hash
 
     descriptor.output_schema["type"] = "integer"
     exposed = registry.descriptor("echo_result")
     assert exposed is not None
     exposed.output_schema["type"] = "integer"
 
-    assert registry.catalog_hash == original_hash
     assert registry.descriptor("echo_result").output_schema == {"type": "string"}
 
     session = registry.bind(object(), _resident_access("echo_result"))
@@ -420,47 +418,6 @@ def test_descriptor_schema_mutation_cannot_change_the_registry_snapshot():
     assert result.success is True
     assert result.data == "still-valid"
     assert session.describe("echo_result").output_schema == {"type": "string"}
-
-
-def test_catalog_hash_is_stable_across_registration_and_set_order():
-    first = ToolRegistry()
-    second = ToolRegistry()
-    sql_one = _descriptor(
-        "sql_query",
-        required_roles=frozenset(["auditor", "analyst"]),
-        required_secrets=frozenset(["AUDIT_KEY", "DATA_DSN"]),
-    )
-    sql_two = _descriptor(
-        "sql_query",
-        required_roles=frozenset(["analyst", "auditor"]),
-        required_secrets=frozenset(["DATA_DSN", "AUDIT_KEY"]),
-    )
-    web = _descriptor("web_search")
-
-    first.register(sql_one, _factory("sql_query"), exposure="deferred")
-    first.register(web, _factory("web_search"), exposure="resident")
-    second.register(web, _factory("web_search"), exposure="resident")
-    second.register(sql_two, _factory("sql_query"), exposure="deferred")
-
-    assert first.catalog_hash == second.catalog_hash
-    assert len(first.catalog_hash) == 64
-
-
-def test_catalog_hash_cache_is_invalidated_until_registry_freezes():
-    registry = ToolRegistry()
-    registry.register(_descriptor("sql_query"), _factory("sql_query"))
-
-    first_hash = registry.catalog_hash
-    assert registry._catalog_hash == first_hash
-
-    registry.register(_descriptor("web_search"), _factory("web_search"))
-    assert registry._catalog_hash is None
-
-    second_hash = registry.catalog_hash
-    registry.freeze()
-    assert second_hash != first_hash
-    assert registry.catalog_hash == second_hash
-    assert registry._catalog_hash == second_hash
 
 
 def test_duplicate_registration_is_rejected():

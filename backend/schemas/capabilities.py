@@ -44,7 +44,6 @@ class CapabilityToolResponse(CapabilitySchema):
 
 class CapabilityResponse(CapabilitySchema):
     schema_version: Literal[1] = 1
-    catalog_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     skills: tuple[CapabilitySkillResponse, ...]
     tools: tuple[CapabilityToolResponse, ...]
 

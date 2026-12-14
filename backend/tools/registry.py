@@ -9,7 +9,6 @@ exposure and execution authorization from drifting apart as the catalog grows.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import threading
@@ -179,29 +178,6 @@ class ToolDescriptor:
             raise ValueError(
                 "observability_metadata_keys contains an invalid identifier"
             )
-
-    def catalog_record(self, *, exposure: ToolExposure) -> dict[str, Any]:
-        """Return a canonical JSON-compatible catalog representation."""
-
-        return {
-            "name": self.name,
-            "description": self.description,
-            "group": self.group,
-            "version": self.version,
-            "input_schema": deepcopy(dict(self.input_schema)),
-            "output_schema": deepcopy(dict(self.output_schema)),
-            "timeout": self.timeout,
-            "max_concurrency": self.max_concurrency,
-            "idempotent": self.idempotent,
-            "required_roles": sorted(self.required_roles),
-            "required_secrets": sorted(self.required_secrets),
-            "requires_approval": self.requires_approval,
-            "network_policy": self.network_policy,
-            "resource_scope": self.resource_scope,
-            "result_size_limit": self.result_size_limit,
-            "observability_metadata_keys": sorted(self.observability_metadata_keys),
-            "exposure": exposure.value,
-        }
 
 
 @dataclass(frozen=True)
@@ -626,7 +602,6 @@ class ToolRegistry:
         self._registrations: dict[str, _RegisteredTool] = {}
         self._lock = threading.RLock()
         self._frozen = False
-        self._catalog_hash: str | None = None
 
     @property
     def is_frozen(self) -> bool:
@@ -665,7 +640,6 @@ class ToolRegistry:
                 ),
                 gate=threading.BoundedSemaphore(internal_descriptor.max_concurrency),
             )
-            self._catalog_hash = None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -747,28 +721,6 @@ class ToolRegistry:
             request_context=request_context,
             registrations=registrations,
         )
-
-    @property
-    def catalog_hash(self) -> str:
-        with self._lock:
-            if self._catalog_hash is not None:
-                return self._catalog_hash
-            records = [
-                registration.descriptor.catalog_record(exposure=registration.exposure)
-                for registration in sorted(
-                    self._registrations.values(),
-                    key=lambda item: item.descriptor.name,
-                )
-            ]
-            encoded = json.dumps(
-                records,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
-            self._catalog_hash = hashlib.sha256(encoded).hexdigest()
-            return self._catalog_hash
 
 
 class ToolSession:

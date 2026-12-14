@@ -24,8 +24,7 @@ schema 过滤与执行拒绝只认识一个可空名称集合。随着 SQL、Web
 
 工具 descriptor 固定声明：name、description、group、version、input/output schema、
 timeout、max concurrency、idempotency、required roles/secrets、`requires_approval`、network
-policy、`resource_scope` 与 result size limit。`resource_scope` 描述工具将接触的语义资源，
-与其他 descriptor 字段一起进入 canonical catalog hash；它不能由 Tool 参数或模型临时改写。
+policy、`resource_scope` 与 result size limit。`resource_scope` 描述工具将接触的资源。工具参数和模型均不能改写该范围。
 Registry 在授权时取以下交集：
 
 ```text

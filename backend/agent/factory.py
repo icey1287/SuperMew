@@ -368,7 +368,6 @@ class AgentRuntimeFactory:
         )
         context.tool_session = tool_session
         context.skill_session = skill_session
-        context.tool_catalog_hash = self.tools.catalog_hash
         context.allowed_tools = tool_session.visible_names
 
         try:

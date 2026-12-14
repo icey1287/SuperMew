@@ -158,7 +158,6 @@ def test_snapshot_projects_role_and_configuration_without_secret_material(
     tools = {item.name: item for item in snapshot.tools}
 
     assert snapshot.schema_version == 1
-    assert len(snapshot.catalog_hash) == 64
     assert skills["web-research"].available is True
     assert skills["report"].available is False
     assert skills["report"].availability_reason == "permission_required"
