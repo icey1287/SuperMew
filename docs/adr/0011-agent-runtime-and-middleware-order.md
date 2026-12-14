@@ -62,6 +62,12 @@ HITL 续跑先由执行器消费检索图的 `custom` 和 `values`，再把证�
 
 首轮调用消息照常计入 LangChain 的轮次与工具额度，工具执行经过相同的权限、取消、追踪和断点流程。`model.completed` 只记录真实模型调用。证据返回后仍需由回答模型生成最终回复。
 
+## 上下文预算
+
+每次只向 LangChain 的 `count_tokens_approximately` 提交一次固定提示、工具描述和每轮历史。按保守的中英文混合估算逐轮相加。先保留本轮，再从近到远放入完整对话。遇到过长的一轮可以跳过它，继续保留更早的短轮次。当前问题连同工具输出仍过长时才压缩可裁剪正文。
+
+直接使用 [`trim_messages`](https://reference.langchain.com/python/langchain-core/messages/utils/trim_messages) 的 `last` 策略只保留连续后缀。在“短轮、超长轮、当前问题”的样例中，原生策略只剩当前问题。当前轮含超长工具结果时要求从用户消息开始还可能返回空列表。[ContextEditingMiddleware](https://docs.langchain.com/oss/python/langchain/middleware/built-in) 可以清除旧工具结果。这里需要将调用和结果配对处理，优先保留仍含证据的整组网页来源。动态记忆与已激活技能也有不同的裁剪规则。因此保留这些选择规则，通过 `ModelRequest.override` 只改变本次输入。整个过程不请求摘要模型。
+
 ## 不变量
 
 - 基础 System Prompt 保持稳定；日期、用户、Thread、Run 和长期记忆通过独立动态消息注入。

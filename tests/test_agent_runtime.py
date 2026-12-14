@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from langchain.agents import create_agent
@@ -554,6 +554,49 @@ class RuntimeMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             dynamic_text,
         )
         self.assertIn('<active_skill state="inactive" />', dynamic_text)
+
+    def test_history_can_skip_a_large_turn_without_losing_older_complete_turns(self):
+        system = SystemMessage(content="base")
+        dynamic = SystemMessage(content="skill")
+        tools = [{"name": "echo", "description": "回显" * 10}]
+        earlier = [HumanMessage(content="偏好"), AIMessage(content="简短回答")]
+        large = [HumanMessage(content="长问题"), AIMessage(content="长" * 4000)]
+        latest = [HumanMessage(content="本轮问题")]
+        expected = [dynamic, *earlier, *latest]
+        budget = estimate_request_tokens(expected, system_message=system, tools=tools)
+
+        packed = trim_messages_to_budget(
+            [dynamic, *earlier, *large, *latest],
+            budget,
+            system_message=system,
+            tools=tools,
+        )
+        self.assertEqual(expected, packed.messages)
+        self.assertEqual(budget, packed.estimated_tokens)
+        self.assertEqual(2, packed.removed_count)
+        self.assertEqual(0, packed.truncated_count)
+
+    def test_history_accounts_for_each_turn_once(self):
+        history = [
+            m
+            for n in range(80)
+            for m in (HumanMessage(content=str(n)), AIMessage(content="好"))
+        ]
+        tools = [{"name": "echo", "description": "回显" * 30}]
+        exact = estimate_request_tokens(history, tools=tools)
+        with patch(
+            "backend.agent.middleware.estimate_request_tokens",
+            wraps=estimate_request_tokens,
+        ) as count:
+            packed = trim_messages_to_budget(history, exact, tools=tools)
+        self.assertEqual(history, packed.messages)
+        self.assertEqual(exact, packed.estimated_tokens)
+        self.assertLessEqual(
+            sum(len(call.args[0]) for call in count.call_args_list), len(history)
+        )
+        self.assertEqual(
+            1, sum(bool(call.kwargs.get("tools")) for call in count.call_args_list)
+        )
 
     async def test_context_packing_preserves_tool_call_bundle_and_truncates_cjk(self):
         messages = [

@@ -228,15 +228,10 @@ class _ContextPackingError(RuntimeError):
 
 def _conversation_turns(messages: Sequence[BaseMessage]) -> list[list[BaseMessage]]:
     turns: list[list[BaseMessage]] = []
-    current: list[BaseMessage] = []
     for message in messages:
-        if isinstance(message, HumanMessage) and current:
-            turns.append(current)
-            current = [message]
-        else:
-            current.append(message)
-    if current:
-        turns.append(current)
+        if not turns or isinstance(message, HumanMessage):
+            turns.append([])
+        turns[-1].append(message)
     return turns
 
 
@@ -456,32 +451,29 @@ def trim_messages_to_budget(
     system_messages = [item for item in messages if isinstance(item, SystemMessage)]
     conversation = [item for item in messages if not isinstance(item, SystemMessage)]
     turns = _conversation_turns(conversation)
-    retained_turns = [turns[-1]] if turns else []
-    retained = [*system_messages, *(retained_turns[0] if retained_turns else [])]
-
-    for turn in reversed(turns[:-1]):
-        candidate = [
-            *system_messages,
-            *turn,
-            *[item for group in retained_turns for item in group],
-        ]
-        if (
-            estimate_request_tokens(
-                candidate,
-                system_message=system_message,
-                tools=tools,
-            )
-            <= token_budget
-        ):
-            retained_turns.insert(0, turn)
-            retained = candidate
-
-    retained, truncated_count, estimated = _compact_to_budget(
-        retained,
-        token_budget=token_budget,
-        system_message=system_message,
-        tools=tools,
+    # LangChain 逐消息向上取整，描述和每个完整对话轮次的估算可以相加。
+    estimated = estimate_request_tokens(
+        system_messages, system_message=system_message, tools=tools
     )
+    recent = []
+    for turn in reversed(turns):
+        cost = estimate_request_tokens(turn)
+        # 最新问题必须保留。中间有超长轮次时，仍可利用更早的完整对话。
+        if recent and estimated + cost > token_budget:
+            continue
+        recent.append(turn)
+        estimated += cost
+        if estimated >= token_budget:
+            break
+    retained = [*system_messages, *(item for turn in reversed(recent) for item in turn)]
+    truncated_count = 0
+    if estimated > token_budget:
+        retained, truncated_count, estimated = _compact_to_budget(
+            retained,
+            token_budget=token_budget,
+            system_message=system_message,
+            tools=tools,
+        )
     if estimated > token_budget:
         retained, estimated = _evict_older_web_tool_bundles(
             retained,
