@@ -48,6 +48,7 @@ class ProviderRuntime:
             encoder_concurrency=embedding.max_concurrency,
             executor_workers=embedding.executor_workers,
             max_batch_size=embedding.query_max_batch_size,
+            max_document_batch_size=embedding.document_batch_size,
             max_queue_size=embedding.query_queue_size,
             cache_size=embedding.query_cache_size,
             microbatch_window_seconds=embedding.query_microbatch_ms / 1000,
@@ -170,8 +171,11 @@ class ProviderRuntime:
                 rerank = self.settings.rerank
                 self._reranker = self._reranker_factory(rerank)
             if self.settings.embedding.warmup_on_start:
+                # 首次加载模型可能慢于一次查询，预热不占用用户的查询时限。
+                embedding = self.settings.embedding
                 await self.embedding_runtime.warmup(
-                    deadline=time.monotonic() + self.settings.embedding.timeout_seconds
+                    deadline=time.monotonic()
+                    + max(embedding.timeout_seconds, embedding.document_timeout_seconds)
                 )
             self._started = True
 

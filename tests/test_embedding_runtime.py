@@ -143,6 +143,22 @@ class EmbeddingRuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
         await runtime.close()
 
+    async def test_document_batches_are_independent_of_query_batch_limit(self):
+        model = RecordingModel()
+        runtime = EmbeddingRuntime(
+            model_factory=lambda: model,
+            max_batch_size=1,
+            max_document_batch_size=3,
+            microbatch_window_seconds=0,
+        )
+        try:
+            await runtime.embed_documents(["a", "b", "c", "d"])
+            await asyncio.gather(runtime.embed_query("a"), runtime.embed_query("b"))
+            self.assertEqual([3, 1], [len(texts) for texts, _ in model.document_calls])
+            self.assertEqual([1, 1], [len(texts) for texts, _ in model.query_calls])
+        finally:
+            await runtime.close()
+
     async def test_document_indexing_does_not_evict_query_lru_entries(self):
         model = RecordingModel()
         runtime = EmbeddingRuntime(

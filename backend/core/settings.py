@@ -123,6 +123,18 @@ class EmbeddingSettings(_EnvSettings):
         le=600,
         validation_alias="EMBEDDING_TIMEOUT_SECONDS",
     )
+    document_batch_size: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        validation_alias="EMBEDDING_DOCUMENT_BATCH_SIZE",
+    )
+    document_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        validation_alias="EMBEDDING_DOCUMENT_TIMEOUT_SECONDS",
+    )
     executor_workers: int = Field(
         default=1,
         ge=1,

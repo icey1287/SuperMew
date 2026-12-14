@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -88,6 +89,24 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(runtime.aclose)
         await first.aclose()
         self.assertTrue(second.readiness().running)
+
+    async def test_startup_allows_cold_model_load_without_extending_queries(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.rerank.model = ""
+        settings.embedding.warmup_on_start = True
+        settings.embedding.timeout_seconds = 15
+        settings.embedding.document_timeout_seconds = 120
+        runtime = ProviderRuntime(settings=settings)
+        with patch.object(runtime.embedding_runtime, "warmup") as warmup:
+            started = time.monotonic()
+            try:
+                await runtime.start()
+                self.assertGreaterEqual(
+                    warmup.await_args.kwargs["deadline"], started + 120
+                )
+                self.assertEqual(settings.embedding.timeout_seconds, 15)
+            finally:
+                await runtime.aclose()
 
     async def test_disabled_rerank_creates_no_http_client(self):
         settings = get_settings().model_copy(deep=True)

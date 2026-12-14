@@ -130,6 +130,7 @@ class EmbeddingRuntime:
         encoder_concurrency: int = 2,
         executor_workers: int | None = None,
         max_batch_size: int = 32,
+        max_document_batch_size: int | None = None,
         max_queue_size: int = 256,
         max_request_size: int = 4096,
         cache_size: int = 2048,
@@ -145,6 +146,8 @@ class EmbeddingRuntime:
         _validate_positive_int("encoder_concurrency", encoder_concurrency)
         _validate_positive_int("executor_workers", workers)
         _validate_positive_int("max_batch_size", max_batch_size)
+        if max_document_batch_size is not None:
+            _validate_positive_int("max_document_batch_size", max_document_batch_size)
         _validate_positive_int("max_queue_size", max_queue_size)
         _validate_positive_int("max_request_size", max_request_size)
         _validate_positive_int("max_text_characters", max_text_characters)
@@ -189,7 +192,10 @@ class EmbeddingRuntime:
         )
         self._policy = policy or ProviderPolicy(max_attempts=2)
         self._encoder_concurrency = encoder_concurrency
-        self._max_batch_size = max_batch_size
+        self._batch_limits = {
+            EmbeddingMode.QUERY: max_batch_size,
+            EmbeddingMode.DOCUMENT: max_document_batch_size or max_batch_size,
+        }
         self._max_queue_size = max_queue_size
         self._max_request_size = max_request_size
         self._cache_size = cache_size
@@ -556,7 +562,7 @@ class EmbeddingRuntime:
             first = await queue.get()
             batch = [first]
             try:
-                await self._collect_microbatch(queue, batch)
+                await self._collect_microbatch(mode, queue, batch)
                 await self._process_batch(mode, batch)
             except asyncio.CancelledError:
                 for item in batch:
@@ -569,17 +575,20 @@ class EmbeddingRuntime:
 
     async def _collect_microbatch(
         self,
+        mode: EmbeddingMode,
         queue: asyncio.Queue[_WorkItem],
         batch: list[_WorkItem],
     ) -> None:
         loop = asyncio.get_running_loop()
         expires_at = loop.time() + self._microbatch_window_seconds
-        while len(batch) < self._max_batch_size:
+        while len(batch) < self._batch_limits[mode]:
             try:
                 batch.append(queue.get_nowait())
                 continue
             except asyncio.QueueEmpty:
-                pass
+                # 文档按批提交，不用等下一条查询填满窗口。
+                if mode is EmbeddingMode.DOCUMENT:
+                    return
 
             remaining = expires_at - loop.time()
             if remaining <= 0:
