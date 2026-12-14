@@ -13,7 +13,6 @@ from backend.providers.embedding import (
 )
 from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_bridge
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
     RerankResult,
     RerankerProvider,
@@ -161,7 +160,7 @@ class ProviderRuntime:
             running=self._started and self.bridge.running and not self._closed,
             bridge_thread_ident=self.bridge.thread_ident,
             embedding=self.embedding_runtime.readiness(),
-            rerank_enabled=bool(reranker and reranker.enabled),
+            rerank_enabled=reranker is not None,
             rerank_model=(reranker.model or None) if reranker is not None else None,
         )
 
@@ -216,9 +215,9 @@ class ProviderRuntime:
         return self._lifecycle_lock
 
     @staticmethod
-    def _build_reranker(settings: RerankSettings) -> RerankerProvider:
+    def _build_reranker(settings: RerankSettings) -> RerankerProvider | None:
         if not settings.enabled:
-            return DisabledRerankerAdapter()
+            return None
         return HttpxRerankerAdapter(settings)
 
 

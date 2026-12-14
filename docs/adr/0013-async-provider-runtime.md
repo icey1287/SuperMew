@@ -17,7 +17,7 @@ RAG Module 以同步 LangGraph 节点运行，正式 HITL 状态由 `HitlCheckpo
 
 1. `ProviderLoopBridge` 拥有进程级专用 event loop 和后台线程。异步 Provider Adapter、查询微批任务和 `httpx.AsyncClient` 只在该 loop 创建、调用和关闭。
 2. `EmbeddingRuntime` 提供 async query/document Interface。查询固定使用 `encode_query()` 语义，文档固定使用 `encode_document()`；Implementation 隐藏 lazy model load、专用有界 executor、并发 gate、10–30ms 可配置微批、LRU、同 key inflight 去重、向量形状校验、warmup 和 readiness。
-3. `RerankerProvider` 由 `HttpxRerankerAdapter` 与 `DisabledRerankerAdapter` 两个真实 Adapter 实现。HTTP Adapter 复用单一 `AsyncClient`，transport retries 固定为 0；`ProviderExecutor.acall()` 继续独占 taxonomy、deadline、取消、`Retry-After` 和有限重试。
+3. 未启用重排时不创建 HTTP 客户端，空候选和关闭状态在检索层直接返回。启用后，`HttpxRerankerAdapter` 复用一个 `AsyncClient`，HTTP 传输层重试为 0。`ProviderExecutor.acall()` 处理错误、截止时间、取消、`Retry-After` 和有限重试。
 4. 同步 checkpoint 图仅通过明确的 `ProviderLoopBridge` Adapter 调用 Provider Runtime。同步调用只能来自无 running event loop 的 worker thread，并通过 `run_coroutine_threadsafe()` 投递；禁止每次调用 `asyncio.run()`，禁止跨 loop 使用 AsyncClient。
 5. RAG 先合并父子块，再按候选数、单篇字数、总字数截取前缀。重排服务返回的索引对应这个前缀。HTTP 层一次校验空结果、条数、索引范围和唯一性、分数类型及有限性。检索层按原索引取回未截断正文，仅在重排成功时应用分数阈值。关闭或失败均按完整候选的召回顺序返回，追踪分别记录跳过原因或错误码。
 6. FastAPI lifespan 在 Run executor 之前启动 Provider Runtime，并在所有 Run 停止后关闭它。模块导入不得加载模型、启动线程或创建 AsyncClient。

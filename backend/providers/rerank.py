@@ -5,7 +5,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 import httpx
 from pydantic import BaseModel, Field, FiniteFloat, ValidationError
@@ -69,18 +69,11 @@ class RerankResult:
     attempts: int
 
 
-@runtime_checkable
 class RerankerProvider(Protocol):
-    """Async Interface implemented by concrete reranking Adapters."""
-
-    @property
-    def enabled(self) -> bool: ...
+    """运行时只关心模型名称、评分和资源释放。"""
 
     @property
     def model(self) -> str: ...
-
-    @property
-    def timeout_seconds(self) -> float: ...
 
     async def rerank(
         self,
@@ -95,35 +88,8 @@ class RerankerProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
-class DisabledRerankerAdapter:
-    """Explicit Adapter for installations without a configured reranker."""
-
-    enabled = False
-    model = ""
-    timeout_seconds = 0.0
-
-    async def rerank(
-        self,
-        *,
-        query: str,
-        documents: Sequence[str],
-        top_n: int,
-        deadline: float | None = None,
-        cancellation: CancellationProbe | None = None,
-    ) -> RerankResult:
-        del query, documents, top_n, deadline
-        if cancellation is not None and cancellation():
-            raise asyncio.CancelledError("rerank call cancelled")
-        return RerankResult(items=(), attempts=0)
-
-    async def aclose(self) -> None:
-        return None
-
-
 class HttpxRerankerAdapter:
     """复用重排连接，重试与取消统一由 ProviderExecutor 处理。"""
-
-    enabled = True
 
     def __init__(
         self,
@@ -306,7 +272,6 @@ class HttpxRerankerAdapter:
 
 
 __all__ = [
-    "DisabledRerankerAdapter",
     "HttpxRerankerAdapter",
     "RerankItem",
     "RerankResult",

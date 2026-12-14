@@ -18,9 +18,7 @@ from backend.providers.core import (
     ProviderPolicy,
 )
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
-    RerankerProvider,
 )
 
 
@@ -610,13 +608,7 @@ async def test_cancellation_stops_in_flight_http_request():
 
 
 @pytest.mark.asyncio
-async def test_disabled_adapter_and_close_are_idempotent():
-    disabled = DisabledRerankerAdapter()
-    assert isinstance(disabled, RerankerProvider)
-    assert await disabled.rerank(query="q", documents=["doc"], top_n=1) == (
-        await disabled.rerank(query="q", documents=["doc"], top_n=1)
-    )
-
+async def test_concurrent_close_is_idempotent_and_rejects_new_requests():
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,

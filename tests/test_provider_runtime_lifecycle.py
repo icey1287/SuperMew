@@ -78,6 +78,21 @@ class _FakeReranker:
 
 
 class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_rerank_creates_no_http_client(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.embedding.warmup_on_start = False
+        settings.rerank.model = ""
+        runtime = ProviderRuntime(settings=settings, bridge=ProviderLoopBridge())
+
+        with patch("backend.providers.rerank.httpx.AsyncClient") as client:
+            try:
+                await runtime.start()
+                self.assertFalse(runtime.readiness().rerank_enabled)
+                self.assertIsNone(runtime.readiness().rerank_model)
+                client.assert_not_called()
+            finally:
+                await runtime.aclose()
+
     async def test_resources_are_created_and_closed_on_the_bridge_owner_loop(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False

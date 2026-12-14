@@ -19,7 +19,6 @@ from backend.providers.embedding import (
 )
 from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_bridge
 from backend.providers.rerank import (
-    DisabledRerankerAdapter,
     HttpxRerankerAdapter,
     RerankItem,
     RerankResult,
@@ -42,7 +41,6 @@ __all__ = [
     "EmbeddingScope",
     "EmbeddingService",
     "ProviderLoopBridge",
-    "DisabledRerankerAdapter",
     "HttpxRerankerAdapter",
     "RerankItem",
     "RerankResult",
