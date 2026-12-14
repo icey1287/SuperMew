@@ -475,10 +475,7 @@ def upgrade() -> None:
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("error_detail_redacted", sa.Text(), nullable=True),
         sa.Column("published_at", sa.DateTime(), nullable=True),
-        sa.Column("superseded_at", sa.DateTime(), nullable=True),
-        sa.Column("cleanup_after", sa.DateTime(), nullable=True),
         sa.Column("index_cleaned_at", sa.DateTime(), nullable=True),
-        sa.Column("cleanup_error_code", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint(
@@ -487,9 +484,6 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-    )
-    op.create_index(
-        "ix_document_versions_cleanup_after", "document_versions", ["cleanup_after"]
     )
     op.create_index(
         op.f("ix_document_versions_content_sha256"),

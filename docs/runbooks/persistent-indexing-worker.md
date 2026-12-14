@@ -89,10 +89,9 @@ worker heartbeat 携带当前 Document build fingerprint。API readiness 只统�
 
 ## 清理时序
 
-- 新 Document Version 原子发布后，previous current 固定在 1 小时后才允许物理清理。这是唯一 grace。
-- 用户主动删除时，Catalog scope 立即撤销，cleanup job 使用数据库当前时间作为 due time，worker 可立即 claim。
-- 失败、取消、dead-letter 与候选覆盖同样立即可 claim。
-- `oldest_ready_at` 只统计当前已经可 claim 的 backlog，不包含发布替换 grace 或 retry wait 内的任务。
+- 更新成功后立即清理被替换的文件和索引。最终失败或取消时只清理本次临时数据，当前已发布的文件仍可用。已有回答的原文保存在消息里。
+- 主动删除时立即撤销检索范围，并在同一事务中提交清理任务。
+- `oldest_ready_at` 只统计当前可以处理的任务，不包含等待重试的任务。
 
 删除 HTTP 响应只表示 scope revoke 与 durable cleanup ledger 已提交。前端必须立即展示“删除中”，并轮询 `/documents/delete/jobs/{job_id}`。状态含义：
 

@@ -670,7 +670,6 @@ class DocumentVersion(Base):
                 "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
             ),
         ),
-        Index("ix_document_versions_cleanup_after", "cleanup_after"),
         CheckConstraint(
             "status IN ('uploaded', 'parsing', 'indexing', 'staged', "
             "'ready', 'failed', 'superseded')",
@@ -708,10 +707,7 @@ class DocumentVersion(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_detail_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    superseded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    cleanup_after: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     index_cleaned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    cleanup_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

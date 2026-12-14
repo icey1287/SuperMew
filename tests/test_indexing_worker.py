@@ -184,19 +184,6 @@ def _expire_cleanup_lease(env, job_id: str) -> None:
         row.lease_expires_at = utcnow() - timedelta(seconds=1)
 
 
-def _make_cleanup_due(env, version_id: str) -> None:
-    due = utcnow() - timedelta(seconds=1)
-    with env.Session.begin() as db:
-        version = db.get(DocumentVersion, version_id)
-        job = (
-            db.query(DocumentCleanupJob)
-            .filter(DocumentCleanupJob.document_version_id == version_id)
-            .one()
-        )
-        version.cleanup_after = due
-        job.next_retry_at = due
-
-
 def test_second_worker_cannot_claim_live_job_but_reclaims_expired_lease(catalog_env):
     reservation = _reserve(catalog_env, "version-one")
 
@@ -563,22 +550,19 @@ def test_cleanup_readiness_only_reports_currently_claimable_backlog(catalog_env)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
     with catalog_env.Session.begin() as db:
-        version = db.get(DocumentVersion, first.version.id)
         cleanup_job = (
             db.query(DocumentCleanupJob)
             .filter(DocumentCleanupJob.document_version_id == first.version.id)
             .one()
         )
-        due = version.cleanup_after
+        due = cleanup_job.next_retry_at
         cleanup_job.next_retry_at = due + timedelta(minutes=2)
 
-    before_grace = catalog_env.catalog.worker_readiness(now=due - timedelta(seconds=1))
     in_retry_wait = catalog_env.catalog.worker_readiness(now=due + timedelta(minutes=1))
     claimable = catalog_env.catalog.worker_readiness(
         now=due + timedelta(minutes=2, seconds=1)
     )
 
-    assert before_grace.oldest_ready_at is None
     assert in_retry_wait.oldest_ready_at is None
     assert claimable.oldest_ready_at is not None
 
@@ -861,7 +845,6 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
     _publish(catalog_env, first)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
-    _make_cleanup_due(catalog_env, first.version.id)
 
     claimed = catalog_env.catalog.claim_cleanup_job(
         worker_id="cleanup-worker-a",
@@ -1014,17 +997,25 @@ def test_atomic_retirement_scope_is_revoked_and_cleanup_is_immediately_claimable
     assert set(operation.cleanup_version_ids) == {
         version.id for version in retirement.cleanup_versions
     }
-    assert all(
-        version.cleanup_after == database_clock
-        for version in retirement.cleanup_versions
-    )
+    with catalog_env.Session() as db:
+        jobs = (
+            db.query(DocumentCleanupJob)
+            .filter(
+                DocumentCleanupJob.document_version_id.in_(
+                    operation.cleanup_version_ids
+                )
+            )
+            .all()
+        )
+        assert len(jobs) == len(operation.cleanup_version_ids)
+        assert all(job.next_retry_at == database_clock for job in jobs)
     assert (
         catalog_env.catalog.list_documents(
             tenant_id="tenant-a", knowledge_base_id=catalog_env.knowledge_base.id
         )
         == []
     )
-    due = retirement.cleanup_versions[0].cleanup_after
+    due = database_clock
     claimed = catalog_env.catalog.claim_cleanup_job(
         worker_id="cleanup-worker-a",
         lease_seconds=30,
@@ -1039,7 +1030,6 @@ def test_cleanup_retry_wait_and_attempt_exhaustion_are_durable(catalog_env):
     _publish(catalog_env, first)
     second = _reserve(catalog_env, "version-two")
     _publish(catalog_env, second)
-    _make_cleanup_due(catalog_env, first.version.id)
     with catalog_env.Session.begin() as db:
         cleanup_job = (
             db.query(DocumentCleanupJob)
@@ -1092,7 +1082,7 @@ def test_cleanup_retry_wait_and_attempt_exhaustion_are_durable(catalog_env):
     with catalog_env.Session() as db:
         version = db.get(DocumentVersion, first.version.id)
         assert version.index_cleaned_at is None
-        assert version.cleanup_error_code == "VECTOR_STORE_UNAVAILABLE"
+        assert exhausted.error_code == "VECTOR_STORE_UNAVAILABLE"
 
 
 def _worker_config() -> IndexingWorkerConfig:

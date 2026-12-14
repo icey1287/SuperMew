@@ -33,7 +33,6 @@ from backend.infra.database import SessionLocal
 
 SessionFactory = Callable[[], Session]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_VERSION_REPLACEMENT_CLEANUP_GRACE = timedelta(hours=1)
 
 
 class DocumentVersionStatus(StrEnum):
@@ -176,10 +175,7 @@ class DocumentVersionRecord:
     parent_chunk_count: int
     error_code: str | None
     published_at: datetime | None
-    superseded_at: datetime | None
-    cleanup_after: datetime | None
     index_cleaned_at: datetime | None
-    cleanup_error_code: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -430,10 +426,7 @@ class DocumentCatalog:
             parent_chunk_count=row.parent_chunk_count,
             error_code=row.error_code,
             published_at=row.published_at,
-            superseded_at=row.superseded_at,
-            cleanup_after=row.cleanup_after,
             index_cleaned_at=row.index_cleaned_at,
-            cleanup_error_code=row.cleanup_error_code,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -574,12 +567,6 @@ class DocumentCatalog:
             .first()
         )
         if job is not None:
-            if job.status in {
-                CleanupJobStatus.PENDING,
-                CleanupJobStatus.RETRY_WAIT,
-            } and (job.next_retry_at is None or next_retry_at < job.next_retry_at):
-                job.next_retry_at = next_retry_at
-                job.updated_at = utcnow()
             return job
         created_at = utcnow()
         job = DocumentCleanupJob(
@@ -1031,7 +1018,6 @@ class DocumentCatalog:
                             db,
                             old_pending,
                             now=now,
-                            cleanup_after=now,
                             cancel_job=True,
                         )
                         db.flush()
@@ -1120,12 +1106,9 @@ class DocumentCatalog:
         version: DocumentVersion,
         *,
         now: datetime,
-        cleanup_after: datetime,
         cancel_job: bool,
     ) -> None:
         version.status = DocumentVersionStatus.SUPERSEDED
-        version.superseded_at = now
-        version.cleanup_after = cleanup_after
         version.updated_at = now
         cleanup_attempts = 3
         if cancel_job:
@@ -1147,7 +1130,7 @@ class DocumentCatalog:
         DocumentCatalog._ensure_cleanup_job(
             db,
             version,
-            next_retry_at=cleanup_after,
+            next_retry_at=now,
             max_attempts=cleanup_attempts,
         )
 
@@ -1427,15 +1410,11 @@ class DocumentCatalog:
                         db,
                         previous,
                         now=now,
-                        cleanup_after=(now + _VERSION_REPLACEMENT_CLEANUP_GRACE),
                         cancel_job=False,
                     )
                 version.status = DocumentVersionStatus.READY
                 version.published_at = now
-                version.superseded_at = None
-                version.cleanup_after = None
                 version.index_cleaned_at = None
-                version.cleanup_error_code = None
                 version.updated_at = now
                 job.status = IndexJobStatus.COMPLETED
                 job.current_step = "published"
@@ -1511,9 +1490,7 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = now
             version.index_cleaned_at = None
-            version.cleanup_error_code = None
             version.updated_at = now
             result = db.execute(
                 update(Document)
@@ -1541,9 +1518,7 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = now
             version.index_cleaned_at = None
-            version.cleanup_error_code = None
             version.updated_at = now
         self._ensure_cleanup_job(
             db,
@@ -1610,9 +1585,7 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = clock
             version.index_cleaned_at = None
-            version.cleanup_error_code = None
             version.updated_at = clock
             result = db.execute(
                 update(Document)
@@ -1640,9 +1613,7 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.cleanup_after = clock
             version.index_cleaned_at = None
-            version.cleanup_error_code = None
             version.updated_at = clock
         self._ensure_cleanup_job(
             db,
@@ -1813,7 +1784,6 @@ class DocumentCatalog:
                             db,
                             version,
                             now=now,
-                            cleanup_after=now,
                             cancel_job=False,
                         )
                     else:
@@ -1826,9 +1796,7 @@ class DocumentCatalog:
                         version.error_detail_redacted = (
                             str(patch.get("error_detail_redacted", ""))[:2000] or None
                         )
-                        version.cleanup_after = now
                         version.index_cleaned_at = None
-                        version.cleanup_error_code = None
                         version.updated_at = now
                     result = db.execute(
                         update(Document)
@@ -2080,7 +2048,6 @@ class DocumentCatalog:
                                 db,
                                 version,
                                 now=clock,
-                                cleanup_after=clock,
                                 cancel_job=False,
                             )
                         db.flush()
@@ -2362,7 +2329,6 @@ class DocumentCatalog:
                 )
                 if document.deleted_at is not None:
                     now = _database_now(db)
-                    cleanup_after = now
                     cleanup_rows = (
                         db.query(DocumentVersion)
                         .filter(
@@ -2378,37 +2344,6 @@ class DocumentCatalog:
                         .order_by(DocumentVersion.id)
                         .all()
                     )
-                    for cleanup_version in cleanup_rows:
-                        cleanup_job = (
-                            db.query(DocumentCleanupJob)
-                            .filter(
-                                DocumentCleanupJob.document_version_id
-                                == cleanup_version.id
-                            )
-                            .with_for_update()
-                            .first()
-                        )
-                        if cleanup_job is None:
-                            self._ensure_cleanup_job(
-                                db,
-                                cleanup_version,
-                                next_retry_at=cleanup_after,
-                            )
-                        elif cleanup_job.status == CleanupJobStatus.PENDING and (
-                            cleanup_job.next_retry_at is None
-                            or cleanup_after < cleanup_job.next_retry_at
-                        ):
-                            cleanup_job.next_retry_at = cleanup_after
-                            cleanup_job.updated_at = now
-                        if (
-                            cleanup_job is None
-                            or cleanup_job.status == CleanupJobStatus.PENDING
-                        ) and (
-                            cleanup_version.cleanup_after is None
-                            or cleanup_after < cleanup_version.cleanup_after
-                        ):
-                            cleanup_version.cleanup_after = cleanup_after
-                            cleanup_version.updated_at = now
                     operation_id = self._upsert_retirement_job(
                         db,
                         retirement_job_id=retirement_job_id,
@@ -2436,13 +2371,11 @@ class DocumentCatalog:
                     lock=True,
                 )
                 now = _database_now(db)
-                cleanup_after = now
                 if current:
                     self._supersede_version(
                         db,
                         current,
                         now=now,
-                        cleanup_after=cleanup_after,
                         cancel_job=False,
                     )
                 if pending and (not current or pending.id != current.id):
@@ -2450,7 +2383,6 @@ class DocumentCatalog:
                         db,
                         pending,
                         now=now,
-                        cleanup_after=cleanup_after,
                         cancel_job=True,
                     )
                 old_current_id = document.current_version_id
@@ -2651,8 +2583,6 @@ class DocumentCatalog:
                     row = (
                         graph.filter(
                             ready,
-                            DocumentVersion.cleanup_after.is_not(None),
-                            DocumentVersion.cleanup_after <= clock,
                             DocumentVersion.index_cleaned_at.is_(None),
                         )
                         .order_by(
@@ -2695,8 +2625,6 @@ class DocumentCatalog:
                         }
                         job.finished_at = clock
                         job.updated_at = clock
-                        version.cleanup_error_code = job.error_code
-                        version.updated_at = clock
                         db.flush()
                         continue
                     job.status = CleanupJobStatus.RUNNING
@@ -2782,7 +2710,6 @@ class DocumentCatalog:
         self,
         *,
         job: DocumentCleanupJob,
-        version: DocumentVersion,
         error_code: str,
         error_detail_redacted: str | None,
         now: datetime,
@@ -2802,8 +2729,6 @@ class DocumentCatalog:
         }
         job.finished_at = now
         job.updated_at = now
-        version.cleanup_error_code = error_code
-        version.updated_at = now
         return self._cleanup_job_record(job)
 
     def schedule_cleanup_retry(
@@ -2836,7 +2761,6 @@ class DocumentCatalog:
                 if job.attempts >= job.max_attempts:
                     record = self._dead_letter_cleanup_locked(
                         job=job,
-                        version=version,
                         error_code=code,
                         error_detail_redacted=detail,
                         now=clock,
@@ -2856,8 +2780,6 @@ class DocumentCatalog:
                     "retry_scheduled_at": job.next_retry_at.isoformat(),
                 }
                 job.updated_at = clock
-                version.cleanup_error_code = code
-                version.updated_at = clock
                 db.flush()
                 return self._cleanup_job_record(job)
         finally:
@@ -2883,7 +2805,6 @@ class DocumentCatalog:
                 self._assert_cleanup_execution(job, execution, now=clock)
                 record = self._dead_letter_cleanup_locked(
                     job=job,
-                    version=version,
                     error_code=code,
                     error_detail_redacted=detail,
                     now=clock,
@@ -2906,8 +2827,6 @@ class DocumentCatalog:
             IndexManifest.document_version_id == version.id
         ).delete(synchronize_session=False)
         version.index_cleaned_at = now
-        version.cleanup_error_code = None
-        version.updated_at = now
         if job is not None:
             job.status = CleanupJobStatus.COMPLETED
             job.current_step = "completed"
@@ -3022,8 +2941,6 @@ class DocumentCatalog:
                 job.started_at = None
                 job.finished_at = None
                 job.updated_at = clock
-                version.cleanup_error_code = None
-                version.updated_at = clock
                 db.flush()
                 return self._cleanup_build(
                     db,
@@ -3364,8 +3281,6 @@ class DocumentCatalog:
                 )
                 .join(Document, Document.id == DocumentVersion.document_id)
                 .filter(
-                    DocumentVersion.cleanup_after.is_not(None),
-                    DocumentVersion.cleanup_after <= clock,
                     DocumentVersion.index_cleaned_at.is_(None),
                     DocumentVersion.status.in_(
                         {

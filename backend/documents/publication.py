@@ -160,7 +160,6 @@ class DocumentRetirementOutcome:
     canonical_name: str
     chunks_deleted: int
     cleanup_required: bool = False
-    cleanup_error_code: str | None = None
     cleanup_step: str | None = None
     retirement_job_id: str | None = None
 
@@ -673,7 +672,6 @@ class DocumentPublication:
             canonical_name=document.canonical_name,
             chunks_deleted=0,
             cleanup_required=bool(result.cleanup_versions),
-            cleanup_error_code=None,
             cleanup_step=("pending" if result.cleanup_versions else None),
             retirement_job_id=retirement_job_id,
         )

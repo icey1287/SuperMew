@@ -226,7 +226,6 @@ class DocumentCatalogTests(unittest.TestCase):
         with self.Session() as db:
             failed = db.get(DocumentVersion, candidate.version.id)
             self.assertEqual(DocumentVersionStatus.FAILED, failed.status)
-            self.assertIsNotNone(failed.cleanup_after)
 
         first_claim = self.claim_cleanup(candidate.version.id)
         failed_cleanup = self.catalog.schedule_cleanup_retry(
@@ -255,12 +254,7 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertEqual(
             DocumentVersionStatus.SUPERSEDED, result.previous_version.status
         )
-        self.assertIsNotNone(result.previous_version.cleanup_after)
-        self.assertEqual(
-            timedelta(hours=1),
-            result.previous_version.cleanup_after
-            - result.previous_version.superseded_at,
-        )
+        self.claim_cleanup(first.version.id)
         self.assertGreater(result.document.catalog_revision, 0)
 
         repeated = self.catalog.publish(
@@ -456,18 +450,18 @@ class DocumentCatalogTests(unittest.TestCase):
     def test_repeated_retire_preserves_cleanup_retry_backoff(self):
         current = self.reserve("version-one")
         self.publish(current)
-        retired = self.catalog.retire(
+        self.catalog.retire(
             tenant_id="tenant-a",
             knowledge_base_id=self.knowledge_base.id,
             canonical_name="guide.pdf",
         )
-        retry_at = retired.cleanup_versions[0].cleanup_after + timedelta(minutes=5)
         with self.Session.begin() as db:
             cleanup_job = (
                 db.query(DocumentCleanupJob)
                 .filter(DocumentCleanupJob.document_version_id == current.version.id)
                 .one()
             )
+            retry_at = cleanup_job.next_retry_at + timedelta(minutes=5)
             cleanup_job.status = CleanupJobStatus.RETRY_WAIT
             cleanup_job.next_retry_at = retry_at
 

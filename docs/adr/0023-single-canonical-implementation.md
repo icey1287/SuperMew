@@ -30,7 +30,7 @@ SuperMew 的 Thread、Run、Event、Document Version 与认证生命周期都以
 
 数据库迁移可以读取并删除待退役字段，因为这是升级到当前 schema 所必需的单向数据变换。迁移完成后，运行时模型、查询、健康检查和文档不得继续依赖这些字段。不可逆迁移必须 fail-closed，发现仍活跃或未清理的数据时拒绝升级。
 
-唯一允许的延迟清理是 Document Version 原子发布后 previous current 的固定 1 小时 grace。该规则封装在 `DocumentCatalog` Implementation 内，不是配置项，也不暴露给调用者。用户主动删除、失败、取消、dead-letter 与候选覆盖全部立即进入可领取的物理清理。
+文档替换成功或任务最终失败时，`DocumentCatalog` 在同一个事务里登记需要清理的数据。清理进程可以立即领取任务，只有清理失败后的重试需要等待。
 
 Milvus 的正式检索路径固定使用向量和 BM25 混合召回。缺失索引或集合会产生可见故障。System One 失败时交给 Grader，Rerank 失败时保留召回排序，两者均记录降级原因。
 

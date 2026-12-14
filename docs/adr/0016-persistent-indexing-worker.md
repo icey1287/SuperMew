@@ -24,7 +24,7 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 10. retry delay 由 worker 计算，绝对 `next_retry_at` 由 Catalog 使用数据库时钟写入；worker 本机时钟不参与 lease、retry 或 readiness 判定。
 11. worker identity 强制包含 host、PID 与随机后缀。API 与 worker 必须共享同一 `UPLOAD_DIR`，相对路径统一锚定项目根目录。
 12. cleanup dead-letter 只能通过 worker CLI 的受控 requeue Interface 恢复；该 Interface 再次核验 exact version 非 current/pending、尚未 cleaned，并记录 operator requeue。
-13. 发布替换产生的 previous current 固定在 publish 后 1 小时才可 claim。用户主动删除、失败、取消、dead-letter 和候选覆盖都以数据库当前时间为 due time，立即可 claim。
+13. 替换成功、用户删除、失败、取消和候选覆盖都立即提交清理任务。只有失败重试需要按 `next_retry_at` 等待。
 14. worker capability 由 Document Version `build_fingerprint` 表示。非 STAGED job 只分配给 fingerprint 匹配的 worker；STAGED 可由其它 profile 执行 publish-only，但 stored profile 自身 hash 必须一致。
 15. 生产 ledger 固定使用 PostgreSQL；SQLite 只作为单元测试 Adapter。
 
@@ -40,7 +40,6 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 - retirement snapshot 引用的每个 version 都必须存在且只存在一个 cleanup ledger。
 - `next_retry_at` 必须从数据库时钟加相对 delay 生成。
 - SIGTERM 后 worker 在每次 claim 前检查 drain gate。
-- 只有发布替换的 previous current 可以等待 1 小时；用户主动删除必须立即可 claim。
 - 只有 heartbeat capability 与当前 API submit profile 匹配的 worker 才能满足 readiness。
 
 ## 结果
