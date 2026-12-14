@@ -46,7 +46,7 @@ def _catalog(
     worker_ready: bool = True,
 ):
     return SimpleNamespace(
-        current_index_fingerprint=lambda **_kwargs: "a" * 64,
+        check_readiness=lambda **_kwargs: None,
         worker_readiness=lambda **_kwargs: SimpleNamespace(
             worker_kind="indexing",
             ready=worker_ready,
@@ -268,7 +268,7 @@ class HealthRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_redacts_catalog_failure_as_unavailable(self):
         catalog = SimpleNamespace(
-            current_index_fingerprint=lambda **_kwargs: (_ for _ in ()).throw(
+            check_readiness=lambda **_kwargs: (_ for _ in ()).throw(
                 ConnectionError("postgres password=secret")
             )
         )

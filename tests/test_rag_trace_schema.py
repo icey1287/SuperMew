@@ -36,7 +36,6 @@ class RagTraceSchemaTests(unittest.TestCase):
     def test_retrieval_target_trace_survives_normalization_without_unknown_data(self):
         trace = normalize_rag_trace(
             {
-                "retrieval_index_id": "a" * 64,
                 "retrieval_target_count": 2,
                 "deduplicated_recall_count": 3,
                 "retrieval_target_results": [
@@ -53,7 +52,6 @@ class RagTraceSchemaTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual("a" * 64, trace["retrieval_index_id"])
         self.assertEqual(3, trace["deduplicated_recall_count"])
         self.assertNotIn("raw_filter", trace["retrieval_target_results"][0])
         self.assertEqual(0, trace["retrieval_target_results"][1]["hit_count"])

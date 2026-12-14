@@ -44,13 +44,12 @@ async def ready() -> JSONResponse:
         except Exception:
             web_ready = False
     try:
-        catalog_fingerprint = await asyncio.to_thread(
-            document_catalog.current_index_fingerprint,
+        await asyncio.to_thread(
+            document_catalog.check_readiness,
             tenant_id=document_publication.config.tenant_id,
         )
         catalog_available = True
     except Exception:
-        catalog_fingerprint = None
         catalog_available = False
     try:
         worker_state = await asyncio.to_thread(
@@ -105,7 +104,6 @@ async def ready() -> JSONResponse:
             },
             "document_catalog": {
                 "available": catalog_available,
-                "fingerprint": catalog_fingerprint,
             },
             "indexing_worker": {
                 "required": worker_settings.indexing_worker_required,

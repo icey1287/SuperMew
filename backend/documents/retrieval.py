@@ -3,10 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from backend.documents.catalog import (
-    DocumentCatalog,
-    DocumentVersionStatus,
-)
+from backend.documents.catalog import DocumentCatalog
 from backend.security.milvus_filters import (
     and_filter,
     eq_filter,
@@ -30,7 +27,6 @@ class RetrievalSnapshot:
     """由 PostgreSQL current pointer 投影出的查询快照。"""
 
     tenant_id: str
-    index_id: str
     targets: tuple[RetrievalTarget, ...]
 
 
@@ -63,20 +59,13 @@ class DocumentRetrievalScope:
         if leaf_chunk_level < 0:
             raise ValueError("leaf_chunk_level must not be negative")
 
-        catalog_snapshot = self._catalog.load_retrieval_snapshot(
-            tenant_id=tenant,
-            knowledge_base_id=knowledge_base_id,
-        )
-        by_collection: dict[str, set[str]] = {}
-        for document in catalog_snapshot.documents:
-            version = document.current_version
-            if (
-                document.deleted_at is None
-                and version is not None
-                and version.status == DocumentVersionStatus.READY
-            ):
-                collection = _collection_name(version.vector_collection)
-                by_collection.setdefault(collection, set()).add(version.id)
+        by_collection: dict[str, list[str]] = {}
+        for collection, version_id in self._catalog.published_versions(
+            tenant_id=tenant, knowledge_base_id=knowledge_base_id
+        ):
+            by_collection.setdefault(_collection_name(collection), []).append(
+                version_id
+            )
 
         targets = tuple(
             RetrievalTarget(
@@ -89,9 +78,7 @@ class DocumentRetrievalScope:
             )
             for collection, version_ids in sorted(by_collection.items())
         )
-        return RetrievalSnapshot(
-            tenant_id=tenant, index_id=catalog_snapshot.index_id, targets=targets
-        )
+        return RetrievalSnapshot(tenant_id=tenant, targets=targets)
 
 
 __all__ = ["DocumentRetrievalScope", "RetrievalSnapshot", "RetrievalTarget"]

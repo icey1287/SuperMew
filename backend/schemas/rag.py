@@ -113,9 +113,6 @@ class RagSubTrace(StrictSchema):
     retrieval_top_k: Optional[int] = None
     recall_count: Optional[int] = None
     deduplicated_recall_count: Optional[int] = None
-    retrieval_index_id: Optional[str] = Field(
-        default=None, min_length=1, max_length=128
-    )
     retrieval_target_count: Optional[int] = Field(default=None, ge=0)
     retrieval_target_results: Optional[List[RetrievalTargetTrace]] = None
     post_merge_candidate_count: Optional[int] = None

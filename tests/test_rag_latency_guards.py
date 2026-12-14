@@ -53,7 +53,6 @@ def load_utils(env):
         def resolve(self, **kwargs):
             return RetrievalSnapshot(
                 tenant_id=kwargs["tenant_id"],
-                index_id="test-index",
                 targets=(RetrievalTarget("test_collection", "chunk_level == 3"),),
             )
 

@@ -62,7 +62,6 @@ export interface RagTraceFields {
   retrieval_candidate_multiplier?: number;
   recall_count?: number | null;
   deduplicated_recall_count?: number | null;
-  retrieval_index_id?: string;
   retrieval_target_count?: number;
   retrieval_target_results?: RetrievalTargetTrace[];
   post_merge_candidate_count?: number | null;

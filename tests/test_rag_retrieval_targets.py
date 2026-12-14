@@ -33,10 +33,9 @@ def _target(
     )
 
 
-def _snapshot(*targets, index_id="index-current", tenant_id="tenant-a"):
+def _snapshot(*targets, tenant_id="tenant-a"):
     return RetrievalSnapshot(
         tenant_id=tenant_id,
-        index_id=index_id,
         targets=tuple(targets),
     )
 
@@ -96,13 +95,13 @@ def _doc(chunk_id, text, score=0.9):
     }
 
 
-def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
+def test_query_embedding_is_tenant_scoped_and_search_uses_exact_version_filter():
     utils = _utils()
     target = _target(
         "catalog_v1",
         filter_expr='tenant_id == "tenant-a" and document_version_id in ["v2"]',
     )
-    scope = Scope(_snapshot(target, index_id="manifest-fingerprint"))
+    scope = Scope(_snapshot(target))
     embedding = Embedding()
     store = TargetStore(hybrid=[_doc("v2::chunk-1", "versioned evidence")])
     utils._document_retrieval_scope = scope
@@ -121,9 +120,7 @@ def test_versioned_only_uses_snapshot_index_and_exact_target_filter():
     ]
     embedding_scope = embedding.calls[0][1]["scope"]
     assert embedding_scope.tenant_id == "tenant-a"
-    assert embedding_scope.index_id == "manifest-fingerprint"
     assert store.hybrid_calls[0]["filter_expr"] == target.filter_expr
-    assert result["meta"]["retrieval_index_id"] == "manifest-fingerprint"
     assert result["meta"]["retrieval_target_count"] == 1
 
 
@@ -174,8 +171,8 @@ def test_index_not_found_is_an_explicit_failure_even_if_dense_search_would_succe
 def test_pre_resolved_snapshot_skips_catalog_resolution():
     utils = _utils()
     target = _target("catalog_v1")
-    snapshot = _snapshot(target, index_id="request-snapshot")
-    scope = Scope(_snapshot(index_id="must-not-load"))
+    snapshot = _snapshot(target)
+    scope = Scope(_snapshot())
     utils._document_retrieval_scope = scope
     utils._embedding_service = Embedding()
     utils._milvus_manager = RoutedStore(
@@ -190,12 +187,12 @@ def test_pre_resolved_snapshot_skips_catalog_resolution():
     )
 
     assert scope.calls == []
-    assert result["meta"]["retrieval_index_id"] == "request-snapshot"
+    assert result["meta"]["retrieval_target_count"] == 1
 
 
 def test_retrieval_requires_an_explicit_nonempty_tenant_before_catalog_access():
     utils = _utils()
-    scope = Scope(_snapshot(index_id="unused"))
+    scope = Scope(_snapshot())
     utils._document_retrieval_scope = scope
 
     with pytest.raises(TypeError, match="tenant_id"):
@@ -208,7 +205,7 @@ def test_retrieval_requires_an_explicit_nonempty_tenant_before_catalog_access():
 
 def test_catalog_snapshot_cannot_switch_the_requested_tenant():
     utils = _utils()
-    scope = Scope(_snapshot(index_id="foreign-index", tenant_id="tenant-b"))
+    scope = Scope(_snapshot(tenant_id="tenant-b"))
     embedding = Embedding()
     utils._document_retrieval_scope = scope
     utils._embedding_service = embedding
@@ -223,7 +220,7 @@ def test_catalog_snapshot_cannot_switch_the_requested_tenant():
 def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
     utils = _utils()
     embedding = Embedding()
-    utils._document_retrieval_scope = Scope(_snapshot(index_id="empty-index"))
+    utils._document_retrieval_scope = Scope(_snapshot())
     utils._embedding_service = embedding
 
     class ForbiddenMilvus:
@@ -236,7 +233,6 @@ def test_zero_target_snapshot_short_circuits_without_embedding_or_milvus():
 
     assert result["docs"] == []
     assert result["meta"]["retrieval_mode"] == "catalog_empty"
-    assert result["meta"]["retrieval_index_id"] == "empty-index"
     assert result["meta"]["retrieval_target_count"] == 0
     assert embedding.calls == []
 

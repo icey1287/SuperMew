@@ -165,9 +165,7 @@ class DocumentCatalogTests(unittest.TestCase):
             kb = db.get(KnowledgeBase, self.knowledge_base.id)
             kb.status = "inactive"
 
-        snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
-
-        self.assertEqual((), snapshot.documents)
+        self.assertFalse(self.catalog.published_versions(tenant_id="tenant-a"))
 
     def test_failed_version_retry_gets_new_identity_and_refreshes_source_object(self):
         failed = self.reserve("version-one")
@@ -553,7 +551,7 @@ class DocumentCatalogTests(unittest.TestCase):
         replacement = self.reserve("version-one")
         self.assertNotEqual(stale_cleanup_id, replacement.version.id)
         self.publish(replacement)
-        new_fingerprint = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
+        published = self.catalog.published_versions(tenant_id="tenant-a")
 
         self.catalog.schedule_cleanup_retry(
             **self.claim_cleanup(stale_cleanup_id),
@@ -565,8 +563,8 @@ class DocumentCatalogTests(unittest.TestCase):
 
         self.catalog.complete_cleanup_job(**self.claim_cleanup(stale_cleanup_id))
         self.assertEqual(
-            new_fingerprint,
-            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
+            published,
+            self.catalog.published_versions(tenant_id="tenant-a"),
         )
         current = self.catalog.list_documents(
             tenant_id="tenant-a",
@@ -645,37 +643,54 @@ class DocumentCatalogTests(unittest.TestCase):
             )
         self.assertEqual(2, len(queries))
 
-    def test_snapshot_reads_both_manifests_without_loading_per_chunk_objects(self):
-        for filename in ("first.pdf", "second.pdf"):
-            self.publish(self.reserve(filename, name=filename))
-        loaded = []
+    def test_retrieval_reads_only_published_versions_in_one_statement(self):
+        current = self.reserve("manual", name="first.pdf")
+        self.publish(current)
+        self.reserve("pending", name="first.pdf")
+        another = self.reserve("guide", name="second.pdf", collection="archive")
+        self.publish(another)
+        retired = self.reserve("old", name="third.pdf")
+        self.publish(retired)
+        self.catalog.retire(
+            tenant_id="tenant-a",
+            knowledge_base_id=self.knowledge_base.id,
+            canonical_name="third.pdf",
+        )
+        queries = []
 
-        @event.listens_for(self.Session, "loaded_as_persistent")
-        def on_load(session, instance):
-            loaded.append(type(instance))
+        @event.listens_for(self.engine, "before_cursor_execute")
+        def observe(connection, cursor, sql, params, context, many):
+            if sql.lstrip().upper().startswith("SELECT"):
+                queries.append(sql.lower())
 
-        snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
-        self.assertEqual(2, len(snapshot.documents))
-        self.assertNotIn(IndexManifest, loaded)
-        for document in snapshot.documents:
-            before = snapshot.index_id
-            with self.Session.begin() as db:
-                db.query(IndexManifest).filter_by(
-                    document_version_id=document.current_version.id,
-                    store_kind="parent",
-                ).one().content_hash = digest("changed")
-            snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
-            self.assertNotEqual(before, snapshot.index_id)
+        versions = self.catalog.published_versions(
+            tenant_id="tenant-a", knowledge_base_id=self.knowledge_base.id
+        )
+        self.assertCountEqual(
+            [("documents_v2", current.version.id), ("archive", another.version.id)],
+            versions,
+        )
+        self.assertEqual(1, len(queries))
+        self.catalog.check_readiness(tenant_id="tenant-a")
+        self.assertEqual(2, len(queries))
+        for query in queries:
+            self.assertNotIn("index_manifests", query)
+            self.assertNotIn("index_jobs", query)
+            self.assertNotIn("for share", query)
+        self.assertFalse(self.catalog.published_versions(tenant_id="tenant-b"))
+        self.assertFalse(
+            self.catalog.published_versions(
+                tenant_id="tenant-a", knowledge_base_id="other"
+            )
+        )
 
-    def test_current_index_fingerprint_is_stable_and_manifest_sensitive(self):
-        empty_a = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
-        empty_b = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
-        self.assertEqual(empty_a, empty_b)
-
+    def test_unpublished_and_failed_candidates_do_not_change_retrieval(self):
+        empty = self.catalog.published_versions(tenant_id="tenant-a")
+        self.assertFalse(empty)
         reservation = self.reserve("version-one")
         self.assertEqual(
-            empty_a,
-            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
+            empty,
+            self.catalog.published_versions(tenant_id="tenant-a"),
         )
         execution = self.claim(reservation)
         self.catalog.record_progress(
@@ -686,13 +701,13 @@ class DocumentCatalogTests(unittest.TestCase):
             progress=20,
         )
         self.assertEqual(
-            empty_a,
-            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
+            empty,
+            self.catalog.published_versions(tenant_id="tenant-a"),
         )
         self.publish(reservation, execution)
-        published_a = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
-        published_b = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
-        self.assertNotEqual(empty_a, published_a)
+        published_a = self.catalog.published_versions(tenant_id="tenant-a")
+        published_b = self.catalog.published_versions(tenant_id="tenant-a")
+        self.assertNotEqual(empty, published_a)
         self.assertEqual(published_a, published_b)
 
         failed_candidate = self.reserve("version-two")
@@ -706,7 +721,7 @@ class DocumentCatalogTests(unittest.TestCase):
         )
         self.assertEqual(
             published_a,
-            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
+            self.catalog.published_versions(tenant_id="tenant-a"),
         )
         self.catalog.fail(
             job_id=failed_candidate.job.id,
@@ -716,19 +731,14 @@ class DocumentCatalogTests(unittest.TestCase):
         )
         self.assertEqual(
             published_a,
-            self.catalog.current_index_fingerprint(tenant_id="tenant-a"),
+            self.catalog.published_versions(tenant_id="tenant-a"),
         )
         self.catalog.complete_cleanup_job(
             **self.claim_cleanup(failed_candidate.version.id)
         )
-        snapshot = self.catalog.load_retrieval_snapshot(tenant_id="tenant-a")
-        self.assertEqual(published_a, snapshot.index_id)
-        with self.Session() as db:
-            manifest = db.query(IndexManifest).filter_by(store_kind="vector").one()
-            manifest.content_hash = digest("mutated")
-            db.commit()
-        mutated = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
-        self.assertNotEqual(published_a, mutated)
+        self.assertEqual(
+            published_a, self.catalog.published_versions(tenant_id="tenant-a")
+        )
 
 
 if __name__ == "__main__":

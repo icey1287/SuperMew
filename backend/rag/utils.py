@@ -41,7 +41,6 @@ RETRIEVAL_TRACE_FIELDS = (
     "leaf_retrieve_level",
     "recall_count",
     "deduplicated_recall_count",
-    "retrieval_index_id",
     "retrieval_target_count",
     "retrieval_target_results",
     "post_merge_candidate_count",
@@ -385,7 +384,6 @@ def _recall_targets(
     embedding_scope = EmbeddingScope(
         namespace=_settings.embedding.cache_namespace,
         tenant_id=snapshot.tenant_id,
-        index_id=snapshot.index_id,
     )
 
     try:
@@ -462,7 +460,6 @@ def retrieve_documents(
         **rerank_meta,
         **merge_meta,
         **candidate_config,
-        "retrieval_index_id": snapshot.index_id,
         "retrieval_mode": "hybrid" if snapshot.targets else "catalog_empty",
         "retrieval_target_count": len(snapshot.targets),
         "retrieval_target_results": [

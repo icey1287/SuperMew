@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
 import unicodedata
@@ -255,24 +253,6 @@ class RetirementJobRecord:
     cleanup_jobs: tuple[CleanupJobRecord, ...]
     created_at: datetime
     updated_at: datetime
-
-
-@dataclass(frozen=True)
-class RetrievalCatalogSnapshot:
-    tenant_id: str
-    knowledge_base_id: str | None
-    documents: tuple[DocumentRecord, ...]
-    index_id: str
-
-
-def _payload_hash(payload: Mapping) -> str:
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _new_id(prefix: str) -> str:
@@ -2753,123 +2733,34 @@ class DocumentCatalog:
             db.close()
 
     @staticmethod
-    def _fingerprint_documents(
-        db: Session, records: tuple[DocumentRecord, ...]
-    ) -> list[dict]:
-        """只读取指纹需要的列，不为每个块创建 ORM 对象。保持文档和块的顺序。"""
-        current: dict[str, dict] = {}
-        for record in records:
-            version = record.current_version
-            if (
-                record.deleted_at is not None
-                or version is None
-                or version.status != DocumentVersionStatus.READY
-            ):
-                continue
-            current[version.id] = {
-                "document_id": record.id,
-                "canonical_name": record.canonical_name,
-                "version_id": version.id,
-                "content_sha256": version.content_sha256,
-                "index_version": version.index_version,
-                "vector_collection": version.vector_collection,
-                "chunk_count": version.chunk_count,
-                "parent_chunk_count": version.parent_chunk_count,
-                "manifest": [],
-            }
-        if not current:
-            return []
-
-        entries = (
-            select(
-                IndexManifest.document_version_id,
-                IndexManifest.store_kind,
-                IndexManifest.chunk_id,
-                IndexManifest.section_id,
-                IndexManifest.chunk_level,
-                IndexManifest.content_hash,
-            )
-            .where(IndexManifest.document_version_id.in_(list(current)))
-            .order_by(
-                IndexManifest.document_version_id,
-                IndexManifest.store_kind,
-                IndexManifest.chunk_id,
+    def _published_versions_query(tenant_id: str):
+        # 一条语句同时读取已发布指针和集合，避免分次读取跨过文档替换事务。
+        return (
+            select(DocumentVersion.vector_collection, DocumentVersion.id)
+            .select_from(Document)
+            .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
+            .join(DocumentVersion, DocumentVersion.id == Document.current_version_id)
+            .where(
+                KnowledgeBase.tenant_id == tenant_id,
+                KnowledgeBase.status == "active",
+                Document.tenant_id == tenant_id,
+                Document.deleted_at.is_(None),
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.status == DocumentVersionStatus.READY.value,
             )
         )
-        for version_id, kind, chunk, section, level, digest in db.execute(entries):
-            current[version_id]["manifest"].append(
-                {
-                    "store_kind": kind,
-                    "chunk_id": chunk,
-                    "section_id": section,
-                    "chunk_level": level,
-                    "content_hash": digest,
-                }
-            )
-        return list(current.values())
 
-    def load_retrieval_snapshot(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str | None = None,
-    ) -> RetrievalCatalogSnapshot:
-        db = self._session_factory()
-        try:
-            with db.begin():
-                knowledge_base_query = db.query(KnowledgeBase).filter(
-                    KnowledgeBase.tenant_id == tenant_id,
-                    KnowledgeBase.status == "active",
-                )
-                if knowledge_base_id is not None:
-                    knowledge_base_query = knowledge_base_query.filter(
-                        KnowledgeBase.id == knowledge_base_id
-                    )
-                active_knowledge_bases = (
-                    knowledge_base_query.order_by(KnowledgeBase.id.asc())
-                    .with_for_update(read=True)
-                    .all()
-                )
-                active_knowledge_base_ids = [row.id for row in active_knowledge_bases]
-                query = db.query(Document).filter(
-                    Document.tenant_id == tenant_id,
-                    Document.knowledge_base_id.in_(active_knowledge_base_ids),
-                )
-                if knowledge_base_id is not None:
-                    query = query.filter(
-                        Document.knowledge_base_id == knowledge_base_id
-                    )
-                # PostgreSQL FOR SHARE prevents a concurrent pointer swap until the
-                # exact manifests have been read. SQLite ignores the clause but its
-                # tests still exercise the same one-session Interface.
-                documents = (
-                    query.order_by(Document.id.asc()).with_for_update(read=True).all()
-                )
-                records = tuple(self._document_records(db, documents))
-                index_id = _payload_hash(
-                    {
-                        "schema_version": 1,
-                        "tenant_id": tenant_id,
-                        "knowledge_base_id": knowledge_base_id,
-                        "current_documents": self._fingerprint_documents(db, records),
-                    }
-                )
-                return RetrievalCatalogSnapshot(
-                    tenant_id=tenant_id,
-                    knowledge_base_id=knowledge_base_id,
-                    documents=records,
-                    index_id=index_id,
-                )
-        finally:
-            db.close()
+    def published_versions(
+        self, *, tenant_id: str, knowledge_base_id: str | None = None
+    ) -> list[tuple[str, str]]:
+        """返回指定租户当前可检索的 (集合名, 文档版本 ID)。"""
+        query = self._published_versions_query(tenant_id)
+        if knowledge_base_id is not None:
+            query = query.where(Document.knowledge_base_id == knowledge_base_id)
+        with self._session_factory() as db:
+            return [(collection, version) for collection, version in db.execute(query)]
 
-    def current_index_fingerprint(
-        self,
-        *,
-        tenant_id: str,
-        knowledge_base_id: str | None = None,
-    ) -> str:
-        return self.load_retrieval_snapshot(
-            tenant_id=tenant_id,
-            knowledge_base_id=knowledge_base_id,
-        ).index_id
+    def check_readiness(self, *, tenant_id: str) -> None:
+        """空知识库也可用，读取失败由健康检查报告。"""
+        with self._session_factory() as db:
+            db.execute(self._published_versions_query(tenant_id).limit(1)).first()
