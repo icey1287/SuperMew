@@ -280,6 +280,19 @@ def test_multiple_catalog_collections_are_routed_and_deduplicated():
     assert len(utils._embedding_service.calls) == 1
 
 
+def test_collection_scores_do_not_mutate_the_original_branch_or_reorder_shared_hits():
+    utils = _utils()
+    first = _doc("shared", "common", 0.02)
+    best = _doc("shared", "common", 0.03)
+    branches = [[first, _doc("last", "same text")], [_doc("other", "same text"), best]]
+    documents, total = utils.interleave_documents(branches)
+    assert total == 4
+    assert [d["chunk_id"] for d in documents] == ["shared", "other", "last"]
+    assert documents[0]["score"] == 0.03
+    documents[0]["score"] = 1.0
+    assert first["score"] == 0.02 and best["score"] == 0.03
+
+
 def test_missing_collection_never_turns_partial_recall_into_a_success():
     utils = _utils()
     primary, archive = _target("current"), _target("archive")

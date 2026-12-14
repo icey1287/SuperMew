@@ -3,7 +3,6 @@ from contextlib import aclosing
 from typing import Annotated, Literal, TypedDict, List, Optional
 import logging
 import operator
-from itertools import zip_longest
 import re
 import time
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -22,7 +21,7 @@ from backend.rag.utils import (
     RETRIEVAL_TOP_K,
     retrieve_documents,
     resolve_retrieval_snapshot,
-    dedupe_documents,
+    interleave_documents,
     retrieval_trace_fields,
 )
 from backend.rag.outcomes import outcome_for_status
@@ -976,10 +975,7 @@ def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
         for result in sub_results
         if result.get("retrieval_status") in ("answerable", "partial")
     ]
-    all_docs = [
-        dict(doc) for tier in zip_longest(*branches) for doc in tier if doc is not None
-    ]
-    deduped = dedupe_documents(all_docs)
+    deduped, merged_count = interleave_documents(branches)
     for idx, item in enumerate(deduped, 1):
         item["rrf_rank"] = idx
 
@@ -1082,7 +1078,7 @@ def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
         "complexity_reason": state.get("complexity_reason", ""),
         "sub_questions": state.get("sub_questions", []),
         "sub_agent_count": len(sub_results),
-        "synthesis_merged_count": len(all_docs),
+        "synthesis_merged_count": merged_count,
         "sub_traces": sub_traces,
         "retrieval_status": retrieval_status,
         "retrieval_outcome": outcome_for_status(retrieval_status).value,

@@ -3,7 +3,7 @@ from collections.abc import Callable
 from itertools import zip_longest
 import asyncio
 import time
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any
 
 from backend.documents.retrieval import (
     DocumentRetrievalScope,
@@ -166,36 +166,28 @@ def retrieval_trace_fields(meta: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _effective_score(doc: dict) -> Optional[float]:
-    """精排分优先，否则用召回分；用于合并聚合与合并后重排。"""
-    rerank_score = doc.get("rerank_score")
-    if rerank_score is not None:
-        return float(rerank_score)
-    score = doc.get("score")
-    if score is not None:
-        return float(score)
-    return None
+def _ranking_key(document: dict) -> tuple[bool, float]:
+    """精排成功的分支优先。同一来源只在相同的评分尺度内比较。"""
+    rerank = document.get("rerank_score")
+    if rerank is not None:
+        return True, float(rerank)
+    score = document.get("score")
+    return False, float(score) if score is not None else float("-inf")
 
 
-def _merge_rank_score_into(target: dict, source: dict) -> None:
-    incoming = _effective_score(source)
-    if incoming is None:
-        return
-    uses_rerank = (
-        source.get("rerank_score") is not None or target.get("rerank_score") is not None
-    )
-    if uses_rerank:
-        existing = target.get("rerank_score")
-        if existing is None:
-            target["rerank_score"] = incoming
-        else:
-            target["rerank_score"] = max(float(existing), incoming)
-        return
-    existing = target.get("score")
-    if existing is None:
-        target["score"] = incoming
-    else:
-        target["score"] = max(float(existing), incoming)
+def interleave_documents(groups: list[list[dict]]) -> tuple[list[dict], int]:
+    """交错取各组的第 1、2、… 条。重复块保留首个位置和最佳分支的整条记录。"""
+    winners: dict[str, dict] = {}
+    total = 0
+    for tier in zip_longest(*groups):
+        for doc in tier:
+            if doc is None:
+                continue
+            total += 1
+            key = doc["chunk_id"]
+            if key not in winners or _ranking_key(doc) > _ranking_key(winners[key]):
+                winners[key] = doc
+    return [dict(doc) for doc in winners.values()], total
 
 
 def _parent_matches_child_scope(parent: dict, child: dict) -> bool:
@@ -261,27 +253,26 @@ def _merge_to_parent_level(
     }
 
     merged_docs: List[dict] = []
-    parent_slot: Dict[str, int] = {}
+    emitted = set()
     merged_count = 0
     for doc in docs:
         parent_id = (doc.get("parent_chunk_id") or "").strip()
-        if not parent_id or parent_id not in parent_map:
+        if parent_id not in parent_map:
             merged_docs.append(doc)
             continue
-
-        if parent_id in parent_slot:
-            existing = merged_docs[parent_slot[parent_id]]
-            _merge_rank_score_into(existing, doc)
-            merged_count += 1
+        if parent_id in emitted:
             continue
 
-        parent_doc = dict(parent_map[parent_id])
-        _merge_rank_score_into(parent_doc, doc)
-        parent_doc["merged_from_children"] = True
-        parent_doc["merged_child_count"] = len(groups[parent_id])
-        parent_slot[parent_id] = len(merged_docs)
-        merged_docs.append(parent_doc)
-        merged_count += 1
+        children = groups[parent_id]
+        best = max(children, key=_ranking_key)
+        parent = dict(parent_map[parent_id])
+        if "score" in best:
+            parent["score"] = best["score"]
+        parent["merged_from_children"] = True
+        parent["merged_child_count"] = len(children)
+        merged_docs.append(parent)
+        emitted.add(parent_id)
+        merged_count += len(children)
 
     return merged_docs, merged_count
 
@@ -334,24 +325,6 @@ def _auto_merge_candidates(
         }
     )
     return merged_docs, meta
-
-
-def dedupe_documents(docs: List[dict]) -> List[dict]:
-    """按 chunk_id 去重；重复项保留更高 rank 分（rerank_score 优先）。"""
-    by_key: Dict[str, dict] = {}
-    order: List[str] = []
-    for item in docs:
-        chunk_id = (item.get("chunk_id") or "").strip()
-        key = (
-            chunk_id
-            or f"{item.get('filename')}|{item.get('page_number')}|{item.get('text')}"
-        )
-        if key not in by_key:
-            by_key[key] = item
-            order.append(key)
-            continue
-        _merge_rank_score_into(by_key[key], item)
-    return [by_key[key] for key in order]
 
 
 def _retrieve_target(
@@ -466,11 +439,7 @@ def retrieve_documents(
         raise ValueError("retrieval snapshot tenant does not match request tenant")
     candidate_k, candidate_config = resolve_candidate_k(top_k)
     groups = _recall_targets(query, snapshot, candidate_k, deadline, cancellation)
-    # 交错合并各集合的同一排名，避免关闭重排时某个集合独占结果。
-    retrieved = [
-        doc for rank in zip_longest(*groups) for doc in rank if doc is not None
-    ]
-    deduplicated = dedupe_documents(retrieved)
+    deduplicated, recall_count = interleave_documents(groups)
     candidates, merge_meta = _auto_merge_candidates(
         deduplicated,
         deadline=deadline,
@@ -499,7 +468,7 @@ def retrieve_documents(
         "candidate_k": candidate_k,
         "retrieval_top_k": top_k,
         "leaf_retrieve_level": LEAF_RETRIEVE_LEVEL,
-        "recall_count": len(retrieved),
+        "recall_count": recall_count,
         "deduplicated_recall_count": len(deduplicated),
         "retrieval_empty": len(final_docs) == 0,
     }

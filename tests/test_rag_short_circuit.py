@@ -1060,6 +1060,26 @@ class RagShortCircuitTests(unittest.TestCase):
                 self.assertEqual([slot], result["missing_slots"])
                 self.assertIn(slot, result["hitl_prompt"])
 
+    def test_synthesis_keeps_the_winning_branch_scores_together_on_partial_rerank_failure(
+        self,
+    ):
+        pipeline = load_pipeline(retrieve_documents=Mock())
+        first = {**_doc("same"), "score": 0.025, "rerank_score": 0.002}
+        fallback = {**_doc("same"), "score": 0.032}
+        higher = {**_doc("same"), "score": 0.021, "rerank_score": 0.004}
+        branches = [
+            {"question": f"part {i}", "docs": [doc], "retrieval_status": "answerable"}
+            for i, doc in enumerate([first, fallback, higher])
+        ]
+        result = pipeline.synthesis(
+            {"question": "compare", "sub_results": branches}, self.runtime
+        )
+        (merged,) = result["docs"]
+        self.assertEqual(0.004, merged["rerank_score"])
+        self.assertEqual(0.021, merged["score"])
+        self.assertEqual(0.002, first["rerank_score"])
+        self.assertNotIn("rerank_score", fallback)
+
     def test_synthesis_shares_context_across_branches_without_changing_source_ranks(
         self,
     ):
