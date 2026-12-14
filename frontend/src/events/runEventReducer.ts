@@ -143,13 +143,9 @@ function toolTimelineId(data: UnknownRecord, sequence: number): string {
 }
 
 function replaceTimelineItem(next: RunEventState, item: RunTimelineItem): void {
-  const existingIndex = next.timeline.findIndex((candidate) => candidate.id === item.id);
-  if (existingIndex < 0) {
-    next.timeline = [...next.timeline, item];
-    return;
-  }
-  const timeline = [...next.timeline];
-  timeline[existingIndex] = { ...timeline[existingIndex], ...item };
+  // 同一行只展示最新状态。续跑产生的新进度必须排在本次 run.started 之后。
+  const timeline = next.timeline.filter((entry) => entry.id !== item.id);
+  timeline.push(item);
   next.timeline = timeline;
 }
 
@@ -356,7 +352,7 @@ export function applyRunEvent(state: RunEventState, event: RuntimeRunEvent): Run
           id: `run:started:${event.sequence}`,
           kind: 'run',
           status: 'running',
-          title: '开始执行',
+          title: safeString(data.resume_checkpoint_id) ? '根据补充继续检索' : '开始执行',
         })
       );
       break;

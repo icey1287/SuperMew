@@ -196,6 +196,36 @@ describe('run event reducer', () => {
     expect(state.lastResumeAnswer).toBe('丹瑾');
   });
 
+  it('keeps the latest retrieval step after the Run phase that emitted it', () => {
+    const tool = { tool_name: 'search_knowledge_base', tool_call_id: 'search-1' };
+    const progress = (sequence: number, label: string) =>
+      event(sequence, 'tool.progress', { tool_name: tool.tool_name, step: { label } });
+    const paused = [
+      event(1, 'run.started'),
+      event(2, 'tool.started', tool),
+      progress(3, '需要补充型号'),
+      event(4, 'tool.completed', tool),
+      event(5, 'run.waiting_input'),
+      event(6, 'hitl.required', { prompt: '哪个型号？' }),
+    ].reduce(applyRunEvent, initialRunEventState('run_1', 'thread-1'));
+    expect(paused.timeline.map((item) => item.sequence)).toEqual([1, 3, 4]);
+
+    const resumed = [
+      event(7, 'hitl.resumed', { answer: 'P2' }),
+      event(8, 'run.started', { resume_checkpoint_id: 'checkpoint-1' }),
+      progress(9, '定向检索'),
+      progress(10, '证据足够'),
+      event(11, 'run.completed'),
+    ].reduce(applyRunEvent, paused);
+    expect(resumed.timeline.map((item) => item.sequence)).toEqual([1, 4, 8, 10, 11]);
+    expect(resumed.timeline[2].title).toBe('根据补充继续检索');
+    expect(resumed.toolProgress.map((item) => item.step.label)).toEqual([
+      '需要补充型号',
+      '定向检索',
+      '证据足够',
+    ]);
+  });
+
   it('adds active execution intervals across HITL without counting human wait time', () => {
     let state = initialRunEventState('run_1', 'thread-1');
     state = applyRunEvent(
