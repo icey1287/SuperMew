@@ -55,7 +55,7 @@ jobs:
       - name: Lint and reject known blocking calls in async functions
         run: uv run --no-sync ruff check .
 
-      - name: Type-check critical interfaces
+      - name: Type-check the entire backend
         run: uv run --no-sync mypy
 
       - name: Verify generated contracts

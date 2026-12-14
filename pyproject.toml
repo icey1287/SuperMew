@@ -80,36 +80,7 @@ extend-select = ["ASYNC210", "ASYNC220", "ASYNC221", "ASYNC230", "ASYNC251"]
 
 [tool.mypy]
 python_version = "3.12"
-files = [
-    "backend/agent/context.py",
-    "backend/agent/runtime.py",
-    "backend/api/routes/auth.py",
-    "backend/auth",
-    "backend/core/errors.py",
-    "backend/events/contracts.py",
-    "backend/events/generated",
-    "backend/guardrails",
-    "backend/infra/auth.py",
-    "backend/providers/core.py",
-    "backend/providers/runtime.py",
-    "backend/rate_limits",
-    "backend/runs/agent_executor.py",
-    "backend/runs/cancellation.py",
-    "backend/runs/repository.py",
-    "backend/runs/service.py",
-    "backend/runs/state.py",
-    "backend/schemas",
-    "backend/security/headers.py",
-    "backend/security/milvus_filters.py",
-    "backend/security/origins.py",
-    "backend/sql_assistant/contracts.py",
-    "backend/threads",
-    "backend/tools/contracts.py",
-    "backend/tools/control.py",
-    "backend/tools/generated",
-    "backend/web_research/citations.py",
-    "backend/web_research/contracts.py",
-]
+files = ["backend"]
 check_untyped_defs = true
 disallow_untyped_defs = true
 follow_imports = "skip"

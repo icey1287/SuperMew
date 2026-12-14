@@ -132,8 +132,8 @@ uv run --no-sync pip-audit \
 - 有效 Bearer 只解析为稳定 access subject，raw access/refresh token 不作为 quota identity；
   refresh/当前设备 logout 使用 host 粗限额 120/min，logout-all 使用 subject。除明确静态/健康/
   Docs/preflight skip 外，未知与未来动态 path 必须默认进入 general policy。
-- mypy 先覆盖 Run/Event、Guardrail、Schema、工具契约与安全策略等关键
-  Interface；新增或修改这些 Module 时不得用全局 ignore 绕过。
+- 本地和 CI 直接运行 `mypy` 都会检查整个 `backend/` 目录。新增模块自动纳入检查，
+  无需单独维护文件清单。不要用全局忽略规则绕过检查。
 - pytest 覆盖率以 `backend` 与 `scripts` 的 statement coverage 计算，初始下限为 80%；
   当前不采集 branch coverage；待建立可复现报告并补齐关键低覆盖 Adapter 后再设门禁。
 - 契约生成、Registry 和 SQLite 迁移测试不依赖真实模型、Redis、
