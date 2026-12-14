@@ -1,11 +1,16 @@
 """消息内的引文快照。只复用相同正文，保留各阶段独立的分数、顺序和来源。"""
 
+from collections.abc import Callable
+
 from sqlalchemy import JSON, TypeDecorator
+from sqlalchemy.engine import Dialect
 
 from backend.schemas.rag import TRACE_CHUNK_FIELDS
 
 
-def _map_texts(trace: dict, transform) -> dict:
+def _map_texts(
+    trace: dict, transform: Callable[[str], int] | Callable[[int], str]
+) -> dict:
     result = trace.copy()
     for field in TRACE_CHUNK_FIELDS:
         if isinstance(trace.get(field), list):
@@ -22,16 +27,16 @@ def _map_texts(trace: dict, transform) -> dict:
     return result
 
 
-class RagTraceJSON(TypeDecorator):
+class RagTraceJSON(TypeDecorator[dict]):
     """同一条消息内正文有重复时才提取文本表，无重复时直接存原始 JSON。"""
 
     impl = JSON
     cache_ok = True
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: dict | None, dialect: Dialect) -> dict | None:
         if not value:
             return value
-        positions = {}
+        positions: dict[str, int] = {}
         repeated = False
 
         def intern(text: str) -> int:
@@ -45,7 +50,7 @@ class RagTraceJSON(TypeDecorator):
             return value
         return {"texts_v1": list(positions), "trace": trace}
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: dict | None, dialect: Dialect) -> dict | None:
         if not value or "texts_v1" not in value:
             return value
         texts = value["texts_v1"]

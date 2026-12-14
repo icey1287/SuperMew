@@ -1,5 +1,6 @@
 """HITL 快照只在恢复所需的时间内独立保留检索正文。"""
 
+from collections.abc import Iterator
 from copy import deepcopy
 
 from sqlalchemy.orm import Session
@@ -53,7 +54,9 @@ def restore_resume_result(state: dict) -> dict:
     return result
 
 
-def _evidence_pairs(state: dict, trace: dict):
+def _evidence_pairs(
+    state: dict, trace: dict
+) -> Iterator[tuple[list[dict], list[dict]]]:
     """按检索阶段配对断点和最终消息中的引文，保持各自的排名。"""
     yield state["docs"], trace.get("retrieved_chunks", [])
     for field in TRACE_CHUNK_FIELDS:
