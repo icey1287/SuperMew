@@ -215,8 +215,8 @@ def _list_delete_job_views_sync() -> list[dict]:
     return [_delete_job_view(operation) for operation in operations]
 
 
-@router.get("/documents", response_model=DocumentListResponse)
-async def list_documents(_: User = Depends(require_admin)):
+@router.get("/documents")
+async def list_documents(_: User = Depends(require_admin)) -> DocumentListResponse:
     try:
         return DocumentListResponse(
             documents=await asyncio.to_thread(_list_documents_sync)
@@ -234,13 +234,12 @@ async def list_documents(_: User = Depends(require_admin)):
 
 @router.post(
     "/documents/upload/async",
-    response_model=DocumentUploadStartResponse,
     status_code=202,
 )
 async def upload_document_async(
     file: UploadFile = File(...),
     user: User = Depends(require_admin),
-):
+) -> DocumentUploadStartResponse:
     await asyncio.to_thread(ensure_upload_dir)
     try:
         stored = await store_upload(file)
@@ -274,34 +273,31 @@ async def upload_document_async(
     )
 
 
-@router.get(
-    "/documents/upload/jobs/{job_id}",
-    response_model=DocumentUploadJobResponse,
-)
-async def get_upload_job(job_id: str, _: User = Depends(require_admin)):
+@router.get("/documents/upload/jobs/{job_id}")
+async def get_upload_job(
+    job_id: str, _: User = Depends(require_admin)
+) -> DocumentUploadJobResponse:
     return DocumentUploadJobResponse(
         **await asyncio.to_thread(document_publication.get_job_view, job_id)
     )
 
 
-@router.get(
-    "/documents/upload/jobs",
-    response_model=list[DocumentUploadJobResponse],
-)
-async def list_upload_jobs(_: User = Depends(require_admin)):
+@router.get("/documents/upload/jobs")
+async def list_upload_jobs(
+    _: User = Depends(require_admin),
+) -> list[DocumentUploadJobResponse]:
     jobs = await asyncio.to_thread(document_publication.list_job_views)
     return [DocumentUploadJobResponse(**job) for job in jobs]
 
 
 @router.delete(
     "/documents/delete/async/{filename}",
-    response_model=DocumentDeleteStartResponse,
     status_code=202,
 )
 async def delete_document_async(
     filename: str,
     _: User = Depends(require_admin),
-):
+) -> DocumentDeleteStartResponse:
     outcome = await asyncio.to_thread(
         delete_document_transactionally,
         filename,
@@ -317,20 +313,18 @@ async def delete_document_async(
     )
 
 
-@router.get(
-    "/documents/delete/jobs/{job_id}",
-    response_model=DocumentDeleteJobResponse,
-)
-async def get_delete_job(job_id: str, _: User = Depends(require_admin)):
+@router.get("/documents/delete/jobs/{job_id}")
+async def get_delete_job(
+    job_id: str, _: User = Depends(require_admin)
+) -> DocumentDeleteJobResponse:
     return DocumentDeleteJobResponse(
         **await asyncio.to_thread(_delete_job_view_sync, job_id)
     )
 
 
-@router.get(
-    "/documents/delete/jobs",
-    response_model=list[DocumentDeleteJobResponse],
-)
-async def list_delete_jobs(_: User = Depends(require_admin)):
+@router.get("/documents/delete/jobs")
+async def list_delete_jobs(
+    _: User = Depends(require_admin),
+) -> list[DocumentDeleteJobResponse]:
     jobs = await asyncio.to_thread(_list_delete_job_views_sync)
     return [DocumentDeleteJobResponse(**job) for job in jobs]

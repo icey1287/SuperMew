@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -8,9 +9,10 @@ from backend.env import PROJECT_ROOT, load_env
 
 load_env()
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.api.router import router
 from backend.auth.access import resolve_access_token_subject
@@ -39,7 +41,7 @@ def create_app() -> FastAPI:
     rate_limiter = build_rate_limiter(settings)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         provider_started = False
         capability_runtime = None
         capability_applied = False
@@ -172,7 +174,9 @@ def create_app() -> FastAPI:
     )
 
     @app.middleware("http")
-    async def _request_id(request, call_next):
+    async def _request_id(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         request_id = request.headers.get("X-Request-ID") or uuid4().hex
         request.state.request_id = request_id
         response = await call_next(request)
@@ -180,7 +184,9 @@ def create_app() -> FastAPI:
         return response
 
     @app.middleware("http")
-    async def _no_cache(request, call_next):
+    async def _no_cache(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         response = await call_next(request)
         path = request.url.path or ""
         if path == "/auth" or path.startswith("/auth/"):

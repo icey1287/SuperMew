@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+
 from fastapi import APIRouter, Depends, Header, Query, status
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -13,6 +15,7 @@ from backend.core.settings import get_settings
 from backend.capabilities.control_service import capability_control_service
 from backend.runs.agent_executor import run_agent_executor
 from backend.runs.cancellation import cancellation_registry
+from backend.runs.repository import RunReservation
 from backend.runs.resume import resume_coordinator
 from backend.runs.service import service
 from backend.runs.state import RunStatus
@@ -30,7 +33,9 @@ from backend.threads.contracts import ThreadId
 router = APIRouter(prefix="/v1", tags=["runs"])
 
 
-async def _reserve_run(*, user: User, thread_id: ThreadId, request: RunCreateRequest):
+async def _reserve_run(
+    *, user: User, thread_id: ThreadId, request: RunCreateRequest
+) -> RunReservation:
     tool_registry = capability_control_service.tools
     approved_tools = frozenset(request.approved_tools)
     if approved_tools and user.role != "admin":
@@ -106,13 +111,12 @@ def _stream_response(
     reservation_headers: dict[str, str] | None = None,
     initial_events: tuple[RunEventV1, ...] = (),
 ) -> StreamingResponse:
-    async def generate():
+    async def generate() -> AsyncIterator[str]:
         cursor = after
-        for event in initial_events:
-            if event.sequence <= cursor:
-                continue
-            yield format_sse_event(event)
-            cursor = event.sequence
+        for initial in initial_events:
+            if initial.sequence > cursor:
+                yield format_sse_event(initial)
+                cursor = initial.sequence
         async for event in event_bus.subscribe(
             username=username,
             run_id=run_id,
@@ -140,14 +144,13 @@ def _stream_response(
 
 @router.post(
     "/threads/{thread_id}/runs",
-    response_model=RunCreateResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_run(
     thread_id: ThreadId,
     request: RunCreateRequest,
     current_user: User = Depends(get_current_user),
-):
+) -> RunCreateResponse:
     reservation = await _reserve_run(
         user=current_user,
         thread_id=thread_id,
@@ -160,8 +163,10 @@ async def create_run(
     )
 
 
-@router.get("/runs/{run_id}", response_model=RunResponse)
-async def get_run(run_id: str, current_user: User = Depends(get_current_user)):
+@router.get("/runs/{run_id}")
+async def get_run(
+    run_id: str, current_user: User = Depends(get_current_user)
+) -> RunResponse:
     run = await run_in_threadpool(
         service.get_run,
         username=current_user.username,
@@ -170,8 +175,10 @@ async def get_run(run_id: str, current_user: User = Depends(get_current_user)):
     return RunResponse(**run.__dict__)
 
 
-@router.post("/runs/{run_id}/cancel", response_model=RunResponse)
-async def cancel_run(run_id: str, current_user: User = Depends(get_current_user)):
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(
+    run_id: str, current_user: User = Depends(get_current_user)
+) -> RunResponse:
     requested = await run_in_threadpool(
         service.request_cancel,
         username=current_user.username,
@@ -192,14 +199,13 @@ async def cancel_run(run_id: str, current_user: User = Depends(get_current_user)
 
 @router.post(
     "/runs/{run_id}/resume",
-    response_model=RunResumeResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def resume_run(
     run_id: str,
     request: RunResumeRequest,
     current_user: User = Depends(get_current_user),
-):
+) -> RunResumeResponse:
     acceptance = await run_in_threadpool(
         resume_coordinator.accept,
         username=current_user.username,
@@ -222,13 +228,13 @@ async def resume_run(
     )
 
 
-@router.get("/runs/{run_id}/events", response_model=RunEventsResponse)
+@router.get("/runs/{run_id}/events")
 async def get_run_events(
     run_id: str,
     after: int = Query(default=0, ge=0),
     limit: int = Query(default=500, ge=1, le=1000),
     current_user: User = Depends(get_current_user),
-):
+) -> RunEventsResponse:
     events = await run_in_threadpool(
         journal.read_after,
         username=current_user.username,
@@ -248,7 +254,7 @@ async def stream_run_events(
     after: int = Query(default=0, ge=0),
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     current_user: User = Depends(get_current_user),
-):
+) -> StreamingResponse:
     return _stream_response(
         username=current_user.username,
         run_id=run_id,
@@ -262,7 +268,7 @@ async def create_run_stream(
     request: RunCreateRequest,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     current_user: User = Depends(get_current_user),
-):
+) -> StreamingResponse:
     reservation = await _reserve_run(
         user=current_user,
         thread_id=thread_id,
