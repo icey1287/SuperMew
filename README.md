@@ -103,6 +103,8 @@ uv run --locked python -m backend.tools.registry_cli validate
 2. **召回与合并。** 先确定当前可见的文档版本。Milvus 同时用 BGE-M3 的 1,024 维向量和原生 BM25 进行检索，RRF 按排名融合两路结果。多个叶子指向同一父段落时，按阈值逐级合并。Redis 批量读取父块，缺失的部分统一从 PostgreSQL 回填。
 3. **判断与回答。** 可选 [Rerank](backend/rag/reranking.py) 给合并后的候选重新排序。重排服务异常时保留召回次序，跳过精排阈值。首轮问题明确且证据充分时，System One 可以提前完成判断。其余情况由 Grader 判断证据。单问题检索最多做一次 Step-back 或 HyDE 改写，并行分支把部分证据交给合并节点。组装上下文时，放不下的长段落会被跳过，其他段落保留桌面端的引用编号。
 
+**三个序号各自表示什么？** `rrf_rank` 是本次查询在单个 Milvus 集合里的名次，合并后的父块沿用得分最高的叶子的名次。`candidate_rank` 是该分支合并后、送去重排前的位置。回答里的 `[n]` 则始终指向最后引用列表的第 n 个段落。多分支轮流贡献候选，同一块只占第一次出现的位置，保留获选分支的整条分数记录。见[候选合并](backend/rag/utils.py)和[引用编号](backend/rag/evidence.py)。
+
 有些状态需要独立保存。用于检索的新版本可以替换旧索引，但旧消息需要保留当时的原文。投递失败的事件需要重试，已经完成的对话无需再写一份完整回答。为什么索引、校验清单、清理和退役分开管理，以及怎样减少重复存储，见[数据库表与实测数据](docs/adr/0027-storage-and-replay.md)。
 
 [![SuperMew 系统架构](docs/architecture/assets/supermew-system-architecture.png)](docs/architecture/supermew-system-architecture.html)

@@ -84,7 +84,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   const chunk: RetrievedChunk = {
     filename: 'arkr',
     page_number: 1,
-    rrf_rank: 1,
+    rrf_rank: 7,
+    candidate_rank: 2,
     rerank_score: 0,
     text: `明日方舟中文干员详情（优化版） Page 1。${'这是一段用于检查检索结果换行的中文正文。'.repeat(8)} ${'long_document_identifier_'.repeat(20)}`,
     chunk_id: 'chunk-e2e-1',
@@ -266,6 +267,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
   await page.locator('sup.cite-ref[data-chunk-index="6"]').click();
   const focused = page.locator('.references-list .source-item.highlight-chunk');
   await expect(focused.last()).toContainText('第6份文件的原段落');
+  await expect(focused.last().locator('.ref-index')).toHaveText('6');
+  await expect(focused.last()).toContainText('RRF #7');
   await expect(focused.last()).toContainText('章节 续航与充电');
   expect(await focused.last().locator('.source-excerpt').innerText()).toContain(
     '原段落\n\n型号\t功率\nMini\t45 W'
@@ -294,7 +297,8 @@ test('projects a durable Run event stream into the chat UI', async ({ page }) =>
     const traceCards = page.locator('.reasoning-content > .sources .source-item');
     await expect(traceCards).toHaveCount(2);
     for (const card of await traceCards.all()) {
-      await expect(card).toContainText('RRF名次：#1');
+      await expect(card).toContainText('RRF名次：#7');
+      await expect(card).toContainText('合并后 #2');
       await expect(card).toContainText('Rerank分数：0.0000');
       const layout = await card.evaluate((element) => {
         const title = element.querySelector('.source-title-line')!.getBoundingClientRect();

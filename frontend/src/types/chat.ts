@@ -6,7 +6,9 @@ export interface RetrievedChunk {
   filename: string;
   file_type?: string;
   page_number?: number;
+  score?: number;
   rrf_rank?: number;
+  candidate_rank?: number;
   rerank_score?: number | null;
   text?: string;
   chunk_id: string;

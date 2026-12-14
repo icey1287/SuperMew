@@ -1089,7 +1089,12 @@ class RagShortCircuitTests(unittest.TestCase):
         branches = []
         for topic in ("A", "B", "C"):
             docs = [
-                {**_doc(topic * 100, f"{topic}{i}"), "rrf_rank": i} for i in (1, 2, 3)
+                {
+                    **_doc(topic * 100, f"{topic}{i}"),
+                    "rrf_rank": i,
+                    "candidate_rank": 4 - i,
+                }
+                for i in (1, 2, 3)
             ]
             branches.append(
                 {
@@ -1105,8 +1110,17 @@ class RagShortCircuitTests(unittest.TestCase):
         )
         pack = pack_evidence(result["docs"], maximum_characters=410)
         self.assertEqual(["A1", "B1", "C1"], [d["chunk_id"] for d in pack.documents])
-        self.assertEqual(list(range(1, 10)), [d["rrf_rank"] for d in result["docs"]])
+        self.assertEqual(
+            [1, 1, 1, 2, 2, 2, 3, 3, 3], [d["rrf_rank"] for d in result["docs"]]
+        )
+        self.assertEqual(
+            [3, 3, 3, 2, 2, 2, 1, 1, 1], [d["candidate_rank"] for d in result["docs"]]
+        )
+        self.assertIn("[3]", pack.text)
         for trace in result["rag_trace"]["sub_traces"]:
+            self.assertEqual(
+                [3, 2, 1], [d["candidate_rank"] for d in trace["retrieved_chunks"]]
+            )
             self.assertEqual(
                 [1, 2, 3], [d["rrf_rank"] for d in trace["retrieved_chunks"]]
             )

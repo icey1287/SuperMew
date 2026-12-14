@@ -271,6 +271,8 @@ def test_multiple_catalog_collections_are_routed_and_deduplicated():
         "archive-1",
         "shared",
     ]
+    assert [item["rrf_rank"] for item in result["docs"]] == [1, 1, 2]
+    assert [item["candidate_rank"] for item in result["docs"]] == [1, 2, 3]
     assert result["meta"]["recall_count"] == 4
     assert result["meta"]["deduplicated_recall_count"] == 3
     assert result["meta"]["retrieval_target_results"] == [

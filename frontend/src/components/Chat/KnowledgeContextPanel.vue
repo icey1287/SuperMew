@@ -167,9 +167,8 @@ const formatMilliseconds = (milliseconds: number) => {
 };
 
 const sourceLocation = (source: RetrievedChunk, index: number) => {
-  return [chunkLocation(source), 'RRF #' + (source.rrf_rank || index + 1)]
-    .filter(Boolean)
-    .join(' · ');
+  const rank = source.rrf_rank ? 'RRF #' + source.rrf_rank : '引用 #' + (index + 1);
+  return [chunkLocation(source), rank].filter(Boolean).join(' · ');
 };
 
 const formatScore = (score?: number | null) => {

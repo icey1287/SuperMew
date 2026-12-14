@@ -969,15 +969,13 @@ def synthesis(state: RAGState, runtime: Runtime[RunRequestContext]) -> RAGState:
         for result in sub_results
         if isinstance(result.get("provider_error"), dict)
     ]
-    # 先取各分支的第一名，再取第二名。只改合并后的排名，保留子问题的检索原貌。
+    # 最终引用号由列表位置决定，保留各分支在召回、合并阶段的原始名次。
     branches = [
         result.get("docs") or []
         for result in sub_results
         if result.get("retrieval_status") in ("answerable", "partial")
     ]
     deduped, merged_count = interleave_documents(branches)
-    for idx, item in enumerate(deduped, 1):
-        item["rrf_rank"] = idx
 
     if provider_failures and len(provider_failures) == len(sub_results):
         raise ProviderError.from_snapshot(provider_failures[0])

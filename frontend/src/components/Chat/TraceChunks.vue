@@ -10,7 +10,13 @@
           >
         </div>
         <div class="source-meta-line">
-          <span class="source-page">RRF名次：#{{ chunk.rrf_rank || sIndex + 1 }}</span>
+          <span v-if="chunk.rrf_rank" class="source-page">RRF名次：#{{ chunk.rrf_rank }}</span>
+          <span
+            v-if="chunk.candidate_rank && chunk.candidate_rank !== chunk.rrf_rank"
+            class="source-page"
+          >
+            合并后 #{{ chunk.candidate_rank }}
+          </span>
           <span
             v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined"
             class="source-page"

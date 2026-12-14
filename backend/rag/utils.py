@@ -266,8 +266,10 @@ def _merge_to_parent_level(
         children = groups[parent_id]
         best = max(children, key=_ranking_key)
         parent = dict(parent_map[parent_id])
-        if "score" in best:
-            parent["score"] = best["score"]
+        # 父块没有独立参与召回，沿用最强叶子的原始分数和集合内名次。
+        for field in ("score", "rrf_rank"):
+            if field in best:
+                parent[field] = best[field]
         parent["merged_from_children"] = True
         parent["merged_child_count"] = len(children)
         merged_docs.append(parent)
@@ -346,7 +348,10 @@ def _retrieve_target(
             filter_expr=target.filter_expr,
             timeout=_remaining_timeout(vector_deadline, VECTOR_TIMEOUT_SECONDS),
         )
-        return _validate_retrieved_documents(documents)
+        return [
+            {**doc, "rrf_rank": position}
+            for position, doc in enumerate(_validate_retrieved_documents(documents), 1)
+        ]
 
     return _provider_executor.call(
         _call,

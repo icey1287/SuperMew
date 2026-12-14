@@ -34,7 +34,7 @@
               }}</span>
             </div>
             <div class="source-meta-line">
-              <span>RRF #{{ chunk.rrf_rank || cIdx + 1 }}</span>
+              <span v-if="chunk.rrf_rank">RRF #{{ chunk.rrf_rank }}</span>
               <span v-if="chunk.rerank_score !== null && chunk.rerank_score !== undefined">
                 Rerank {{ Number(chunk.rerank_score).toFixed(4) }}
               </span>

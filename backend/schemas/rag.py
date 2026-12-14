@@ -21,7 +21,8 @@ class RetrievedChunk(StrictSchema):
     page_number: Optional[str | int] = None
     text: Optional[str] = None
     score: Optional[float] = None
-    rrf_rank: Optional[int] = None
+    rrf_rank: Optional[int] = Field(default=None, ge=1)
+    candidate_rank: Optional[int] = Field(default=None, ge=1)
     rerank_score: Optional[float] = None
     chunk_id: str = Field(min_length=1)
     parent_chunk_id: Optional[str] = None

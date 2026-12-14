@@ -54,7 +54,7 @@ def rerank_documents(
 
     settings = runtime.settings.rerank
     enabled = settings.enabled
-    ranked = [{**doc, "rrf_rank": i} for i, doc in enumerate(docs, 1)]
+    ranked = [{**doc, "candidate_rank": i} for i, doc in enumerate(docs, 1)]
     selected = ranked[:top_k]
     meta: dict[str, Any] = {
         "candidate_count": len(ranked),

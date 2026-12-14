@@ -66,7 +66,7 @@ def test_stage_bounds_candidates_and_characters_then_applies_threshold(make_runt
         "question",
         [
             {"chunk_id": "c1", "text": "abcdef", "score": 0.99},
-            {"chunk_id": "c2", "text": "12345", "score": 0.01},
+            {"chunk_id": "c2", "text": "12345", "score": 0.01, "rrf_rank": 7},
             {"chunk_id": "c3", "text": "tail", "score": 0.5},
             {"chunk_id": "c4", "text": "outside", "score": 0.8},
         ],
@@ -79,7 +79,8 @@ def test_stage_bounds_candidates_and_characters_then_applies_threshold(make_runt
     assert calls[0]["documents"] == ["abcd", "123"]
     assert calls[0]["top_n"] == 2
     assert [item["chunk_id"] for item in documents] == ["c2"]
-    assert documents[0]["rrf_rank"] == 2
+    assert documents[0]["rrf_rank"] == 7
+    assert documents[0]["candidate_rank"] == 2
     assert documents[0]["rerank_score"] == 0.8
     assert documents[0]["text"] == "12345"
     assert meta["rerank_applied"] is True
@@ -106,7 +107,8 @@ def test_provider_failure_preserves_recall_order_and_skips_threshold(make_runtim
     documents, meta = rerank_documents("question", source, 2, runtime=runtime)
 
     assert [item["chunk_id"] for item in documents] == ["first", "second"]
-    assert [item["rrf_rank"] for item in documents] == [1, 2]
+    assert [item["candidate_rank"] for item in documents] == [1, 2]
+    assert all("rrf_rank" not in doc for doc in documents)
     assert meta["rerank_applied"] is False
     assert meta["rerank_fallback_applied"] is True
     assert meta["rerank_threshold_applied"] is False
