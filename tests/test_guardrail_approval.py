@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain.agents.middleware import ToolCallRequest
@@ -136,15 +136,17 @@ def test_factory_rejects_a_cross_run_approval_grant() -> None:
         ("run_id", "other-run"),
     ],
 )
-def test_execution_revalidates_every_approval_identity_field(
+async def test_execution_revalidates_every_approval_identity_field(
     field_name: str,
     value: str,
 ) -> None:
     request_context, runtime = _runtime(approval_grant=_grant())
-    handler = Mock(return_value=ToolMessage(content="unexpected", tool_call_id="call"))
+    handler = AsyncMock(
+        return_value=ToolMessage(content="unexpected", tool_call_id="call")
+    )
     setattr(runtime.context, field_name, value)
     try:
-        denied = ToolPolicyMiddleware().wrap_tool_call(
+        denied = await ToolPolicyMiddleware().awrap_tool_call(
             _request(runtime.context),
             handler,
         )
@@ -156,12 +158,16 @@ def test_execution_revalidates_every_approval_identity_field(
     assert "TOOL_APPROVAL_REQUIRED" in denied.content
 
 
-def test_execution_seam_rechecks_grant_and_requires_approval_before_handler() -> None:
+async def test_execution_seam_rechecks_grant_and_requires_approval_before_handler() -> (
+    None
+):
     request_context, runtime = _runtime(approval_grant=_grant())
-    handler = Mock(return_value=ToolMessage(content="unexpected", tool_call_id="call"))
+    handler = AsyncMock(
+        return_value=ToolMessage(content="unexpected", tool_call_id="call")
+    )
     runtime.context.approval_grant = None
     try:
-        denied = ToolPolicyMiddleware().wrap_tool_call(
+        denied = await ToolPolicyMiddleware().awrap_tool_call(
             _request(runtime.context),
             handler,
         )
@@ -178,12 +184,14 @@ def test_execution_seam_rechecks_grant_and_requires_approval_before_handler() ->
     assert "private-title" not in str(runtime.context.trace_events)
 
 
-def test_execution_seam_denial_has_zero_side_effects() -> None:
+async def test_execution_seam_denial_has_zero_side_effects() -> None:
     request_context, runtime = _runtime(approval_grant=_grant())
-    handler = Mock(return_value=ToolMessage(content="unexpected", tool_call_id="call"))
+    handler = AsyncMock(
+        return_value=ToolMessage(content="unexpected", tool_call_id="call")
+    )
     runtime.context.channel = "unknown-channel"
     try:
-        denied = ToolPolicyMiddleware().wrap_tool_call(
+        denied = await ToolPolicyMiddleware().awrap_tool_call(
             _request(runtime.context),
             handler,
         )
@@ -196,13 +204,15 @@ def test_execution_seam_denial_has_zero_side_effects() -> None:
     assert "CHANNEL_UNKNOWN" not in denied.content
 
 
-def test_registry_denial_audit_marks_guardrail_context_incomplete() -> None:
+async def test_registry_denial_audit_marks_guardrail_context_incomplete() -> None:
     request_context, runtime = _runtime(approval_grant=_grant())
-    handler = Mock(return_value=ToolMessage(content="unexpected", tool_call_id="call"))
+    handler = AsyncMock(
+        return_value=ToolMessage(content="unexpected", tool_call_id="call")
+    )
     request = _request(runtime.context)
     request.tool_call["name"] = "forged_tool"
     try:
-        denied = ToolPolicyMiddleware().wrap_tool_call(request, handler)
+        denied = await ToolPolicyMiddleware().awrap_tool_call(request, handler)
     finally:
         request_context.close()
 
@@ -213,12 +223,12 @@ def test_registry_denial_audit_marks_guardrail_context_incomplete() -> None:
     assert audit["safe_metadata"]["context_complete"] is False
 
 
-def test_valid_run_grant_allows_handler_execution() -> None:
+async def test_valid_run_grant_allows_handler_execution() -> None:
     request_context, runtime = _runtime(approval_grant=_grant())
     response = ToolMessage(content="ok", tool_call_id="call-report")
-    handler = Mock(return_value=response)
+    handler = AsyncMock(return_value=response)
     try:
-        returned = ToolPolicyMiddleware().wrap_tool_call(
+        returned = await ToolPolicyMiddleware().awrap_tool_call(
             _request(runtime.context),
             handler,
         )
@@ -226,7 +236,7 @@ def test_valid_run_grant_allows_handler_execution() -> None:
         request_context.close()
 
     assert returned is response
-    handler.assert_called_once()
+    handler.assert_awaited_once()
     assert not any(
         event.get("stage") == "tool.denied" for event in runtime.context.trace_events
     )

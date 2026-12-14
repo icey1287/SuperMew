@@ -516,7 +516,7 @@ def trim_messages_to_budget(
 
 
 class RequestContextMiddleware(AgentMiddleware):
-    def before_agent(self, state, runtime):
+    async def abefore_agent(self, state, runtime):
         context = _runtime_context(runtime)
         if context.user_id != context.request_context.user_id:
             raise RuntimeError("Agent user_id does not match request context")
@@ -525,9 +525,6 @@ class RequestContextMiddleware(AgentMiddleware):
         context.check_deadline()
         context.record_trace("agent.started")
         return None
-
-    async def abefore_agent(self, state, runtime):
-        return self.before_agent(state, runtime)
 
     @staticmethod
     def _first_search(request: ModelRequest) -> AIMessage | None:
@@ -556,9 +553,6 @@ class RequestContextMiddleware(AgentMiddleware):
                 }
             ],
         )
-
-    def wrap_model_call(self, request, handler):
-        return self._first_search(request) or handler(request)
 
     async def awrap_model_call(self, request, handler):
         return self._first_search(request) or await handler(request)
@@ -616,38 +610,6 @@ class RuntimeTracingMiddleware(AgentMiddleware):
             attempts=max(attempts, getattr(exc, "attempts", 1)),
         )
 
-    def wrap_model_call(self, request, handler):
-        context = _runtime_context(request.runtime)
-        context.check_deadline()
-        started = time.monotonic()
-        attempts = 0
-
-        def _invoke():
-            nonlocal attempts
-            attempts += 1
-            return handler(request)
-
-        try:
-            response = self.executor.call(
-                _invoke,
-                context=self._model_context(request, context),
-                policy=self.model_policy,
-            )
-        except Exception as exc:
-            self._record_model_failure(
-                context,
-                exc,
-                started=started,
-                attempts=attempts,
-            )
-            raise
-        context.record_trace(
-            "model.completed",
-            duration_ms=int((time.monotonic() - started) * 1000),
-            attempts=attempts,
-        )
-        return response
-
     async def awrap_model_call(self, request, handler):
         context = _runtime_context(request.runtime)
         context.check_deadline()
@@ -677,74 +639,6 @@ class RuntimeTracingMiddleware(AgentMiddleware):
             "model.completed",
             duration_ms=int((time.monotonic() - started) * 1000),
             attempts=attempts,
-        )
-        return response
-
-    def wrap_tool_call(self, request, handler):
-        context = _runtime_context(request.runtime)
-        context.check_deadline()
-        started = time.monotonic()
-        tool_name = str(request.tool_call.get("name") or "unknown")
-        tool_call_id = str(request.tool_call.get("id") or "")
-        tool_audit_key = _tool_audit_key(dict(request.tool_call))
-        context.record_trace(
-            "tool.started",
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            tool_audit_key=tool_audit_key,
-        )
-        try:
-            response = handler(request)
-        except Exception as exc:
-            public = public_error_from_exception(exc)
-            context.record_trace(
-                "tool.failed",
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                tool_audit_key=tool_audit_key,
-                duration_ms=int((time.monotonic() - started) * 1000),
-                error_code=str(public.code),
-                retryable=public.retryable,
-                fallback_applied=False,
-                **_guardrail_trace_fields(context.guardrail_result(tool_audit_key)),
-            )
-            raise
-        guardrail_fields = _guardrail_trace_fields(
-            context.guardrail_result(tool_audit_key)
-        )
-        typed_result = _typed_tool_result(response)
-        if typed_result is not None and not typed_result.success:
-            if typed_result.error_code in {
-                "TOOL_POLICY_DENIED",
-                "TOOL_GUARDRAIL_DENIED",
-                "TOOL_APPROVAL_REQUIRED",
-            }:
-                return response
-            context.record_trace(
-                "tool.failed",
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                tool_audit_key=tool_audit_key,
-                duration_ms=typed_result.duration_ms,
-                error_code=typed_result.error_code,
-                retryable=typed_result.retryable,
-                fallback_applied=False,
-                result_size=_typed_result_size(typed_result),
-                artifacts=_typed_artifact_descriptors(typed_result),
-                audit_metadata=_typed_audit_metadata(typed_result),
-                **guardrail_fields,
-            )
-            return response
-        context.record_trace(
-            "tool.completed",
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            tool_audit_key=tool_audit_key,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            result_size=_typed_result_size(typed_result),
-            artifacts=_typed_artifact_descriptors(typed_result),
-            audit_metadata=_typed_audit_metadata(typed_result),
-            **guardrail_fields,
         )
         return response
 
@@ -908,9 +802,6 @@ class DynamicContextMiddleware(AgentMiddleware):
             )
         return request.override(messages=[dynamic_message, *request.messages])
 
-    def wrap_model_call(self, request, handler):
-        return handler(self._override(request))
-
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
 
@@ -977,9 +868,6 @@ class ContextBudgetMiddleware(AgentMiddleware):
             )
         return request.override(messages=packed.messages)
 
-    def wrap_model_call(self, request, handler):
-        return handler(self._override(request))
-
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
 
@@ -1041,9 +929,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
             tool for tool in request.tools if context.is_tool_allowed(_tool_name(tool))
         ]
         return request.override(tools=tools)
-
-    def wrap_model_call(self, request, handler):
-        return handler(self._override(request))
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
@@ -1182,10 +1067,6 @@ class ToolPolicyMiddleware(AgentMiddleware):
             status="error",
         )
 
-    def wrap_tool_call(self, request, handler):
-        denied = self._deny(request)
-        return denied if denied is not None else handler(request)
-
     async def awrap_tool_call(self, request, handler):
         denied = self._deny(request)
         return denied if denied is not None else await handler(request)
@@ -1243,18 +1124,13 @@ class LoopDetectionMiddleware(AgentMiddleware):
             status="error",
         )
 
-    def wrap_tool_call(self, request, handler):
-        blocked = self._check(request)
-        return blocked if blocked is not None else handler(request)
-
     async def awrap_tool_call(self, request, handler):
         blocked = self._check(request)
         return blocked if blocked is not None else await handler(request)
 
 
 class TerminalResponseMiddleware(AgentMiddleware):
-    @staticmethod
-    def _finish(state, runtime):
+    async def aafter_agent(self, state, runtime):
         context = _runtime_context(runtime)
         messages = state.get("messages")
         if not messages or not isinstance(messages[-1], AIMessage):
@@ -1286,12 +1162,6 @@ class TerminalResponseMiddleware(AgentMiddleware):
             if rendered != content:
                 return {"messages": [AIMessage(content=rendered)]}
         return None
-
-    def after_agent(self, state, runtime):
-        return self._finish(state, runtime)
-
-    async def aafter_agent(self, state, runtime):
-        return self._finish(state, runtime)
 
 
 class RunModelCallLimitMiddleware(ModelCallLimitMiddleware):
