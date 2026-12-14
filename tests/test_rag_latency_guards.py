@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.core.settings import EmbeddingSettings, RagSettings, RerankSettings
-from backend.providers.runtime import provider_runtime
+from backend.providers.runtime import ProviderRuntime, provider_runtime
+from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.rag import pipeline
 from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
@@ -40,33 +41,6 @@ class FakeMilvusStore:
                 "score": 0.9,
             }
         ]
-
-
-class FakeRerankStage:
-    def __init__(self, *, enabled: bool):
-        self.enabled = enabled
-
-    def run(self, query, docs, top_k, **kwargs):
-        del query, kwargs
-        selected = [
-            {**doc, "rrf_rank": index} for index, doc in enumerate(docs[:top_k], 1)
-        ]
-        return selected, {
-            "rerank_enabled": self.enabled,
-            "rerank_applied": False,
-            "rerank_model": "fake-reranker" if self.enabled else None,
-            "rerank_error_code": None,
-            "rerank_retryable": None,
-            "rerank_attempts": 0,
-            "rerank_fallback_applied": False,
-            "rerank_timeout_seconds": 5.0 if self.enabled else 0.0,
-            "rerank_min_score": 0.0,
-            "rerank_threshold_applied": False,
-            "rerank_skip_reason": None if self.enabled else "disabled",
-            "candidate_count": len(docs),
-            "post_rerank_count": len(selected),
-            "post_threshold_count": len(selected),
-        }
 
 
 def load_utils(env):
@@ -111,7 +85,10 @@ def load_utils(env):
     ):
         spec.loader.exec_module(module)
 
-    module._rerank_stage = FakeRerankStage(enabled=settings.rerank.enabled)
+    settings.embedding.warmup_on_start = False
+    module.provider_runtime = ProviderRuntime(
+        settings=settings, bridge=ProviderLoopBridge()
+    )
 
     return module, embedding_service
 

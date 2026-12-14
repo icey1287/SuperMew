@@ -1,7 +1,16 @@
 import unittest
 from unittest.mock import patch
 
-from backend.providers import ProviderCode, ProviderError, ProviderExecutor
+import httpx
+from backend.providers import (
+    ProviderCode,
+    ProviderError,
+    ProviderExecutor,
+    ProviderPolicy,
+    HttpxRerankerAdapter,
+    ProviderLoopBridge,
+)
+from backend.providers.runtime import ProviderRuntime
 from test_rag_latency_guards import FakeMilvusStore, load_utils
 
 
@@ -28,42 +37,6 @@ class _NeverCalledStore(FakeMilvusStore):
         return []
 
 
-class _RerankStageStub:
-    def __init__(
-        self,
-        *,
-        enabled=True,
-        error_code=None,
-        retryable=None,
-        attempts=0,
-    ):
-        self.enabled = enabled
-        self.error_code = error_code
-        self.retryable = retryable
-        self.attempts = attempts
-
-    def run(self, query, docs, top_k, **kwargs):
-        del query, kwargs
-        ranked = [{**doc, "rrf_rank": index} for index, doc in enumerate(docs, 1)]
-        selected = ranked[:top_k]
-        return selected, {
-            "rerank_enabled": self.enabled,
-            "rerank_applied": False,
-            "rerank_model": "rerank-model" if self.enabled else None,
-            "rerank_error_code": self.error_code,
-            "rerank_retryable": self.retryable,
-            "rerank_attempts": self.attempts,
-            "rerank_fallback_applied": self.error_code is not None,
-            "rerank_timeout_seconds": 5.0 if self.enabled else 0.0,
-            "rerank_min_score": 0.5,
-            "rerank_threshold_applied": False,
-            "rerank_skip_reason": None if self.enabled else "disabled",
-            "candidate_count": len(ranked),
-            "post_rerank_count": len(selected),
-            "post_threshold_count": len(selected),
-        }
-
-
 class RagFaultInjectionTests(unittest.TestCase):
     def _utils(self, **env):
         defaults = {
@@ -76,6 +49,23 @@ class RagFaultInjectionTests(unittest.TestCase):
         utils, _ = load_utils(defaults)
         utils._provider_executor = ProviderExecutor(sleeper=lambda _: None)
         return utils
+
+    def _use_reranker(self, utils, handler):
+        runtime = ProviderRuntime(
+            settings=utils.provider_runtime.settings,
+            bridge=ProviderLoopBridge(),
+            reranker_factory=lambda settings: HttpxRerankerAdapter(
+                settings,
+                transport=httpx.MockTransport(handler),
+                policy=ProviderPolicy(max_attempts=2, initial_backoff_seconds=0),
+            ),
+        )
+        self.addCleanup(runtime.close_sync)
+        utils.provider_runtime = runtime
+
+    @staticmethod
+    def _timeout(request):
+        raise httpx.ReadTimeout("upstream timed out", request=request)
 
     def test_embedding_failure_is_typed_and_never_becomes_empty_retrieval(self):
         utils = self._utils()
@@ -156,12 +146,10 @@ class RagFaultInjectionTests(unittest.TestCase):
             {"text": "second", "chunk_id": "c2", "score": 0.8},
         ]
 
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_TIMEOUT",
-            retryable=True,
-            attempts=2,
+        self._use_reranker(utils, self._timeout)
+        reranked, meta = utils.rerank_documents(
+            "query", docs, 2, runtime=utils.provider_runtime
         )
-        reranked, meta = utils._rerank_documents("query", docs, 2)
 
         self.assertEqual(["c1", "c2"], [item["chunk_id"] for item in reranked])
         self.assertEqual("RERANK_TIMEOUT", meta["rerank_error_code"])
@@ -179,15 +167,14 @@ class RagFaultInjectionTests(unittest.TestCase):
             RERANK_BINDING_HOST="https://rerank.example.test",
             RERANK_API_KEY="top-secret-key",
         )
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_UNAVAILABLE",
-            retryable=True,
-            attempts=2,
+        self._use_reranker(
+            utils, lambda _: httpx.Response(503, text="raw-secret-upstream-body")
         )
-        _, meta = utils._rerank_documents(
+        _, meta = utils.rerank_documents(
             "query",
             [{"text": "doc", "chunk_id": "c1", "score": 0.9}],
             1,
+            runtime=utils.provider_runtime,
         )
 
         self.assertEqual("RERANK_UNAVAILABLE", meta["rerank_error_code"])
@@ -207,10 +194,8 @@ class RagFaultInjectionTests(unittest.TestCase):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_INVALID_RESPONSE",
-            retryable=False,
-            attempts=1,
+        self._use_reranker(
+            utils, lambda _: httpx.Response(200, json={"results": [{"index": 0}]})
         )
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
@@ -233,11 +218,7 @@ class RagFaultInjectionTests(unittest.TestCase):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(
-            error_code="RERANK_TIMEOUT",
-            retryable=True,
-            attempts=2,
-        )
+        self._use_reranker(utils, self._timeout)
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual(1, len(result["docs"]))
@@ -254,7 +235,6 @@ class RagFaultInjectionTests(unittest.TestCase):
                 return [{"text": "evidence", "chunk_id": "c1", "score": 0.1}]
 
         utils._milvus_manager = Store()
-        utils._rerank_stage = _RerankStageStub(enabled=False)
         result = utils.retrieve_documents("query", top_k=1, tenant_id="default")
 
         self.assertEqual(1, len(result["docs"]))

@@ -22,16 +22,14 @@ from backend.providers import (
     classify_provider_exception,
 )
 from backend.providers.runtime import provider_runtime
-from backend.rag.reranking import RerankStage
+from backend.rag.reranking import rerank_documents
 
 _settings = provider_runtime.settings
-RERANK_TIMEOUT_SECONDS = _settings.rerank.timeout_seconds
 AUTO_MERGE_ENABLED = _settings.rag.auto_merge_enabled
 AUTO_MERGE_THRESHOLD = _settings.rag.auto_merge_threshold
 LEAF_RETRIEVE_LEVEL = _settings.rag.leaf_retrieve_level
 RETRIEVAL_CANDIDATE_MULTIPLIER = _settings.rag.retrieval_candidate_multiplier
 RETRIEVAL_TOP_K = _settings.rag.retrieval_top_k
-RERANK_MIN_SCORE = _settings.rerank.min_score
 
 RETRIEVAL_TRACE_FIELDS = (
     "retrieval_pipeline",
@@ -81,7 +79,6 @@ _milvus_manager = get_milvus_store()
 _parent_chunk_store = ParentChunkStore()
 _document_retrieval_scope = DocumentRetrievalScope()
 _provider_executor = ProviderExecutor()
-_rerank_stage: RerankStage | None = None
 EMBEDDING_PROVIDER_ID = _settings.embedding.model.rsplit("/", 1)[-1]
 EMBEDDING_TIMEOUT_SECONDS = _settings.embedding.timeout_seconds
 VECTOR_TIMEOUT_SECONDS = _settings.rag.vector_timeout_seconds
@@ -357,40 +354,6 @@ def dedupe_documents(docs: List[dict]) -> List[dict]:
     return [by_key[key] for key in order]
 
 
-def _get_rerank_stage() -> RerankStage:
-    global _rerank_stage
-    if _rerank_stage is None:
-        rerank = provider_runtime.settings.rerank
-        provider = provider_runtime.get_reranker_sync()
-        _rerank_stage = RerankStage(
-            provider,
-            loop_bridge=provider_runtime.bridge,
-            candidate_limit=rerank.candidate_limit,
-            max_document_characters=rerank.max_document_characters,
-            max_total_characters=rerank.max_total_characters,
-            min_score=RERANK_MIN_SCORE,
-        )
-    return _rerank_stage
-
-
-def _rerank_documents(
-    query: str,
-    docs: List[dict],
-    top_k: int,
-    *,
-    deadline: float | None = None,
-    cancellation: Callable[[], bool] | None = None,
-) -> Tuple[List[dict], Dict[str, Any]]:
-    stage_deadline = _bounded_deadline(deadline, RERANK_TIMEOUT_SECONDS)
-    return _get_rerank_stage().run(
-        query,
-        docs,
-        top_k,
-        deadline=stage_deadline,
-        cancellation=cancellation,
-    )
-
-
 def _retrieve_target(
     target: RetrievalTarget,
     *,
@@ -513,15 +476,14 @@ def retrieve_documents(
         deadline=deadline,
         cancellation=cancellation,
     )
-    final_docs, rerank_meta = _rerank_documents(
+    final_docs, rerank_meta = rerank_documents(
+        runtime=provider_runtime,
         query=query,
         docs=candidates,
         top_k=top_k,
         deadline=deadline,
         cancellation=cancellation,
     )
-    post_rerank_count = int(rerank_meta.get("post_rerank_count", len(final_docs)))
-    threshold_applied = bool(rerank_meta.get("rerank_threshold_applied"))
     meta = {
         **rerank_meta,
         **merge_meta,
@@ -539,10 +501,6 @@ def retrieve_documents(
         "leaf_retrieve_level": LEAF_RETRIEVE_LEVEL,
         "recall_count": len(retrieved),
         "deduplicated_recall_count": len(deduplicated),
-        "rerank_min_score": RERANK_MIN_SCORE,
-        "rerank_threshold_applied": threshold_applied,
-        "post_rerank_count": post_rerank_count,
-        "post_threshold_count": len(final_docs),
         "retrieval_empty": len(final_docs) == 0,
     }
     return {"docs": final_docs, "meta": meta}

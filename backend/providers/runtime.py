@@ -15,6 +15,7 @@ from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_brid
 from backend.providers.rerank import (
     DisabledRerankerAdapter,
     HttpxRerankerAdapter,
+    RerankResult,
     RerankerProvider,
 )
 
@@ -91,11 +92,29 @@ class ProviderRuntime:
             self.close_sync()
             raise
 
-    def get_reranker_sync(self) -> RerankerProvider:
+    def rerank_sync(
+        self,
+        *,
+        query: str,
+        documents: list[str],
+        top_n: int,
+        deadline: float,
+        cancellation: Callable[[], bool] | None,
+    ) -> RerankResult:
         self.start_sync()
-        if self._reranker is None:
-            raise RuntimeError("provider runtime did not create a reranker adapter")
-        return self._reranker
+        reranker = self._reranker
+        if reranker is None:
+            raise RuntimeError("reranker is not running")
+        return self.bridge.call_sync(
+            lambda: reranker.rerank(
+                query=query,
+                documents=documents,
+                top_n=top_n,
+                deadline=deadline,
+                cancellation=cancellation,
+            ),
+            cancellation=cancellation,
+        )
 
     async def aclose(self) -> None:
         async with self._get_lifecycle_lock():
