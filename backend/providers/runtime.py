@@ -11,7 +11,7 @@ from backend.providers.embedding import (
     EmbeddingRuntime,
     EmbeddingService,
 )
-from backend.providers.loop_bridge import ProviderLoopBridge, provider_loop_bridge
+from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.rerank import (
     HttpxRerankerAdapter,
     RerankResult,
@@ -35,11 +35,10 @@ class ProviderRuntime:
         self,
         *,
         settings: AppSettings | None = None,
-        bridge: ProviderLoopBridge | None = None,
         reranker_factory: Callable[[RerankSettings], RerankerProvider] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.bridge = bridge or provider_loop_bridge
+        self.bridge = ProviderLoopBridge()
         embedding = self.settings.embedding
         self.embedding_runtime = EmbeddingRuntime(
             model_name=embedding.model,

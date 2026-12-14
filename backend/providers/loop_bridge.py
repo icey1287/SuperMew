@@ -232,7 +232,4 @@ class ProviderLoopBridge:
         return resolved
 
 
-provider_loop_bridge = ProviderLoopBridge()
-
-
-__all__ = ["ProviderLoopBridge", "provider_loop_bridge"]
+__all__ = ["ProviderLoopBridge"]

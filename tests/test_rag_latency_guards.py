@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 from backend.core.settings import EmbeddingSettings, RagSettings, RerankSettings
 from backend.providers.runtime import ProviderRuntime, provider_runtime
-from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.rag import pipeline
 from backend.runs.request_context import RunRequestContext
 from tests.support import TEST_MODEL_SNAPSHOT
@@ -86,9 +85,7 @@ def load_utils(env):
         spec.loader.exec_module(module)
 
     settings.embedding.warmup_on_start = False
-    module.provider_runtime = ProviderRuntime(
-        settings=settings, bridge=ProviderLoopBridge()
-    )
+    module.provider_runtime = ProviderRuntime(settings=settings)
 
     return module, embedding_service
 

@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from backend.core.settings import RerankSettings, get_settings
-from backend.providers import HttpxRerankerAdapter, ProviderLoopBridge, ProviderPolicy
+from backend.providers import HttpxRerankerAdapter, ProviderPolicy
 from backend.providers.runtime import ProviderRuntime
 from backend.rag.reranking import rerank_documents
 
@@ -24,7 +24,6 @@ def make_runtime(request):
             **limits,
         )
         runtime = ProviderRuntime(
-            bridge=ProviderLoopBridge(),
             settings=settings,
             reranker_factory=lambda options: HttpxRerankerAdapter(
                 options,

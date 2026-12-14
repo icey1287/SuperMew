@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.core.settings import get_settings
-from backend.providers.loop_bridge import ProviderLoopBridge
 from backend.providers.runtime import ProviderRuntime
 
 
@@ -78,11 +77,23 @@ class _FakeReranker:
 
 
 class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closing_one_runtime_does_not_stop_another(self):
+        settings = get_settings().model_copy(deep=True)
+        settings.embedding.warmup_on_start = False
+        settings.rerank.model = ""
+        first = ProviderRuntime(settings=settings)
+        second = ProviderRuntime(settings=settings)
+        for runtime in (first, second):
+            await runtime.start()
+            self.addAsyncCleanup(runtime.aclose)
+        await first.aclose()
+        self.assertTrue(second.readiness().running)
+
     async def test_disabled_rerank_creates_no_http_client(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
         settings.rerank.model = ""
-        runtime = ProviderRuntime(settings=settings, bridge=ProviderLoopBridge())
+        runtime = ProviderRuntime(settings=settings)
 
         with patch("backend.providers.rerank.httpx.AsyncClient") as client:
             try:
@@ -99,7 +110,6 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         settings.rerank.model = "fake-reranker"
         settings.rerank.binding_host = "https://rerank.example.test"
         settings.rerank.api_key = settings.models.api_key
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-test")
         created: list[tuple[int, _FakeReranker]] = []
 
         def factory(_):
@@ -109,17 +119,16 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=factory,
         )
         self.assertFalse(runtime.embedding_runtime.readiness().model_loaded)
-        self.assertFalse(bridge.running)
+        self.assertFalse(runtime.bridge.running)
 
         await runtime.start()
         await runtime.start()
 
         self.assertEqual(1, len(created))
-        self.assertEqual(bridge.thread_ident, created[0][0])
+        self.assertEqual(runtime.bridge.thread_ident, created[0][0])
         self.assertTrue(runtime.readiness().running)
         self.assertFalse(runtime.embedding_runtime.readiness().model_loaded)
 
@@ -128,16 +137,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, created[0][1].close_calls)
         self.assertEqual(created[0][0], created[0][1].close_thread)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_concurrent_close_calls_cleanup_resources_once(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-concurrent-close")
         reranker = _FakeReranker(close_delay=0.02)
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -146,16 +153,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_embedding_is_closed_even_when_reranker_close_fails(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-failed-close")
         reranker = _FakeReranker(close_error=RuntimeError("reranker close failed"))
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -165,16 +170,14 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
     async def test_cancelled_close_caller_waits_for_runtime_cleanup(self):
         settings = get_settings().model_copy(deep=True)
         settings.embedding.warmup_on_start = False
-        bridge = ProviderLoopBridge(thread_name="provider-runtime-cancelled-close")
         reranker = _FakeReranker(close_delay=0.04)
         runtime = ProviderRuntime(
             settings=settings,
-            bridge=bridge,
             reranker_factory=lambda _: reranker,
         )
         await runtime.start()
@@ -188,7 +191,7 @@ class ProviderRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, reranker.close_calls)
         self.assertTrue(runtime.embedding_runtime.readiness().closed)
-        self.assertTrue(bridge.closed)
+        self.assertTrue(runtime.bridge.closed)
 
 
 class AppProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):

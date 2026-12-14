@@ -8,7 +8,6 @@ from backend.providers import (
     ProviderExecutor,
     ProviderPolicy,
     HttpxRerankerAdapter,
-    ProviderLoopBridge,
 )
 from backend.providers.runtime import ProviderRuntime
 from test_rag_latency_guards import FakeMilvusStore, load_utils
@@ -53,7 +52,6 @@ class RagFaultInjectionTests(unittest.TestCase):
     def _use_reranker(self, utils, handler):
         runtime = ProviderRuntime(
             settings=utils.provider_runtime.settings,
-            bridge=ProviderLoopBridge(),
             reranker_factory=lambda settings: HttpxRerankerAdapter(
                 settings,
                 transport=httpx.MockTransport(handler),
