@@ -507,6 +507,58 @@ def test_default_loader_identity_does_not_reuse_previous_parser_build(monkeypatc
     assert current.build_profile.fingerprint != previous.build_profile.fingerprint
 
 
+def test_vector_steps_report_encoded_and_confirmed_counts_separately(
+    tmp_path, monkeypatch
+):
+    class ProgressWriter(FakeWriter):
+        def write_versioned_documents(self, documents, *, progress_callback, **kwargs):
+            for encoded, written in ((2, 0), (4, 0), (4, 4), (6, 4)):
+                progress_callback(encoded, written)
+            progress_callback(6, 4, 1)
+            progress_callback(7, 4)
+            progress_callback(8, 4)
+            return super().write_versioned_documents(
+                documents, progress_callback=progress_callback, **kwargs
+            )
+
+    catalog = FakeCatalog()
+    loader = FakeLoader(
+        [_chunk("version-v2", 1, 0), _chunk("version-v2", 2, 0)]
+        + [_chunk("version-v2", 3, i) for i in range(8)]
+    )
+    ticks = iter([10.0, 11.0, 13.0, 134.0, 135.0])
+    monkeypatch.setattr("backend.documents.publication.monotonic", lambda: next(ticks))
+    publication = _publication(
+        tmp_path, catalog=catalog, loader=loader, writer=ProgressWriter()
+    )
+    publication.run("job-1")
+    steps = [
+        update["step_state_patch"]
+        for update in catalog.updates
+        if update["current_step"] == "vector_store"
+    ]
+    assert [(s["encoded_chunks"], s["processed_chunks"]) for s in steps] == [
+        (0, 0),
+        (2, 0),
+        (4, 0),
+        (4, 4),
+        (6, 4),
+        (6, 4),
+        (7, 4),
+        (8, 4),
+        (8, 8),
+    ]
+    assert steps[1]["chunks_per_second"] is None
+    assert steps[2]["chunks_per_second"] == 2
+    assert steps[3]["chunks_per_second"] == 2
+    assert 1 < steps[4]["chunks_per_second"] < 2
+    assert "超时" in steps[5]["message"]
+    assert steps[5]["chunks_per_second"] is None
+    assert steps[6]["chunks_per_second"] is None
+    assert steps[-2]["active_step_percent"] < 100
+    assert steps[-1]["active_step_percent"] == 100
+
+
 def test_job_view_uses_candidate_publication_semantics():
     now = datetime(2026, 7, 15, 12, 0, 0)
     job = IndexJobRecord(
@@ -528,7 +580,10 @@ def test_job_view_uses_candidate_publication_semantics():
         next_retry_at=None,
         error_code=None,
         step_state={
-            "message": "正在写入候选向量：50 / 100",
+            "message": "正在计算候选向量",
+            "active_step": "vector_store",
+            "encoded_chunks": 60,
+            "chunks_per_second": 1.7,
             "active_step_percent": 50,
             "total_chunks": 100,
             "processed_chunks": 50,
@@ -554,6 +609,38 @@ def test_job_view_uses_candidate_publication_semantics():
     assert vector["status"] == "running"
     assert vector["percent"] == 50
     assert view["document_version_id"] == "version-v2"
+    assert view["encoded_chunks"] == 60 and view["processed_chunks"] == 50
+    assert view["chunks_per_second"] == 1.7
+    assert view["eta_seconds"] == 24
+
+    for status, detail in (
+        (IndexJobStatus.FAILED, "失败"),
+        (IndexJobStatus.RETRY_WAIT, "重试"),
+        (IndexJobStatus.DEAD_LETTER, "重试"),
+        (IndexJobStatus.CANCELLED, "取消"),
+    ):
+        stopped = index_job_view(
+            replace(job, status=status, error_code="PROVIDER_TIMEOUT")
+        )
+        assert detail in stopped["message"]
+        assert "正在计算" not in stopped["message"]
+        assert stopped["chunks_per_second"] is None and stopped["eta_seconds"] is None
+        if status != IndexJobStatus.CANCELLED:
+            assert "超时" in stopped["message"]
+            assert "PROVIDER_TIMEOUT" in stopped["message"]
+        assert stopped["steps"][4]["message"] == stopped["message"]
+
+    waiting = index_job_view(
+        replace(job, status=IndexJobStatus.RETRY_WAIT, next_retry_at=now)
+    )
+    assert waiting["steps"][4]["status"] == "pending"
+    assert waiting["next_retry_at"] == "2026-07-15T12:00:00+00:00"
+    staged = index_job_view(
+        replace(job, status=IndexJobStatus.STAGED, current_step="verified")
+    )
+    assert "已核验" in staged["message"]
+    assert staged["steps"][5]["status"] == "completed"
+    assert staged["steps"][6]["status"] == "running"
 
     published = replace(
         job,
@@ -564,6 +651,7 @@ def test_job_view_uses_candidate_publication_semantics():
     )
     complete = index_job_view(published)
     assert complete["message"] == "文档版本已发布"
+    assert complete["chunks_per_second"] is None and complete["eta_seconds"] is None
     assert complete["steps"][-1]["message"] == complete["message"]
 
 

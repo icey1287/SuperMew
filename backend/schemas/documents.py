@@ -46,7 +46,7 @@ class UploadStepInfo(BaseModel):
     message: str = ""
 
 
-class DocumentUploadJobResponse(BaseModel):
+class _DocumentJobResponse(BaseModel):
     job_id: str
     filename: str
     status: str
@@ -74,5 +74,11 @@ class DocumentDeleteStartResponse(BaseModel):
     message: str
 
 
-class DocumentDeleteJobResponse(DocumentUploadJobResponse):
+class DocumentUploadJobResponse(_DocumentJobResponse):
+    encoded_chunks: int = 0
+    chunks_per_second: float | None = None
+    eta_seconds: int | None = None
+
+
+class DocumentDeleteJobResponse(_DocumentJobResponse):
     pass

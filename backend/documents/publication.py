@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -42,7 +45,7 @@ UPLOAD_STEPS: tuple[tuple[str, str], ...] = (
     ("reserve", "候选版本准备"),
     ("parse", "解析与版本化分块"),
     ("parent_store", "候选父级分块写入"),
-    ("vector_store", "候选向量写入"),
+    ("vector_store", "向量计算与写入"),
     ("verify", "索引一致性核验"),
     ("publish", "原子发布新版本"),
 )
@@ -64,6 +67,54 @@ _TERMINAL_JOB_STATUSES = {
     IndexJobStatus.DEAD_LETTER,
 }
 ProgressCallback = Callable[[str, int, str], None]
+
+
+@dataclass(slots=True)
+class _VectorProgress:
+    """每次构建单独计速。首批不估算，后续批次平滑每个片段的耗时。"""
+
+    total: int
+    encoded: int = 0
+    written: int = 0
+    sampled_at: float | None = None
+    seconds_per_chunk: float | None = None
+
+    def update(self, encoded: int, written: int, retry_size: int | None) -> str:
+        if retry_size is not None:
+            self.seconds_per_chunk = self.sampled_at = None
+            return f"向量计算超时，正在以每批 {retry_size} 个片段重试"
+        if encoded > self.encoded:
+            now = monotonic()
+            if self.sampled_at is not None and now > self.sampled_at:
+                sample = (now - self.sampled_at) / (encoded - self.encoded)
+                previous = self.seconds_per_chunk
+                self.seconds_per_chunk = (
+                    sample if previous is None else 0.7 * previous + 0.3 * sample
+                )
+            self.sampled_at = now
+        self.encoded = encoded
+        self.written = written
+        if written == self.total:
+            return "候选向量已写入"
+        if encoded == self.total:
+            return "向量已算完，正在写入最后一批"
+        return "正在计算向量"
+
+    @property
+    def percent(self) -> int:
+        if self.written == self.total:
+            return 100
+        return min(99, round(100 * self.encoded / self.total))
+
+    def snapshot(self) -> dict:
+        return {
+            "total_chunks": self.total,
+            "encoded_chunks": self.encoded,
+            "processed_chunks": self.written,
+            "chunks_per_second": 1 / self.seconds_per_chunk
+            if self.seconds_per_chunk and self.encoded < self.total
+            else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,41 +281,6 @@ class DocumentPublication:
             with suppress(OSError):
                 path.unlink(missing_ok=True)
 
-    def _update_job(
-        self,
-        job_id: str,
-        publication_fence: int,
-        *,
-        status: str,
-        current_step: str,
-        progress: int,
-        message: str,
-        step_percent: int,
-        increment_attempts: bool = False,
-        total_chunks: int | None = None,
-        processed_chunks: int | None = None,
-        execution: IndexJobExecution | None = None,
-    ) -> IndexJobRecord:
-        patch: dict[str, Any] = {
-            "message": message,
-            "active_step": current_step,
-            "active_step_percent": max(0, min(100, int(step_percent))),
-        }
-        if total_chunks is not None:
-            patch["total_chunks"] = max(int(total_chunks), 0)
-        if processed_chunks is not None:
-            patch["processed_chunks"] = max(int(processed_chunks), 0)
-        return self.catalog.update_job(
-            job_id=job_id,
-            publication_fence=publication_fence,
-            status=status,
-            current_step=current_step,
-            progress=max(0, min(100, int(progress))),
-            step_state_patch=patch,
-            increment_attempts=increment_attempts,
-            execution=execution,
-        )
-
     @staticmethod
     def _notify(
         callback: ProgressCallback | None,
@@ -291,23 +307,23 @@ class DocumentPublication:
         step_percent: int,
         message: str,
         callback: ProgressCallback | None,
-        increment_attempts: bool = False,
-        total_chunks: int | None = None,
-        processed_chunks: int | None = None,
-        status: str = IndexJobStatus.RUNNING,
+        vectors: _VectorProgress | None = None,
         execution: IndexJobExecution | None = None,
     ) -> None:
-        self._update_job(
-            job_id,
-            publication_fence,
-            status=status,
+        patch = {
+            "message": message,
+            "active_step": step,
+            "active_step_percent": step_percent,
+        }
+        if vectors is not None:
+            patch.update(vectors.snapshot())
+        self.catalog.update_job(
+            job_id=job_id,
+            publication_fence=publication_fence,
+            status=IndexJobStatus.RUNNING,
             current_step=step,
             progress=global_progress,
-            message=message,
-            step_percent=step_percent,
-            increment_attempts=increment_attempts,
-            total_chunks=total_chunks,
-            processed_chunks=processed_chunks,
+            step_state_patch=patch,
             execution=execution,
         )
         self._notify(callback, step, step_percent, message)
@@ -448,7 +464,8 @@ class DocumentPublication:
                 step="reserve",
                 global_progress=max(progress_floor, _STEP_GLOBAL_PROGRESS["reserve"]),
                 step_percent=100,
-                message=f"候选版本 v{build.version.version_number} 已获得发布 fencing",
+                message=f"候选版本 v{build.version.version_number} 已准备就绪",
+                vectors=_VectorProgress(0),
                 callback=progress,
                 execution=execution,
             )
@@ -506,6 +523,7 @@ class DocumentPublication:
                     "文档处理失败，未生成可检索叶子分块",
                     status_code=422,
                 )
+            vectors = _VectorProgress(len(leaf_documents))
             self._step(
                 job_id=job_id,
                 publication_fence=fence,
@@ -517,8 +535,7 @@ class DocumentPublication:
                     f"叶子 {len(leaf_documents)}"
                 ),
                 callback=progress,
-                total_chunks=len(leaf_documents),
-                processed_chunks=0,
+                vectors=vectors,
                 execution=execution,
             )
 
@@ -574,38 +591,29 @@ class DocumentPublication:
             )
 
             stage = "vector_store"
-            self._step(
-                job_id=job_id,
-                publication_fence=fence,
-                step=stage,
-                global_progress=max(progress_floor, 46),
-                step_percent=1,
-                message=f"正在写入候选向量：0 / {len(leaf_documents)}",
-                callback=progress,
-                total_chunks=len(leaf_documents),
-                processed_chunks=0,
-                execution=execution,
-            )
 
-            def on_vector_progress(processed: int, total: int) -> None:
-                local_percent = round(processed * 100 / total) if total else 100
-                stage_progress = min(
-                    46 + round(local_percent * 0.34),
-                    _STEP_GLOBAL_PROGRESS["vector_store"],
-                )
+            start = _STEP_GLOBAL_PROGRESS["parent_store"] + 1
+            span = _STEP_GLOBAL_PROGRESS["vector_store"] - start
+
+            def on_vector_progress(
+                encoded: int, written: int, retry_size: int | None = None
+            ) -> None:
+                message = vectors.update(encoded, written, retry_size)
                 self._step(
                     job_id=job_id,
                     publication_fence=fence,
                     step="vector_store",
-                    global_progress=max(progress_floor, stage_progress),
-                    step_percent=local_percent,
-                    message=f"正在写入候选向量：{processed} / {total}",
+                    global_progress=max(
+                        progress_floor, start + span * vectors.percent // 100
+                    ),
+                    step_percent=vectors.percent,
+                    message=message,
                     callback=progress,
-                    total_chunks=total,
-                    processed_chunks=processed,
+                    vectors=vectors,
                     execution=execution,
                 )
 
+            on_vector_progress(0, 0)
             self._guard_execution(job_id, execution)
             receipt = self.writer.write_versioned_documents(
                 leaf_documents,
@@ -628,8 +636,7 @@ class DocumentPublication:
                 step_percent=25,
                 message="正在核验 Parent、Milvus 与 manifest 的精确身份",
                 callback=progress,
-                total_chunks=len(leaf_documents),
-                processed_chunks=len(leaf_documents),
+                vectors=vectors,
                 execution=execution,
             )
             self._guard_execution(job_id, execution)
@@ -1142,6 +1149,37 @@ def _view_step_key(current_step: str) -> str:
     return normalized if normalized in _STEP_ORDER else "reserve"
 
 
+def _job_message(job: IndexJobRecord, active: str) -> str:
+    if job.status == IndexJobStatus.COMPLETED:
+        return "文档版本已发布"
+    if job.status == IndexJobStatus.CANCELLED:
+        return "文档入库已取消"
+    if job.status == IndexJobStatus.DEAD_LETTER:
+        action = "入库失败，已达到重试上限"
+    elif job.status == IndexJobStatus.FAILED:
+        action = "入库失败"
+    elif job.next_retry_at or job.status == IndexJobStatus.RETRY_WAIT:
+        action = f"等待重试（已尝试 {job.attempts}/{job.max_attempts} 次）"
+    elif job.status == IndexJobStatus.STAGED:
+        return "候选索引已核验，正在发布"
+    else:
+        return str(job.step_state.get("message") or "等待处理")
+
+    code = job.error_code
+    if not code:
+        return action
+    reason = {
+        ErrorCode.EMBEDDING_TIMEOUT: "单个片段的向量计算超时",
+        ErrorCode.EMBEDDING_UNAVAILABLE: "向量编码服务不可用",
+        ErrorCode.PROVIDER_TIMEOUT: f"{_STEP_LABELS[active]}超时",
+        ErrorCode.VECTOR_STORE_TIMEOUT: "Milvus 写入或校验超时",
+        ErrorCode.VECTOR_STORE_UNAVAILABLE: "向量存储不可用",
+        ErrorCode.DOCUMENT_PARSE_FAILED: "无法解析文档或提取有效文字",
+        ErrorCode.STORAGE_UNAVAILABLE: "存储服务不可用",
+    }.get(code, _STEP_LABELS[active] + "未完成")
+    return f"{action}，{reason}（{code}）"
+
+
 def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
     failed = job.status in {
         IndexJobStatus.FAILED,
@@ -1154,13 +1192,21 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
         if failed
         else job.current_step
     )
-    active_index = _STEP_ORDER.index(active)
     active_percent = int(state.get("active_step_percent", 0) or 0)
-    message = (
-        "文档版本已发布"
-        if job.status == IndexJobStatus.COMPLETED
-        else str(state.get("message") or "")
-    )
+    if job.status == IndexJobStatus.STAGED:
+        active, active_percent = "publish", 0
+    active_index = _STEP_ORDER.index(active)
+    message = _job_message(job, active)
+    total = int(state.get("total_chunks") or 0)
+    written = int(state.get("processed_chunks") or 0)
+    encoded = int(state.get("encoded_chunks", written))
+    rate = None
+    if (
+        job.status == IndexJobStatus.RUNNING
+        and active == "vector_store"
+        and encoded < total
+    ):
+        rate = state.get("chunks_per_second")
     steps: list[dict[str, Any]] = []
     for index, key in enumerate(_STEP_ORDER):
         if job.status == IndexJobStatus.COMPLETED:
@@ -1169,7 +1215,12 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
             percent, status = 100, "completed"
         elif index == active_index:
             percent = max(0, min(100, active_percent))
-            status = "failed" if failed else "running"
+            if failed:
+                status = "failed"
+            elif job.next_retry_at or job.status == IndexJobStatus.RETRY_WAIT:
+                status = "pending"
+            else:
+                status = "running"
         else:
             percent, status = 0, "pending"
         steps.append(
@@ -1188,14 +1239,21 @@ def index_job_view(job: IndexJobRecord) -> dict[str, Any]:
         "filename": job.canonical_name,
         "status": str(job.status),
         "current_step": active,
-        "message": message or "等待处理",
-        "total_chunks": int(state.get("total_chunks", 0) or 0),
-        "processed_chunks": int(state.get("processed_chunks", 0) or 0),
+        "message": message,
+        "total_chunks": total,
+        "encoded_chunks": encoded,
+        "processed_chunks": written,
+        "chunks_per_second": rate,
+        "eta_seconds": math.ceil((total - encoded) / rate) if rate else None,
         "error": job.error_code,
         "attempts": job.attempts,
         "max_attempts": job.max_attempts,
         "execution_fence": job.execution_fence,
-        "next_retry_at": (job.next_retry_at.isoformat() if job.next_retry_at else None),
+        "next_retry_at": (
+            job.next_retry_at.replace(tzinfo=UTC).isoformat()
+            if job.next_retry_at
+            else None
+        ),
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
         "steps": steps,

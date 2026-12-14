@@ -117,8 +117,28 @@ class MilvusWriterTests(unittest.TestCase):
             update={"document_batch_size": 4, "document_timeout_seconds": 120}
         )
         writer = module.MilvusWriter(SlowBatch(), store, embedding_settings=settings)
+        progress = []
         receipt = writer.write_versioned_documents(
-            [versioned_document(i) for i in range(15)], batch_size=10
+            [versioned_document(i) for i in range(15)],
+            batch_size=10,
+            progress_callback=lambda encoded, written, retry_size=None: progress.append(
+                (encoded, written, retry_size)
+            ),
+        )
+        self.assertEqual(
+            [
+                (4, 0, None),
+                (4, 0, 2),
+                (6, 0, None),
+                (8, 0, None),
+                (10, 0, None),
+                (10, 10, None),
+                (12, 10, None),
+                (14, 10, None),
+                (15, 10, None),
+                (15, 15, None),
+            ],
+            progress,
         )
 
         self.assertEqual([4, 4, 2, 2, 2, 2, 2, 1], [len(batch) for batch, _ in calls])

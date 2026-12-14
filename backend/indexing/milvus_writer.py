@@ -172,7 +172,7 @@ class MilvusWriter:
         progress_callback=None,
         ownership_guard=None,
     ) -> IndexWriteReceipt:
-        """写入隔离的候选 collection，并返回可做 exact verify 的回执。"""
+        """写入候选版本。回调依次报告已编码数、已确认写入数和可选的缩批大小。"""
 
         if not documents:
             raise ValueError("versioned documents must not be empty")
@@ -247,7 +247,6 @@ class MilvusWriter:
         encode_size = self.embedding_settings.document_batch_size
         inserted_count = 0
         batch_count = 0
-        total = len(normalized_documents)
         for batch in batched(normalized_documents, batch_size):
             dense_embeddings = []
             while len(dense_embeddings) < len(batch):
@@ -275,12 +274,20 @@ class MilvusWriter:
                             stage="embedding",
                         ) from exc
                     encode_size = len(texts) // 2
+                    if progress_callback:
+                        progress_callback(
+                            inserted_count + offset, inserted_count, encode_size
+                        )
                     continue
                 if len(vectors) != len(texts):
                     raise RuntimeError(
                         "embedding provider returned an unexpected vector count"
                     )
                 dense_embeddings.extend(vectors)
+                if progress_callback:
+                    progress_callback(
+                        inserted_count + len(dense_embeddings), inserted_count
+                    )
 
             if ownership_guard:
                 ownership_guard()
@@ -306,7 +313,7 @@ class MilvusWriter:
             inserted_count += _insert_count(response, len(batch))
             batch_count += 1
             if progress_callback:
-                progress_callback(inserted_count, total)
+                progress_callback(inserted_count, inserted_count)
 
         return IndexWriteReceipt(
             collection_name=store.collection_name,
@@ -316,7 +323,7 @@ class MilvusWriter:
             document_version_id=version_id,
             index_version=index_version,
             chunk_ids=tuple(chunk_ids),
-            attempted_count=total,
+            attempted_count=len(chunk_ids),
             inserted_count=inserted_count,
             batch_count=batch_count,
         )

@@ -101,7 +101,11 @@ worker heartbeat 携带当前 Document build fingerprint。API readiness 只统�
 - `queue_counts`：index 与 cleanup 各状态数量；
 - `oldest_ready_at`：当前可领取 backlog 的最早创建时间。
 
-上传 Index Job 可通过 `/documents/upload/jobs/{job_id}` 查看 attempts、max_attempts、next_retry_at 与 execution_fence。FAILED/DEAD_LETTER 的候选不可复活；修复根因后重新上传会创建新的 Document Version。
+通过 `GET /documents/upload/jobs/{job_id}` 查看任务。
+
+- `total_chunks` 是 L3 片段数。`encoded_chunks` 统计本次尝试已算出的向量，`processed_chunks` 只统计 Milvus 返回成功的条数。每个编码小批次和每次写入都会更新计数。最后一批写入确认前，向量阶段最多显示 99%。完成核验并发布后，新版本才可检索。
+- `chunks_per_second` 和 `eta_seconds` 描述剩余的向量计算。跳过首批预热时间，再按后续批次每片段耗时做指数平滑（最新样本占 30%）。等待采样、缩批重试、计算结束或任务停止时，两项均为空。预计时间不含最后的索引核验与发布。
+- `attempts` 和 `max_attempts` 显示任务尝试次数与上限。自动重试时可以查看带 UTC 偏移的 `next_retry_at`。新尝试会重新计算候选进度，`execution_fence` 随领取递增。失败时查看 `message` 和 `error`。已进入 `failed` 或 `dead_letter` 的候选不会复活，修复根因后重新上传会创建新版本。
 
 cleanup dead-letter 通过受控 CLI 恢复：
 
