@@ -10,7 +10,6 @@ class DocumentInfo(BaseModel):
     document_id: str | None = None
     current_version_id: str | None = None
     pending_version_id: str | None = None
-    version_number: int | None = None
     status: str = "pending"
     parent_chunk_count: int = 0
     size_bytes: int = 0
@@ -34,7 +33,6 @@ class DocumentUploadStartResponse(BaseModel):
     message: str
     document_id: str | None = None
     document_version_id: str | None = None
-    version_number: int | None = None
     status: str = "pending"
 
 

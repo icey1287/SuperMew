@@ -127,7 +127,6 @@ class DocumentCatalogTests(unittest.TestCase):
             ),
         )
         self.assertNotEqual(first.version.id, rebuilt.version.id)
-        self.assertEqual(2, rebuilt.version.version_number)
         with self.Session() as db:
             self.assertEqual(2, db.query(DocumentVersion).count())
             self.assertEqual(2, db.query(IndexJob).count())
@@ -135,6 +134,19 @@ class DocumentCatalogTests(unittest.TestCase):
             old_job = db.get(IndexJob, first.job.id)
             self.assertEqual(DocumentVersionStatus.SUPERSEDED, old.status)
             self.assertEqual(IndexJobStatus.CANCELLED, old_job.status)
+
+    def test_reupload_uses_the_published_job_without_reconstructing_history(self):
+        first = self.reserve("document")
+        self.publish(first)
+        copy = self.reserve("document")
+        self.assertTrue(copy.already_current)
+        self.assertEqual(first.job.id, copy.job.id)
+        with self.Session.begin() as db:
+            db.delete(db.get(IndexJob, first.job.id))
+        with self.assertRaises(AppError):
+            self.reserve("document")
+        with self.Session() as db:
+            self.assertEqual(0, db.query(IndexJob).count())
 
     def test_retrieval_snapshot_excludes_documents_from_inactive_knowledge_bases(self):
         self.publish(self.reserve("version-one"))
@@ -166,10 +178,8 @@ class DocumentCatalogTests(unittest.TestCase):
             vector_collection="documents_v2_recreated",
         )
         self.assertTrue(requeued.created)
-        self.assertTrue(requeued.requeued)
         self.assertNotEqual(failed.version.id, requeued.version.id)
         self.assertNotEqual(failed.job.id, requeued.job.id)
-        self.assertEqual(2, requeued.version.version_number)
         self.assertEqual("objects/new-upload-copy", requeued.version.source_object_key)
         self.assertEqual("application/octet-stream", requeued.version.media_type)
         self.assertEqual(99, requeued.version.size_bytes)
@@ -479,7 +489,6 @@ class DocumentCatalogTests(unittest.TestCase):
 
         replacement = self.reserve("version-one")
         self.assertNotEqual(stale_cleanup_version.id, replacement.version.id)
-        self.assertEqual(2, replacement.version.version_number)
         self.publish(replacement)
         new_fingerprint = self.catalog.current_index_fingerprint(tenant_id="tenant-a")
 

@@ -116,7 +116,6 @@ const versionLabel = computed(() => {
     return '候选版本构建中';
   }
   if (props.doc.status === 'failed') return '候选版本构建失败';
-  if (props.doc.version_number) return `已原子发布 v${props.doc.version_number}`;
   return '已建立混合索引';
 });
 

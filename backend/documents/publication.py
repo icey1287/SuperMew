@@ -459,7 +459,7 @@ class DocumentPublication:
                 step="reserve",
                 global_progress=max(progress_floor, _STEP_GLOBAL_PROGRESS["reserve"]),
                 step_percent=100,
-                message=f"候选版本 v{build.version.version_number} 已准备就绪",
+                message="文件已准备就绪",
                 vectors=_VectorProgress(0),
                 callback=progress,
                 execution=execution,

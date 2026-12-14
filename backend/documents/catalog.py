@@ -161,7 +161,6 @@ class KnowledgeBaseRecord:
 class DocumentVersionRecord:
     id: str
     document_id: str
-    version_number: int
     content_sha256: str
     build_fingerprint: str
     source_object_key: str
@@ -221,7 +220,6 @@ class DocumentRecord:
     owner_id: int
     status: str
     publication_fence: int
-    version_counter: int
     catalog_revision: int
     current_version: DocumentVersionRecord | None
     pending_version: DocumentVersionRecord | None
@@ -237,7 +235,6 @@ class UploadReservation:
     version: DocumentVersionRecord
     job: IndexJobRecord
     created: bool
-    requeued: bool
     already_current: bool
     publication_fence: int
     expected_current_version_id: str | None
@@ -418,7 +415,6 @@ class DocumentCatalog:
         return DocumentVersionRecord(
             id=row.id,
             document_id=row.document_id,
-            version_number=row.version_number,
             content_sha256=row.content_sha256,
             build_fingerprint=row.build_fingerprint,
             source_object_key=row.source_object_key,
@@ -806,7 +802,6 @@ class DocumentCatalog:
                     owner_id=document.owner_id,
                     status=document.status,
                     publication_fence=document.publication_fence,
-                    version_counter=document.version_counter,
                     catalog_revision=revisions.get(document.knowledge_base_id, 0),
                     current_version=(
                         self._version_record(current) if current else None
@@ -982,111 +977,50 @@ class DocumentCatalog:
                             owner_id=owner_id,
                             status="pending",
                             publication_fence=0,
-                            version_counter=0,
                         )
                         db.add(document)
                         db.flush()
-                    matching_versions = (
+                    # 同一文档、内容和构建参数至多有一个当前或在建的索引。
+                    match = (
                         db.query(DocumentVersion)
                         .filter(
                             DocumentVersion.document_id == document.id,
                             DocumentVersion.content_sha256 == digest,
                             DocumentVersion.build_fingerprint == profile.fingerprint,
+                            DocumentVersion.status.in_(_ACTIVE_VERSION_STATUSES),
                         )
-                        .order_by(DocumentVersion.version_number.desc())
-                        .all()
+                        .one_or_none()
                     )
-                    matching_by_id = {row.id: row for row in matching_versions}
-                    current_match = matching_by_id.get(document.current_version_id)
-                    if current_match is not None:
-                        if current_match.status != DocumentVersionStatus.READY:
+                    if match is not None:
+                        current = document.current_version_id == match.id
+                        job = self._job_for_version(db, match.id)
+                        if job is None or (
+                            current
+                            and (
+                                match.status != DocumentVersionStatus.READY
+                                or job.status != IndexJobStatus.COMPLETED
+                            )
+                        ):
                             raise AppError(
                                 ErrorCode.CONFLICT,
-                                "current_version 身份匹配但未处于 ready 状态",
+                                "文档与入库任务状态不一致",
                                 status_code=409,
                             )
-                        job = self._job_for_version(db, current_match.id)
-                        if job is None:
-                            job = IndexJob(
-                                id=_new_id("idxjob"),
-                                document_version_id=current_match.id,
-                                status=IndexJobStatus.COMPLETED,
-                                current_step="published",
-                                progress=100,
-                                max_attempts=max_attempts,
+                        if not current:
+                            self._assert_candidate(
+                                document,
+                                job,
+                                match,
                                 publication_fence=document.publication_fence,
-                                expected_current_version_id=current_match.id,
-                                finished_at=current_match.published_at or now,
-                                step_state_json={"reused_current": True},
                             )
-                            db.add(job)
-                            db.flush()
-                        elif job.status != IndexJobStatus.COMPLETED:
-                            raise AppError(
-                                ErrorCode.CONFLICT,
-                                "current_version 对应索引任务未完成",
-                                status_code=409,
-                            )
-                        record = self._document_records(db, [document])[0]
                         return UploadReservation(
-                            document=record,
-                            version=self._version_record(current_match),
+                            document=self._document_records(db, [document])[0],
+                            version=self._version_record(match),
                             job=self._job_record(job, document=document),
                             created=False,
-                            requeued=False,
-                            already_current=True,
+                            already_current=current,
                             publication_fence=document.publication_fence,
-                            expected_current_version_id=current_match.id,
-                        )
-                    pending_match = matching_by_id.get(document.pending_version_id)
-                    pending_job = (
-                        self._job_for_version(db, pending_match.id)
-                        if pending_match is not None
-                        else None
-                    )
-                    if (
-                        pending_match is not None
-                        and pending_match.status in _ACTIVE_VERSION_STATUSES
-                        and pending_job is not None
-                        and pending_job.publication_fence == document.publication_fence
-                        and pending_job.status
-                        not in {
-                            IndexJobStatus.FAILED,
-                            IndexJobStatus.CANCELLED,
-                            IndexJobStatus.DEAD_LETTER,
-                        }
-                    ):
-                        record = self._document_records(db, [document])[0]
-                        return UploadReservation(
-                            document=record,
-                            version=self._version_record(pending_match),
-                            job=self._job_record(pending_job, document=document),
-                            created=False,
-                            requeued=False,
-                            already_current=False,
-                            publication_fence=document.publication_fence,
-                            expected_current_version_id=pending_job.expected_current_version_id,
-                        )
-
-                    pointer_ids = {
-                        value
-                        for value in (
-                            document.current_version_id,
-                            document.pending_version_id,
-                        )
-                        if value is not None
-                    }
-                    orphaned_active = [
-                        row
-                        for row in matching_versions
-                        if row.status in _ACTIVE_VERSION_STATUSES
-                        and row.id not in pointer_ids
-                    ]
-                    if orphaned_active:
-                        raise AppError(
-                            ErrorCode.CONFLICT,
-                            "存在未被 current/pending 指针持有的活跃同身份版本",
-                            status_code=409,
+                            expected_current_version_id=document.current_version_id,
                         )
 
                     old_pending = self._version_by_pointer(
@@ -1100,18 +1034,11 @@ class DocumentCatalog:
                             cleanup_after=now,
                             cancel_job=True,
                         )
-                        # The active-identity partial unique index must observe the
-                        # terminal transition before a same-identity replacement is
-                        # inserted. A terminal version ID is immutable thereafter so
-                        # a stale cleanup snapshot can never delete a later build.
                         db.flush()
 
-                    requeued = bool(matching_versions)
-                    document.version_counter += 1
                     candidate = DocumentVersion(
                         id=_new_id("docver"),
                         document_id=document.id,
-                        version_number=document.version_counter,
                         content_sha256=digest,
                         build_fingerprint=profile.fingerprint,
                         source_object_key=source_key,
@@ -1169,7 +1096,6 @@ class DocumentCatalog:
                         version=self._version_record(candidate),
                         job=self._job_record(job, document=document),
                         created=True,
-                        requeued=requeued,
                         already_current=False,
                         publication_fence=document.publication_fence,
                         expected_current_version_id=document.current_version_id,
@@ -2449,7 +2375,7 @@ class DocumentCatalog:
                             ),
                             DocumentVersion.index_cleaned_at.is_(None),
                         )
-                        .order_by(DocumentVersion.version_number.asc())
+                        .order_by(DocumentVersion.id)
                         .all()
                     )
                     for cleanup_version in cleanup_rows:
@@ -3601,7 +3527,6 @@ class DocumentCatalog:
                 "document_id": record.id,
                 "canonical_name": record.canonical_name,
                 "version_id": version.id,
-                "version_number": version.version_number,
                 "content_sha256": version.content_sha256,
                 "build_fingerprint": version.build_fingerprint,
                 "index_version": version.index_version,

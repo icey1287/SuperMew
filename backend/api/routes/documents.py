@@ -63,7 +63,6 @@ def _document_info(record: DocumentRecord) -> DocumentInfo:
         pending_version_id=(
             record.pending_version.id if record.pending_version else None
         ),
-        version_number=(version.version_number if version else None),
         status=record.status,
         parent_chunk_count=(
             record.current_version.parent_chunk_count if record.current_version else 0
@@ -302,7 +301,6 @@ async def upload_document_async(
         filename=reservation.document.canonical_name,
         document_id=reservation.document.id,
         document_version_id=reservation.version.id,
-        version_number=reservation.version.version_number,
         status=reservation.job.status,
         message=message,
     )

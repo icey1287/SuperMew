@@ -307,7 +307,6 @@ def upgrade() -> None:
         sa.Column("current_version_id", sa.String(length=64), nullable=True),
         sa.Column("pending_version_id", sa.String(length=64), nullable=True),
         sa.Column("publication_fence", sa.Integer(), nullable=False),
-        sa.Column("version_counter", sa.Integer(), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("deleted_at", sa.DateTime(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
@@ -462,7 +461,6 @@ def upgrade() -> None:
         sa.Column("document_id", sa.String(length=64), nullable=False),
         sa.Column("content_sha256", sa.String(length=64), nullable=False),
         sa.Column("build_fingerprint", sa.CHAR(length=64), nullable=False),
-        sa.Column("version_number", sa.Integer(), nullable=False),
         sa.Column("source_object_key", sa.String(length=512), nullable=False),
         sa.Column("media_type", sa.String(length=160), nullable=False),
         sa.Column("size_bytes", sa.Integer(), nullable=False),
@@ -489,9 +487,6 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "document_id", "version_number", name="uq_document_version_number"
-        ),
     )
     op.create_index(
         "ix_document_versions_cleanup_after", "document_versions", ["cleanup_after"]

@@ -64,7 +64,6 @@ def _build(*, status: str = IndexJobStatus.PENDING):
     )
     version = SimpleNamespace(
         id="version-v2",
-        version_number=2,
         source_object_key="object.pdf",
         build_fingerprint=profile.fingerprint,
         parser_version=profile.parser_version,
@@ -727,7 +726,6 @@ def test_submit_removes_new_object_when_catalog_reuses_current(tmp_path):
                 version=SimpleNamespace(source_object_key="current.pdf"),
                 already_current=True,
                 created=False,
-                requeued=False,
             )
 
     publication = _publication(tmp_path, catalog=SubmitCatalog())

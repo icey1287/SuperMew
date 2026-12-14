@@ -5,7 +5,6 @@ export interface DocumentItem {
   document_id?: string;
   current_version_id?: string | null;
   pending_version_id?: string | null;
-  version_number?: number | null;
   status?: string;
   parent_chunk_count?: number;
   size_bytes?: number;

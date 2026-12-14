@@ -621,7 +621,6 @@ class Document(Base):
         nullable=True,
     )
     publication_fence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    version_counter: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -671,9 +670,6 @@ class DocumentVersion(Base):
                 "status IN ('uploaded', 'parsing', 'indexing', 'staged', 'ready')"
             ),
         ),
-        UniqueConstraint(
-            "document_id", "version_number", name="uq_document_version_number"
-        ),
         Index("ix_document_versions_cleanup_after", "cleanup_after"),
         CheckConstraint(
             "status IN ('uploaded', 'parsing', 'indexing', 'staged', "
@@ -688,7 +684,6 @@ class DocumentVersion(Base):
     )
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     build_fingerprint: Mapped[str] = mapped_column(CHAR(64), default="", nullable=False)
-    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
     source_object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     media_type: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

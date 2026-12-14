@@ -33,7 +33,7 @@ reserve candidate/version + durable Index Job
 → previous current cleanup due after exactly 1 hour
 ```
 
-`pending_version_id`、`publication_fence` 与单调 `version_number` 共同保护发布顺序。较早候选即使晚完成，也不能覆盖较新的 pending 候选。发布事务同时切换 current pointer、标记 previous current 为 superseded、创建 cleanup ledger 并递增 Knowledge Base catalog revision；事务失败时检索仍指向原 current。
+`pending_version_id` 和 `publication_fence` 共同保护发布顺序。相同文件只复用当前或正在构建的索引及其真实任务。较早候选即使晚完成，也不能覆盖较新的 pending 候选。发布事务同时切换 current pointer、标记 previous current 为 superseded、创建 cleanup ledger 并递增 Knowledge Base catalog revision；事务失败时检索仍指向原 current。
 
 相同 `content_sha256 + build_fingerprint` 只在 current 或 pending 活跃版本上幂等复用。`failed` 与 `superseded` 是不可逆终态；同内容再次提交会获得新的 Document Version 与 Index Job。`build_fingerprint` 至少覆盖 parser、chunker、Embedding 和 index layout 版本。
 

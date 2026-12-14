@@ -59,7 +59,6 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
             media_type="application/pdf",
             chunk_count=5,
             parent_chunk_count=2,
-            version_number=1,
             size_bytes=123,
             published_at=now,
             created_at=now,
@@ -129,7 +128,7 @@ class DocumentEndpointIoTests(unittest.IsolatedAsyncioTestCase):
         reservation = SimpleNamespace(
             job=SimpleNamespace(id="job-1", status="pending"),
             document=SimpleNamespace(id="doc-1", canonical_name="manual.pdf"),
-            version=SimpleNamespace(id="version-1", version_number=1),
+            version=SimpleNamespace(id="version-1"),
             already_current=False,
         )
 
