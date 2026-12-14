@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
 
 
 _STABLE_ID_RE = re.compile(r"[a-z][a-z0-9_.:-]{0,127}")
@@ -187,7 +187,7 @@ class ToolArgsSummary:
         )
 
     @classmethod
-    def from_mapping(cls, arguments: Mapping[str, Any]) -> ToolArgsSummary:
+    def from_mapping(cls, arguments: object) -> ToolArgsSummary:
         """Summarize JSON-like arguments without retaining raw keys or values.
 
         Unsupported values, cycles, excessive depth, and oversized structures

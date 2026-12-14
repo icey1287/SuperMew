@@ -108,6 +108,7 @@ def test_unavailable_argument_summary_is_incomplete_and_denied() -> None:
     cyclic: dict[str, object] = {}
     cyclic["payload"] = cyclic
     summary = ToolArgsSummary.from_mapping(cyclic)
+    assert ToolArgsSummary.from_mapping(None) == ToolArgsSummary.unavailable()
 
     assert summary.complete is False
     result = ToolGuardrail().evaluate(_request(tool_args_summary=summary))

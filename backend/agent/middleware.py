@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
+    AgentState,
     ModelCallLimitMiddleware,
     ModelRequest,
+    ModelResponse,
     ToolCallLimitMiddleware,
     ToolCallRequest,
     hook_config,
 )
-from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
+from langchain.agents.middleware.model_call_limit import (
+    ModelCallLimitExceededError,
+    ModelCallLimitState,
+)
+from langchain.agents.middleware.tool_call_limit import ToolCallLimitState
+from langchain.tools import ToolRuntime
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -25,6 +32,8 @@ from langchain_core.messages import (
     merge_message_runs,
 )
 from langchain_core.messages.utils import count_tokens_approximately
+from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 from backend.agent.context import AgentRuntimeContext, RuntimeBudget
 from backend.core.errors import AppError, ErrorCode, public_error_from_exception
@@ -46,6 +55,10 @@ from backend.tools.contracts import ToolResultV1, new_tool_failure
 from backend.web_research.citations import WebSourceLedgerError
 
 
+ModelHandler = Callable[[ModelRequest], Awaitable[ModelResponse]]
+ToolHandler = Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]
+
+
 _WEB_TOOL_NAMES = frozenset({"web_fetch", "web_search"})
 _WEB_CONTEXT_BUDGET_ERROR = "WEB_TOOL_RESULT_CONTEXT_BUDGET_EXCEEDED"
 _FINAL_RESPONSE_INSTRUCTION = (
@@ -56,8 +69,10 @@ _FINAL_RESPONSE_INSTRUCTION = (
 )
 
 
-def _runtime_context(runtime) -> AgentRuntimeContext:
-    context = getattr(runtime, "context", None)
+def _runtime_context(
+    runtime: Runtime[AgentRuntimeContext] | ToolRuntime[AgentRuntimeContext],
+) -> AgentRuntimeContext:
+    context = runtime.context
     if not isinstance(context, AgentRuntimeContext):
         raise RuntimeError("AgentRuntimeContext is required")
     return context
@@ -94,7 +109,7 @@ def _message_text(message: BaseMessage) -> str:
     return str(content or "")
 
 
-def _typed_tool_result(response) -> ToolResultV1 | None:
+def _typed_tool_result(response: ToolMessage | Command) -> ToolResultV1 | None:
     content = getattr(response, "content", None)
     if not isinstance(content, str) or not content.startswith("{"):
         return None
@@ -243,9 +258,8 @@ def _truncate_message(message: BaseMessage, target_chars: int) -> BaseMessage:
     return message.model_copy(update={"content": text[:prefix_size] + marker})
 
 
-def _web_tool_result_has_sources(message: ToolMessage) -> bool:
-    result = _typed_tool_result(message)
-    if result is None or not result.success or not isinstance(result.data, dict):
+def _web_tool_result_has_sources(result: ToolResultV1) -> bool:
+    if not result.success or not isinstance(result.data, dict):
         return False
     sources = result.data.get("sources")
     return isinstance(sources, list) and bool(sources)
@@ -262,14 +276,14 @@ def _ordered_atomic_web_tool_results(
         if tool_call.get("id") and str(tool_call.get("name") or "") in _WEB_TOOL_NAMES
     }
     return [
-        (message.tool_call_id, _web_tool_result_has_sources(message))
+        (message.tool_call_id, _web_tool_result_has_sources(result))
         for message in messages
         if isinstance(message, ToolMessage)
         and (
             message.tool_call_id in web_call_ids
             or str(getattr(message, "name", "") or "") in _WEB_TOOL_NAMES
         )
-        and _typed_tool_result(message) is not None
+        and (result := _typed_tool_result(message)) is not None
     ]
 
 
@@ -430,7 +444,7 @@ def trim_messages_to_budget(
     estimated = estimate_request_tokens(
         system_messages, system_message=system_message, tools=tools
     )
-    recent = []
+    recent: list[list[BaseMessage]] = []
     for turn in reversed(turns):
         cost = estimate_request_tokens(turn)
         # 最新问题必须保留。中间有超长轮次时，仍可利用更早的完整对话。
@@ -470,7 +484,9 @@ def trim_messages_to_budget(
 
 
 class RequestContextMiddleware(AgentMiddleware):
-    async def abefore_agent(self, state, runtime):
+    async def abefore_agent(
+        self, state: AgentState, runtime: Runtime[AgentRuntimeContext]
+    ) -> None:
         context = _runtime_context(runtime)
         if context.user_id != context.request_context.user_id:
             raise RuntimeError("Agent user_id does not match request context")
@@ -479,7 +495,6 @@ class RequestContextMiddleware(AgentMiddleware):
         context.check_deadline()
         context.stream_writer = runtime.stream_writer
         context.record_trace("agent.started")
-        return None
 
     @staticmethod
     def _first_search(request: ModelRequest) -> AIMessage | None:
@@ -509,7 +524,9 @@ class RequestContextMiddleware(AgentMiddleware):
             ],
         )
 
-    async def awrap_model_call(self, request, handler):
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: ModelHandler
+    ) -> ModelResponse | AIMessage:
         return self._first_search(request) or await handler(request)
 
 
@@ -527,7 +544,9 @@ class RuntimeTracingMiddleware(AgentMiddleware):
         self.model_policy = model_policy
 
     @staticmethod
-    def _model_context(request, context: AgentRuntimeContext) -> ProviderCallContext:
+    def _model_context(
+        request: ModelRequest, context: AgentRuntimeContext
+    ) -> ProviderCallContext:
         request_deadline, cancellation = context.request_context.provider_runtime()
         deadlines = [
             value
@@ -565,13 +584,15 @@ class RuntimeTracingMiddleware(AgentMiddleware):
             attempts=max(attempts, getattr(exc, "attempts", 1)),
         )
 
-    async def awrap_model_call(self, request, handler):
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: ModelHandler
+    ) -> ModelResponse:
         context = _runtime_context(request.runtime)
         context.check_deadline()
         started = time.monotonic()
         attempts = 0
 
-        async def _invoke():
+        async def _invoke() -> ModelResponse:
             nonlocal attempts
             attempts += 1
             return await handler(request)
@@ -597,7 +618,9 @@ class RuntimeTracingMiddleware(AgentMiddleware):
         )
         return response
 
-    async def awrap_tool_call(self, request, handler):
+    async def awrap_tool_call(
+        self, request: ToolCallRequest, handler: ToolHandler
+    ) -> ToolMessage | Command:
         context = _runtime_context(request.runtime)
         context.check_deadline()
         started = time.monotonic()
@@ -745,7 +768,9 @@ class DynamicContextMiddleware(AgentMiddleware):
         (system,) = merge_message_runs(prompts, chunk_separator="\n\n")
         return request.override(system_message=system, messages=messages)
 
-    async def awrap_model_call(self, request, handler):
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: ModelHandler
+    ) -> ModelResponse:
         return await handler(self._override(request))
 
 
@@ -797,7 +822,9 @@ class ContextBudgetMiddleware(AgentMiddleware):
             )
         return request.override(messages=packed.messages)
 
-    async def awrap_model_call(self, request, handler):
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: ModelHandler
+    ) -> ModelResponse:
         return await handler(self._override(request))
 
 
@@ -813,7 +840,9 @@ def _tool_name(tool: Any) -> str:
 class AuditedToolCallLimitMiddleware(ToolCallLimitMiddleware):
     """LangChain 计算额度。两个限制都命中时，每个调用只回复和审计一次。"""
 
-    def after_model(self, state, runtime):
+    def after_model(
+        self, state: ToolCallLimitState, runtime: Runtime[AgentRuntimeContext]
+    ) -> dict[str, object] | None:
         update = super().after_model(state, runtime)
         if not update or not update.get("messages"):
             return update
@@ -856,7 +885,9 @@ class ToolPolicyMiddleware(AgentMiddleware):
         ]
         return request.override(tools=tools)
 
-    async def awrap_model_call(self, request, handler):
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: ModelHandler
+    ) -> ModelResponse:
         return await handler(self._override(request))
 
     @staticmethod
@@ -872,11 +903,9 @@ class ToolPolicyMiddleware(AgentMiddleware):
                 run_limit=context.budget.max_model_calls,
             )
         tool_name = str(request.tool_call.get("name") or "")
-        tool_call = dict(request.tool_call)
-        tool_call_id = str(tool_call.get("id") or "unknown")
+        tool_call_id = str(request.tool_call.get("id") or "unknown")
         if context.is_tool_allowed(tool_name):
             descriptor = context.tool_descriptor(tool_name)
-            arguments = tool_call.get("args")
             active_skill = context.active_skill_name()
             guardrail_request = ToolGuardrailRequest(
                 user_id=context.user_id,
@@ -886,7 +915,9 @@ class ToolPolicyMiddleware(AgentMiddleware):
                 run_id=context.run_id,
                 tool_name=tool_name,
                 tool_group=getattr(descriptor, "group", None),
-                tool_args_summary=ToolArgsSummary.from_mapping(arguments),
+                tool_args_summary=ToolArgsSummary.from_mapping(
+                    request.tool_call.get("args")
+                ),
                 active_skill=active_skill,
                 active_skill_registered=active_skill is not None,
                 active_skill_scope_allows=(
@@ -985,7 +1016,9 @@ class ToolPolicyMiddleware(AgentMiddleware):
             status="error",
         )
 
-    async def awrap_tool_call(self, request, handler):
+    async def awrap_tool_call(
+        self, request: ToolCallRequest, handler: ToolHandler
+    ) -> ToolMessage | Command:
         denied = self._deny(request)
         return denied if denied is not None else await handler(request)
 
@@ -1027,13 +1060,17 @@ class LoopDetectionMiddleware(AgentMiddleware):
             status="error",
         )
 
-    async def awrap_tool_call(self, request, handler):
+    async def awrap_tool_call(
+        self, request: ToolCallRequest, handler: ToolHandler
+    ) -> ToolMessage | Command:
         blocked = self._check(request)
         return blocked if blocked is not None else await handler(request)
 
 
 class TerminalResponseMiddleware(AgentMiddleware):
-    async def aafter_agent(self, state, runtime):
+    async def aafter_agent(
+        self, state: AgentState, runtime: Runtime[AgentRuntimeContext]
+    ) -> dict[str, list[AIMessage]] | None:
         context = _runtime_context(runtime)
         messages = state.get("messages")
         if not messages or not isinstance(messages[-1], AIMessage):
@@ -1071,7 +1108,9 @@ class RunModelCallLimitMiddleware(ModelCallLimitMiddleware):
     """有待澄清的问题时，在下一轮模型调用之前结束图。"""
 
     @hook_config(can_jump_to=["end"])
-    def before_model(self, state, runtime):
+    def before_model(
+        self, state: ModelCallLimitState, runtime: Runtime[AgentRuntimeContext]
+    ) -> dict[str, object] | None:
         if _runtime_context(runtime).request_context.has_pending_clarification():
             return {"jump_to": "end"}
         return super().before_model(state, runtime)
