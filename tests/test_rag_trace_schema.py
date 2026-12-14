@@ -111,6 +111,13 @@ class RagTraceSchemaTests(unittest.TestCase):
         self.assertEqual(3, chunk["chunk_level"])
         self.assertNotIn("private_metadata", chunk)
 
+    def test_missing_filename_or_invalid_chunk_cannot_be_silently_dropped(self):
+        for invalid in (None, 0, {"text": "evidence"}, {"filename": ""}):
+            with self.subTest(chunk=invalid), self.assertRaises(ValidationError):
+                normalize_rag_trace(
+                    {"sub_traces": [{"initial_retrieved_chunks": [invalid]}]}
+                )
+
     def test_retrieved_chunk_requires_complete_document_version_identity(self):
         with self.assertRaises(ValidationError):
             normalize_rag_trace(
