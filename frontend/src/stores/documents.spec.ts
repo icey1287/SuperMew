@@ -163,6 +163,26 @@ describe('document upload polling', () => {
     expect(api.get).toHaveBeenCalledWith('/documents/upload/jobs/job-upload-new');
   });
 
+  it('restores the last failure with confirmed counts without polling or estimating', async () => {
+    const store = useDocumentStore();
+    const failed = createUploadJob({
+      filename: '民法典.pdf',
+      status: 'failed',
+      current_step: 'vector_store',
+      processed_chunks: 100,
+      total_chunks: 238,
+      message: '入库失败，向量计算超时（PROVIDER_TIMEOUT）',
+    });
+    vi.mocked(api.get).mockResolvedValueOnce({ data: [failed] });
+    await store.restoreDurableUploadJob();
+
+    expect(store.uploadProgress).toContain('PROVIDER_TIMEOUT');
+    expect(store.uploadFilename).toBe('民法典.pdf');
+    expect(store.vectorProgress).toMatchObject({ written: 100, total: 238, measuring: false });
+    expect(store.isUploading).toBe(false);
+    expect(store.uploadPollTimer).toBeNull();
+  });
+
   it('lets a newer terminal upload job fence an older active job for the same document', async () => {
     const store = useDocumentStore();
     vi.mocked(api.get).mockResolvedValue({
@@ -449,6 +469,16 @@ describe('document upload polling', () => {
     const store = useDocumentStore();
     vi.mocked(api.get).mockRejectedValue(new TypeError('offline'));
 
+    store.syncUploadJob(
+      createUploadJob({
+        current_step: 'vector_store',
+        total_chunks: 238,
+        encoded_chunks: 8,
+        chunks_per_second: 2,
+        eta_seconds: 115,
+      })
+    );
+    expect(store.vectorProgress?.measuring).toBe(true);
     store.isUploading = true;
     store.startUploadJobPolling('job_upload_1');
     await flushPromises();
@@ -457,6 +487,7 @@ describe('document upload polling', () => {
     expect(store.uploadPollTimer).not.toBeNull();
     expect(store.uploadProgress).toContain('后台任务仍在继续');
     expect(store.uploadProgress).toContain('自动重试');
+    expect(store.vectorProgress).toBeNull();
   });
 
   it('keeps tracking a deletion when only progress transport fails', async () => {

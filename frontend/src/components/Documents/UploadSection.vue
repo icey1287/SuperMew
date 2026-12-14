@@ -19,28 +19,28 @@
     <button
       type="button"
       class="upload-dropzone"
+      :disabled="documentStore.isUploading"
       @click="triggerFileSelect"
       @dragover.prevent
       @drop.prevent="onFileDrop"
     >
       <span class="dropzone-icon"><i class="fa-solid fa-arrow-up-from-bracket"></i></span>
-      <strong>{{
-        documentStore.selectedFile ? documentStore.selectedFile.name : '拖放文件到这里'
-      }}</strong>
-      <span>
-        {{
-          documentStore.selectedFile
-            ? formatFileSize(documentStore.selectedFile.size)
-            : '或点击选择 PDF、Word、Excel、HTML 文件'
-        }}
-      </span>
+      <strong>{{ uploadName || '拖放文件到这里' }}</strong>
+      <span v-if="documentStore.selectedFile">{{
+        formatFileSize(documentStore.selectedFile.size)
+      }}</span>
+      <span v-else-if="documentStore.isUploading">正在处理此文件</span>
+      <span v-else>或点击选择 PDF、Word、Excel、HTML 文件</span>
     </button>
 
     <div v-if="documentStore.selectedFile" class="selected-file">
       <span class="selected-file-icon"><i class="fa-regular fa-file-lines"></i></span>
       <span class="selected-file-copy">
         <strong>{{ documentStore.selectedFile.name }}</strong>
-        <small>{{ formatFileSize(documentStore.selectedFile.size) }} · 等待上传</small>
+        <small
+          >{{ formatFileSize(documentStore.selectedFile.size)
+          }}{{ waiting ? ' · 等待上传' : '' }}</small
+        >
       </span>
       <button
         type="button"
@@ -63,8 +63,20 @@
     >
       <button type="button" class="upload-progress-header" @click="onToggleCollapse">
         <span>
+          <strong v-if="!uploadName && documentStore.uploadFilename">{{
+            documentStore.uploadFilename
+          }}</strong>
           <strong>{{ documentStore.uploadProgress || '上传进度' }}</strong>
-          <small>{{ completedSteps }} / {{ documentStore.uploadSteps.length }} 个阶段完成</small>
+          <template v-if="vectors">
+            <small
+              >已计算 {{ vectors.encoded }} / {{ vectors.total }} · 已写入 {{ vectors.written }} /
+              {{ vectors.total }}</small
+            >
+            <small v-if="vectors.measuring">{{ estimate }}</small>
+          </template>
+          <small v-else
+            >{{ completedSteps }} / {{ documentStore.uploadSteps.length }} 个阶段完成</small
+          >
         </span>
         <span class="upload-toggle">
           {{ documentStore.uploadProgressCollapsed ? '展开' : '收起' }}
@@ -118,11 +130,32 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { storeToRefs } from 'pinia';
 import { useDocumentStore } from '@/stores/documents';
 import type { UploadStep } from '@/types/document';
 
 const documentStore = useDocumentStore();
 const fileInputRef = ref<HTMLInputElement | null>(null);
+const { vectorProgress: vectors } = storeToRefs(documentStore);
+const uploadName = computed(
+  () =>
+    documentStore.selectedFile?.name || (documentStore.isUploading && documentStore.uploadFilename)
+);
+const waiting = computed(() => !documentStore.isUploading && !documentStore.activeUploadJobId);
+
+function formatRemaining(seconds: number) {
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+const estimate = computed(() => {
+  const { speed, eta } = vectors.value ?? {};
+  if (!speed || eta == null) return '速度和剩余时间估算中';
+  const rate = speed < 0.01 ? '< 0.01' : speed.toFixed(2);
+  return `${rate} 片段/秒 · 预计剩余 ${formatRemaining(eta)}`;
+});
 
 const completedSteps = computed(
   () => documentStore.uploadSteps.filter((step) => step.status === 'completed').length
@@ -133,7 +166,10 @@ const triggerFileSelect = () => {
 };
 
 const setSelectedFile = (file: File) => {
+  if (documentStore.isUploading) return;
   documentStore.selectedFile = file;
+  documentStore.uploadFilename = '';
+  documentStore.vectorProgress = null;
   documentStore.uploadProgress = '';
   documentStore.uploadSteps = documentStore.createUploadSteps();
   documentStore.uploadProgressCollapsed = false;
@@ -141,8 +177,9 @@ const setSelectedFile = (file: File) => {
 };
 
 const onFileSelect = (event: Event) => {
-  const files = (event.target as HTMLInputElement).files;
-  if (files?.length) setSelectedFile(files[0]);
+  const input = event.target as HTMLInputElement;
+  if (input.files?.length) setSelectedFile(input.files[0]);
+  input.value = '';
 };
 
 const onFileDrop = (event: DragEvent) => {

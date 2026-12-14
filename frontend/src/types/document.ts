@@ -47,7 +47,10 @@ export interface UploadJob {
   current_step?: string;
   message: string;
   total_chunks?: number;
+  encoded_chunks?: number;
   processed_chunks?: number;
+  chunks_per_second?: number | null;
+  eta_seconds?: number | null;
   error?: string | null;
   attempts?: number;
   max_attempts?: number;
