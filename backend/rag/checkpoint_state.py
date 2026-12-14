@@ -1,6 +1,6 @@
 """HITL 快照只在恢复所需的时间内独立保留检索正文。"""
 
-import json
+from copy import deepcopy
 
 from sqlalchemy.orm import Session
 
@@ -12,13 +12,9 @@ from backend.schemas.rag import TRACE_CHUNK_FIELDS
 _RAG_TRACE_BULK_FIELDS = {*TRACE_CHUNK_FIELDS, "sub_traces"}
 
 
-def jsonable(value):
-    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
-
-
 def compact_hitl_state(state: dict) -> dict:
     compact = dict(state)
-    for key in ("docs", "context", "sub_results"):
+    for key in ("docs", "sub_results"):
         compact.pop(key, None)
     trace = state.get("rag_trace")
     if isinstance(trace, dict):
@@ -27,25 +23,42 @@ def compact_hitl_state(state: dict) -> dict:
             for key, value in trace.items()
             if key not in _RAG_TRACE_BULK_FIELDS
         }
-    return jsonable(compact)
+    return compact
 
 
 def compact_resume_result(state: dict) -> dict:
+    """只合并完全相同的列表。澄清后若发生改写，两次召回必须可以分别查看。"""
     compact = compact_hitl_state(state)
-    compact["docs"] = jsonable(state.get("docs") or [])
+    docs = state["docs"]
+    compact["docs"] = docs
+    shared = []
+    trace = state["rag_trace"]
+    for field in TRACE_CHUNK_FIELDS:
+        if field not in trace:
+            continue
+        if trace[field] == docs:
+            shared.append(field)
+        else:
+            compact["rag_trace"][field] = trace[field]
+    compact["shared_chunk_fields"] = shared
     return compact
 
 
 def restore_resume_result(state: dict) -> dict:
-    restored = dict(state)
-    docs = list(restored.get("docs") or [])
-    if docs:
-        trace = dict(restored.get("rag_trace") or {})
-        trace.setdefault("retrieved_chunks", docs)
-        if trace.get("hitl_resumed"):
-            trace.setdefault("hitl_targeted_retrieved_chunks", docs)
-        restored["rag_trace"] = trace
-    return restored
+    result = dict(state)
+    trace = dict(result["rag_trace"])
+    for field in result.pop("shared_chunk_fields"):
+        trace[field] = result["docs"]
+    result["rag_trace"] = trace
+    return result
+
+
+def _evidence_pairs(state: dict, trace: dict):
+    """按检索阶段配对断点和最终消息中的引文，保持各自的排名。"""
+    yield state["docs"], trace.get("retrieved_chunks", [])
+    for field in TRACE_CHUNK_FIELDS:
+        if field in state["rag_trace"]:
+            yield state["rag_trace"][field], trace.get(field, [])
 
 
 def link_final_evidence(db: Session, message: Message) -> None:
@@ -67,24 +80,23 @@ def link_final_evidence(db: Session, message: Message) -> None:
     if not checkpoint or checkpoint.next_nodes_json:
         return
     state = checkpoint.state_json
-    docs = state.get("docs") or []
-    if len(docs) != len(chunks):
-        return
-    for doc, chunk in zip(docs, chunks, strict=True):
-        if not doc.get("text") or any(
-            doc.get(k) != chunk.get(k)
-            for k in ("document_version_id", "chunk_id", "text")
-        ):
+    linked = deepcopy(state)
+    for docs, published in _evidence_pairs(linked, trace):
+        if len(docs) != len(published):
             return
-    checkpoint.state_json = {
-        **state,
-        "evidence_message_id": message.id,
-        "docs": [{key: v for key, v in doc.items() if key != "text"} for doc in docs],
-    }
+        for doc, chunk in zip(docs, published, strict=True):
+            if not doc.get("text") or any(
+                doc[k] != chunk.get(k)
+                for k in ("document_version_id", "chunk_id", "text")
+            ):
+                return
+            del doc["text"]
+    linked["evidence_message_id"] = message.id
+    checkpoint.state_json = linked
 
 
 def read_resume_state(db: Session, run: Run, checkpoint: RunCheckpoint) -> dict:
-    state = jsonable(checkpoint.state_json)
+    state = deepcopy(checkpoint.state_json)
     message_id = state.pop("evidence_message_id", None)
     if message_id is None:
         return state
@@ -98,19 +110,19 @@ def read_resume_state(db: Session, run: Run, checkpoint: RunCheckpoint) -> dict:
         )
         .scalar()
     )
-    chunks = (trace or {}).get("retrieved_chunks") or []
-    docs = state["docs"]
-    if len(chunks) != len(docs):
-        raise AppError(
-            ErrorCode.RUN_STATE_CONFLICT, "HITL 引文快照缺失", status_code=409
-        )
-    for doc, chunk in zip(docs, chunks, strict=True):
-        if (
-            doc["chunk_id"] != chunk["chunk_id"]
-            or doc["document_version_id"] != chunk["document_version_id"]
-        ):
+    for docs, published in _evidence_pairs(state, trace or {}):
+        if len(docs) != len(published):
             raise AppError(
-                ErrorCode.RUN_STATE_CONFLICT, "HITL 引文版本不一致", status_code=409
+                ErrorCode.RUN_STATE_CONFLICT, "HITL 引文快照缺失", status_code=409
             )
-        doc["text"] = chunk["text"]
+        for doc, chunk in zip(docs, published, strict=True):
+            if (
+                doc["chunk_id"] != chunk["chunk_id"]
+                or doc["document_version_id"] != chunk["document_version_id"]
+                or not chunk.get("text")
+            ):
+                raise AppError(
+                    ErrorCode.RUN_STATE_CONFLICT, "HITL 引文版本不一致", status_code=409
+                )
+            doc["text"] = chunk["text"]
     return state

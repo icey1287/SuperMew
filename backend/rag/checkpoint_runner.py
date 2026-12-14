@@ -18,7 +18,6 @@ from backend.infra.database import SessionLocal
 from backend.rag.checkpoint_state import (
     compact_hitl_state,
     compact_resume_result,
-    jsonable,
     read_resume_state,
     restore_resume_result,
 )
@@ -174,7 +173,7 @@ class HitlCheckpointRepository:
                     checkpoint_id=checkpoint_id,
                     hitl_token=hitl_token,
                     interrupt_id=interrupt_id,
-                    state_json=jsonable(state),
+                    state_json=state,
                     next_nodes_json=list(next_nodes),
                     created_at=utcnow(),
                     updated_at=utcnow(),
@@ -208,7 +207,7 @@ class HitlCheckpointRepository:
                     data={
                         "hitl_token": hitl_token,
                         "checkpoint_id": checkpoint_id,
-                        **jsonable(interrupt_value),
+                        **interrupt_value,
                     },
                 )
                 return CheckpointPause(
@@ -420,7 +419,7 @@ class HitlCheckpointRepository:
                     checkpoint_id=checkpoint.checkpoint_id,
                     thread_id=thread.thread_id,
                     answer=clean_answer,
-                    state=jsonable(checkpoint.state_json),
+                    state=dict(checkpoint.state_json),
                     next_nodes=tuple(checkpoint.next_nodes_json or ()),
                     fencing_token=run.fencing_token,
                     already_consumed=False,
@@ -650,7 +649,7 @@ class CheckpointedRagRunner:
         assert_checkpoint_tenant(state, context)
         if not consumed.should_resume or not consumed.next_nodes:
             return RagRunOutcome(
-                result=restore_resume_result(state),
+                result=state if consumed.next_nodes else restore_resume_result(state),
                 fencing_token=consumed.fencing_token,
             )
         with bind_rag_runtime_context(context):

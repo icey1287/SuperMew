@@ -35,7 +35,7 @@ class NativeCheckpointGraphTests(unittest.TestCase):
     )
 
     @staticmethod
-    def _pipeline(*, clarify_rounds: int):
+    def _pipeline(*, clarify_rounds: int, rewrite: bool = False):
         calls = {"complexity": 0, "retrieve": [], "grade": 0}
 
         def retrieve(query, top_k=5):
@@ -58,6 +58,12 @@ class NativeCheckpointGraphTests(unittest.TestCase):
                     "missing_slots": ["角色名"],
                     "hitl_prompt": "请补充角色名",
                     "hitl_options": ["丹瑾", "丹恒"],
+                }
+            if rewrite and calls["grade"] == clarify_rounds + 1:
+                return {
+                    "relevance": "weak",
+                    "answerability": "partial",
+                    "route": "rewrite",
                 }
             return {
                 "relevance": "strong",
@@ -500,7 +506,15 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
             self.assertEqual(0, db.query(RunCheckpoint).count())
 
     def test_runner_rebuild_resumes_from_run_checkpoint_after_process_change(self):
-        pipeline, calls = NativeCheckpointGraphTests._pipeline(clarify_rounds=1)
+        self._check_resume(rewrite=False)
+
+    def test_replayed_hitl_keeps_targeted_and_rewritten_evidence_distinct(self):
+        self._check_resume(rewrite=True)
+
+    def _check_resume(self, *, rewrite):
+        pipeline, calls = NativeCheckpointGraphTests._pipeline(
+            clarify_rounds=1, rewrite=rewrite
+        )
         self.threads.create_thread(username="alice", thread_id="thread-runner")
         reservation = self.run_service.create_run(
             username="alice",
@@ -574,10 +588,25 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                 )
                 # 回答流完成前，重启必须能从 checkpoint 取回完整证据。
                 self.assertEqual(resumed.result["docs"], replayed.result["docs"])
+                trace = resumed.result["rag_trace"]
+                if rewrite:
+                    self.assertNotEqual(
+                        trace["hitl_targeted_retrieved_chunks"],
+                        trace["rewrite_retrieved_chunks"],
+                    )
+                self.assertEqual(trace, replayed.result["rag_trace"])
                 with self.Session() as db:
                     state = db.query(RunCheckpoint).one().state_json
                     self.assertNotIn("model_snapshot", state)
                     self.assertEqual(resumed.result["docs"], state["docs"])
+                    self.assertEqual(
+                        1,
+                        json.dumps(state, ensure_ascii=False).count(
+                            json.dumps(
+                                resumed.result["docs"][0]["text"], ensure_ascii=False
+                            )
+                        ),
+                    )
 
                 final = self.run_service.complete_run(
                     run_id=claimed.id,
@@ -591,6 +620,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                         final.assistant_message_id, state["evidence_message_id"]
                     )
                     self.assertNotIn("text", state["docs"][0])
+                    self.assertNotIn("evidence for", json.dumps(state))
                 after_final = runner3.resume(
                     username="alice",
                     run_id=claimed.id,
@@ -602,6 +632,7 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
                     preflight=lambda _state: None,
                 )
                 self.assertEqual(resumed.result["docs"], after_final.result["docs"])
+                self.assertEqual(trace, after_final.result["rag_trace"])
         finally:
             context.close()
 
@@ -611,8 +642,8 @@ class NativeCheckpointRepositoryTests(unittest.TestCase):
         self.assertEqual("answerable", resumed.result["retrieval_status"])
         self.assertEqual("answerable", replayed.result["retrieval_status"])
         self.assertEqual(1, calls["complexity"])
-        self.assertEqual(2, len(calls["retrieve"]))
-        self.assertEqual(2, calls["grade"])
+        self.assertEqual(3 if rewrite else 2, len(calls["retrieve"]))
+        self.assertEqual(len(calls["retrieve"]), calls["grade"])
         self.assertEqual(NativeCheckpointGraphTests.QUESTION, calls["retrieve"][0])
         self.assertIn("丹瑾", calls["retrieve"][1])
         self.assertEqual(
