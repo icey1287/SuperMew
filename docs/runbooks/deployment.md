@@ -124,20 +124,3 @@ uv run --frozen python -m backend.auth.cleanup
 ```
 
 命令只删除自然过期且已超过 `AUTH_REFRESH_LEDGER_RETENTION_DAYS` 的记录。
-
-## 旧密码哈希迁移检查
-
-新注册和新密码始终写入 PBKDF2-SHA256。为保留既有账号，登录边界目前仍只读验证历史 bcrypt /
-bcrypt-sha256 哈希，并在成功签发凭据的同一事务中改写为 PBKDF2。这是一次性数据迁移，不是第二
-套认证或会话 Interface。
-
-发布后可只统计格式，不读取或导出具体哈希：
-
-```sql
-SELECT
-  count(*) FILTER (WHERE password_hash LIKE 'pbkdf2_sha256$%') AS current_count,
-  count(*) FILTER (WHERE password_hash NOT LIKE 'pbkdf2_sha256$%') AS legacy_count
-FROM users;
-```
-
-在所有环境 `legacy_count=0` 或遗留账号已完成受控密码重置之前，不要删除该迁移读取器。
