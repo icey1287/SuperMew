@@ -1357,6 +1357,21 @@ class RagShortCircuitTests(unittest.TestCase):
 
         self.assertEqual(ProviderCode.EMBEDDING_UNAVAILABLE, raised.exception.code)
 
+    def test_sub_agent_emits_only_its_own_result_without_mutating_input(self):
+        pipeline = load_pipeline(
+            retrieve_documents=lambda query, top_k: {"docs": [], "meta": _meta(0)}
+        )
+        state = pipeline._initial_state(
+            "子问题", tenant_id="tenant-a", is_sub_agent=True
+        )
+        state["sub_results"] = [{"question": "另一分支"}]
+        update = pipeline.rag_sub_agent(state, self.runtime)
+
+        self.assertEqual({"sub_results"}, set(update))
+        self.assertEqual(["子问题"], [row["question"] for row in update["sub_results"]])
+        self.assertEqual([{"question": "另一分支"}], state["sub_results"])
+        self.assertIsNone(state["rag_trace"])
+
     def test_complex_preserves_sub_agent_hitl_when_no_docs_can_be_synthesized(self):
         def retrieve(query, top_k=5):
             return {
@@ -1395,7 +1410,8 @@ class RagShortCircuitTests(unittest.TestCase):
         self.assertEqual([], result.get("docs"))
         self.assertEqual("needs_clarification", result.get("retrieval_status"))
         self.assertEqual("clarify", result.get("route"))
-        self.assertIn("具体指什么", result.get("hitl_prompt", ""))
+        self.assertEqual("请说明你说的它具体指什么。", result["hitl_prompt"])
+        self.assertEqual(2, len(result["sub_results"]))
 
 
 if __name__ == "__main__":
