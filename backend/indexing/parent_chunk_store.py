@@ -317,8 +317,7 @@ class ParentChunkStore:
         document_version_id: str,
         index_version: str | None = None,
     ) -> int:
-        db = SessionLocal()
-        try:
+        with SessionLocal() as db:
             return self._version_query(
                 db,
                 tenant_id=tenant_id,
@@ -327,8 +326,6 @@ class ParentChunkStore:
                 document_version_id=document_version_id,
                 index_version=index_version,
             ).count()
-        finally:
-            db.close()
 
     def verify_version(
         self,
@@ -416,8 +413,7 @@ class ParentChunkStore:
     ) -> int:
         """精确删除一个版本；缓存先删，失败时保留 DB 真相供重试。"""
 
-        db = SessionLocal()
-        try:
+        with SessionLocal.begin() as db:
             query = self._version_query(
                 db,
                 tenant_id=tenant_id,
@@ -426,16 +422,11 @@ class ParentChunkStore:
                 document_version_id=document_version_id,
                 index_version=index_version,
             )
-            rows = query.all()
-            chunk_ids = [row.chunk_id for row in rows]
+            chunk_ids = [
+                chunk_id for (chunk_id,) in query.with_entities(ParentChunk.chunk_id)
+            ]
             if not chunk_ids:
                 return 0
             cache.delete_strict(*(self._cache_key(chunk_id) for chunk_id in chunk_ids))
             query.delete(synchronize_session=False)
-            db.commit()
             return len(chunk_ids)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()

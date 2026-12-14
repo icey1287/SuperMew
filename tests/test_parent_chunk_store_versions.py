@@ -455,6 +455,26 @@ class ParentChunkStoreVersionTests(unittest.TestCase):
         self.assertEqual(("chunk-2",), mismatch.unexpected_ids)
         self.assertEqual(("chunk-2",), mismatch.metadata_mismatch_ids)
 
+    def test_version_cleanup_reads_only_ids_and_invalidates_both_levels(self):
+        root, child = self._same_text_pair("retiring")
+        self.store.upsert_documents([root, child])
+        statements = []
+        event.listen(
+            self.engine,
+            "before_cursor_execute",
+            lambda _c, _u, stmt, *_: statements.append(stmt),
+        )
+        deleted = self.store.delete_by_version(
+            tenant_id="tenant-1",
+            knowledge_base_id="kb-1",
+            document_id="doc-1",
+            document_version_id="version-1",
+            index_version="v2",
+        )
+        self.assertEqual(2, deleted)
+        self.assertFalse(self.cache.values)
+        self.assertNotIn("parent_chunks.text", " ".join(statements))
+
     def test_cache_delete_failure_keeps_db_rows_for_idempotent_retry(self):
         rows = [parent_chunk("target-1"), parent_chunk("target-2")]
         with self.session_factory() as db:
