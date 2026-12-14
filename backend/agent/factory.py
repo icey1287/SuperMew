@@ -32,7 +32,6 @@ from backend.skills import (
     SkillRegistryError,
 )
 from backend.tools.catalog import configured_secret_names, tool_registry
-from backend.tools.control import make_control_tool_overrides
 from backend.tools.registry import ToolAccess, ToolRegistry
 
 
@@ -339,10 +338,7 @@ class AgentRuntimeFactory:
             approved_tools=approved_tools,
             allowed_network_policies=allowed_network_policies,
         )
-        holder: dict[str, object] = {}
         overrides = dict(tool_overrides or {})
-        for name, adapter in make_control_tool_overrides(holder).items():
-            overrides.setdefault(name, adapter)
         tool_session = self.tools.bind(
             request_context,
             access,
@@ -380,12 +376,6 @@ class AgentRuntimeFactory:
             expected_pin=pinned_skill,
             on_activate=_record_activation,
             on_tools_changed=_apply_skill_scope,
-        )
-        holder.update(
-            {
-                "skill_session": skill_session,
-                "tool_session": tool_session,
-            }
         )
         context.tool_session = tool_session
         context.skill_session = skill_session

@@ -13,6 +13,7 @@ from backend.core.settings import (
     WebResearchSettings,
 )
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
+from backend.tools.control import describe_skill, tool_search
 from backend.tools.registry import (
     ToolDescriptor,
     ToolExposure,
@@ -100,13 +101,6 @@ class WebFetchInput(_StrictInput):
 
 
 _STRING_OUTPUT_SCHEMA = {"type": "string"}
-
-
-def _control_placeholder(name: str):
-    def build(_request_context):
-        raise RuntimeError(f"control tool {name} requires a request-owned override")
-
-    return build
 
 
 def _knowledge_placeholder(_request_context):
@@ -212,7 +206,7 @@ def build_default_tool_registry(
                 {"skill_name", "skill_version", "activation_source"}
             ),
         ),
-        _control_placeholder("describe_skill"),
+        lambda _: describe_skill,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(
@@ -234,7 +228,7 @@ def build_default_tool_registry(
             resource_scope="none",
             observability_metadata_keys=frozenset({"revealed_count"}),
         ),
-        _control_placeholder("tool_search"),
+        lambda _: tool_search,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(

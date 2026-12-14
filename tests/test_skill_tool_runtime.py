@@ -29,6 +29,7 @@ from backend.core.errors import AppError, ErrorCode
 from backend.skills import SkillAccess, SkillPin, SkillRegistry
 from backend.tools.catalog import build_default_tool_registry
 from backend.tools.contracts import TOOL_RESULT_V1_SCHEMA
+from backend.tools.control import describe_skill, tool_search
 from backend.tools.registry import ToolDescriptor, ToolExposure, ToolRegistry
 from tests.support import TEST_MODEL_SNAPSHOT, stream_result
 
@@ -155,13 +156,6 @@ def _descriptor(
     )
 
 
-def _control_placeholder(name: str):
-    def build(_request_context):
-        raise AssertionError(f"{name} must be replaced by its Run-owned Adapter")
-
-    return build
-
-
 def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -172,7 +166,7 @@ def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
             group="registry-control",
             output_schema=TOOL_RESULT_V1_SCHEMA,
         ),
-        _control_placeholder("describe_skill"),
+        lambda _: describe_skill,
         exposure=ToolExposure.CONTROL,
     )
     registry.register(
@@ -183,7 +177,7 @@ def _registry_with_deferred_sql(calls: list[str]) -> ToolRegistry:
             group="registry-control",
             output_schema=TOOL_RESULT_V1_SCHEMA,
         ),
-        _control_placeholder("tool_search"),
+        lambda _: tool_search,
         exposure=ToolExposure.CONTROL,
     )
 
