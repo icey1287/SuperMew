@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend.security.origins import canonical_http_origin
@@ -42,6 +42,8 @@ class ApplicationSettings(_EnvSettings):
 
 
 class ModelSettings(_EnvSettings):
+    model_config = SettingsConfigDict(str_strip_whitespace=True)
+
     api_key: SecretStr = Field(default=SecretStr(""), validation_alias="ARK_API_KEY")
     base_url: str = Field(default="", validation_alias="BASE_URL")
     answer_model: str = Field(default="", validation_alias="MODEL")
@@ -54,6 +56,12 @@ class ModelSettings(_EnvSettings):
         le=600,
         validation_alias="MODEL_TIMEOUT_SECONDS",
     )
+
+    @model_validator(mode="after")
+    def resolve_optional_models(self) -> "ModelSettings":
+        self.fast_model = self.fast_model or self.answer_model
+        self.grade_model = self.grade_model or self.answer_model
+        return self
 
 
 class RagSettings(_EnvSettings):
@@ -106,6 +114,8 @@ class RagSettings(_EnvSettings):
 
 
 class EmbeddingSettings(_EnvSettings):
+    model_config = SettingsConfigDict(env_prefix="EMBEDDING_", env_ignore_empty=True)
+
     model: str = Field(
         default="ibm-granite/granite-embedding-97m-multilingual-r2",
         validation_alias="EMBEDDING_MODEL",
@@ -192,6 +202,8 @@ def _is_placeholder(value: str) -> bool:
 
 
 class RerankSettings(_EnvSettings):
+    model_config = SettingsConfigDict(env_prefix="RERANK_")
+
     model: str = Field(default="", validation_alias="RERANK_MODEL")
     binding_host: str = Field(default="", validation_alias="RERANK_BINDING_HOST")
     api_key: SecretStr = Field(
@@ -1007,6 +1019,8 @@ class AppSettings(BaseModel):
 
     def validate_startup(self) -> None:
         problems: list[str] = []
+        if not self.models.answer_model:
+            problems.append("请在 .env 中配置主模型 MODEL")
         secret = self.security.jwt_secret_key.get_secret_value().strip()
         if len(secret) < 32 or secret.lower() in _WEAK_SECRETS:
             problems.append("JWT_SECRET_KEY 必须是至少 32 字符的随机密钥")

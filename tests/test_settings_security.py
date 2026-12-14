@@ -69,6 +69,14 @@ def make_settings(
 
 
 class SettingsSecurityTests(unittest.TestCase):
+    def test_fast_and_grade_models_cannot_replace_the_required_answer_model(self):
+        settings = make_settings(secret="x" * 40)
+        settings.models = ModelSettings(
+            _env_file=None, MODEL=" ", FAST_MODEL="fast", GRADE_MODEL="grade"
+        )
+        with self.assertRaisesRegex(ValueError, "MODEL"):
+            settings.validate_startup()
+
     def test_agent_model_call_budget_defaults_to_five_calls(self):
         self.assertEqual(5, AgentSettings(_env_file=None).max_model_calls)
 

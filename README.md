@@ -24,14 +24,14 @@ openssl rand -hex 32
 
 编辑本机 `.env`。把刚生成的随机值填给 `JWT_SECRET_KEY`，再单独生成一个值作为 `ADMIN_INVITE_CODE`，用于注册管理知识库的账号。留空会关闭管理员注册。模型密钥填入 `ARK_API_KEY`，不要把密钥写进前端、示例文件或 Git。
 
-[配置模板](.env.example)给出了 Intern 服务的示例。`MODEL`、`FAST_MODEL` 和 `GRADE_MODEL` 分别是 Answer、Fast 和 Grader 首次初始化的默认值。
+[配置模板](.env.example)中的模型名均留空。对话只需指定 `MODEL`。规划和改写使用 `FAST_MODEL`，证据评分使用 `GRADE_MODEL`，两项分别留空时都使用主模型。下面是使用 Intern 服务的例子。
 
 ```dotenv
 BASE_URL=https://discovery-api.intern-ai.org.cn/v1
 MODEL=deepseek-v4.1-flash-1017
-FAST_MODEL=deepseek-v4.1-flash-1017
-GRADE_MODEL=deepseek-v4.1-flash-1017
-SYSTEM_ONE_MODEL=intern-decision-4b
+FAST_MODEL=
+GRADE_MODEL=
+SYSTEM_ONE_MODEL=
 ```
 
 已有模型分配请在「模型中心」切换。一次 Run 开始时会固定模型快照，澄清恢复和重试继续使用该快照。如果换到不支持 `/v1/systemone` 的服务，请将 `SYSTEM_ONE_MODEL` 留空。[模型分工与调用条件](docs/adr/0024-model-control.md)

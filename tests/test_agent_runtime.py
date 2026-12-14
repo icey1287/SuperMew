@@ -222,9 +222,9 @@ class ModelRegistryTests(unittest.TestCase):
             max_retries=0,
             timeout=12.5,
         )
-        with self.assertRaises(AppError) as raised:
-            registry.get(ModelRole.GRADER, snapshot=snapshot)
-        self.assertEqual(ErrorCode.MODEL_UNAVAILABLE, raised.exception.code)
+        registry.get(ModelRole.GRADER, snapshot=snapshot)
+        self.assertEqual(initializer.call_args.kwargs["model"], "answer-model")
+        self.assertEqual(initializer.call_args.kwargs["temperature"], 0.0)
 
     def test_deepseek_flash_uses_non_thinking_mode_on_the_intern_endpoint(self):
         initializer = Mock(return_value=object())
