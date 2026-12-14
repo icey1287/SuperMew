@@ -6,6 +6,7 @@ from typing import Callable
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.query import RowReturningQuery
 
 from backend.core.errors import AppError, ErrorCode
 from backend.db.models import (
@@ -163,7 +164,7 @@ class RunEventJournal:
             db.close()
 
     @staticmethod
-    def _events(db: Session):
+    def _events(db: Session) -> RowReturningQuery[tuple[RunEvent, str, Message | None]]:
         return (
             db.query(RunEvent, Thread.thread_id, Message)
             .select_from(RunEvent)

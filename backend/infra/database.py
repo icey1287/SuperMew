@@ -5,7 +5,7 @@ from pathlib import Path
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine
+from sqlalchemy import Connection, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from backend.core.settings import PROJECT_ROOT, get_settings
@@ -30,7 +30,7 @@ def alembic_config(database_url: str | None = None) -> Config:
     return config
 
 
-def schema_revisions(connection=None) -> tuple[str | None, str]:
+def schema_revisions(connection: Connection | None = None) -> tuple[str | None, str]:
     config = alembic_config()
     scripts = ScriptDirectory.from_config(config)
     expected = scripts.get_current_head()

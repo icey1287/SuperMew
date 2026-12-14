@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -10,13 +12,13 @@ logger = logging.getLogger(__name__)
 
 
 class RedisCache:
-    def __init__(self):
+    def __init__(self) -> None:
         self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
         self.key_prefix = os.getenv("REDIS_KEY_PREFIX", "supermew")
         self.default_ttl = int(os.getenv("REDIS_CACHE_TTL_SECONDS", "300"))
-        self._client = None
+        self._client: redis.Redis[str] | None = None
 
-    def _get_client(self):
+    def _get_client(self) -> redis.Redis[str]:
         if self._client is None:
             self._client = redis.Redis.from_url(self.redis_url, decode_responses=True)
         return self._client
