@@ -142,6 +142,8 @@ def test_one_hybrid_call_per_target_without_existence_probe():
     client.has_collection.assert_not_called()
     client.hybrid_search.assert_called_once()
     client.search.assert_not_called()
+    client.close.assert_not_called()
+    utils._milvus_manager.close()
     client.close.assert_called_once()
     assert result["meta"]["retrieval_mode"] == "hybrid"
 
@@ -163,7 +165,10 @@ def test_index_not_found_is_an_explicit_failure_even_if_dense_search_would_succe
             )
     assert raised.value.code == ProviderCode.VECTOR_STORE_UNAVAILABLE
     client.search.assert_not_called()
-    assert client.close.call_count == connect.call_count
+    connect.assert_called_once()
+    client.close.assert_not_called()
+    utils._milvus_manager.close()
+    client.close.assert_called_once()
 
 
 def test_pre_resolved_snapshot_skips_catalog_resolution():

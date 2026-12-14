@@ -1,4 +1,4 @@
-"""Milvus 访问层：无状态 Store + 短生命周期 gRPC 连接（避免长期持有失效 channel）。"""
+"""API 和索引 worker 各自持有一个 Milvus 客户端，集合名与过滤条件留在调用侧。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import os
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from functools import cache
+from threading import Lock
+from time import monotonic
 from dataclasses import dataclass, replace
-from typing import Callable, Iterator, TypeVar
 from uuid import uuid4
 
 from pymilvus import (
@@ -23,7 +24,6 @@ from pymilvus import (
 from backend.security.milvus_filters import version_scope_filter
 
 QUERY_MAX_LIMIT = 16384
-T = TypeVar("T")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 CATALOG_METADATA_FIELDS = [
@@ -97,18 +97,19 @@ class IndexVersionVerification:
     exact: bool
 
 
-@contextmanager
-def milvus_client_session(
-    settings: MilvusSettings | None = None,
-) -> Iterator[MilvusClient]:
-    """一次 RPC 会话：创建连接，用完后关闭，不缓存 gRPC channel。"""
-    cfg = settings or MilvusSettings.from_env()
-    # PyMilvus 默认按 URI 共用连接，任一分支 close() 都会断开其他分支。
-    client = MilvusClient(uri=cfg.uri, timeout=cfg.timeout, alias=uuid4().hex)
-    try:
-        yield client
-    finally:
-        client.close()
+class _Connection:
+    """只同步首次连接与进程退出，RPC 本身可在不同分支并行执行。"""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.client: MilvusClient | None = None
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Milvus request deadline exceeded")
+    return remaining
 
 
 def _single_query_hits(results) -> list[Mapping]:
@@ -165,32 +166,53 @@ def _format_retrieval_hit(hit: Mapping) -> dict:
 
 
 class MilvusStore:
-    """Milvus 集合读写；本身不持有连接，所有 IO 经 milvus_client_session。"""
-
-    def __init__(self, settings: MilvusSettings | None = None):
+    def __init__(
+        self,
+        settings: MilvusSettings | None = None,
+        *,
+        _connection: _Connection | None = None,
+    ):
         self._settings = settings or MilvusSettings.from_env()
+        self._connection = _connection or _Connection()
 
     @property
     def collection_name(self) -> str:
         return self._settings.collection_name
 
     def with_collection(self, name: str) -> MilvusStore:
-        """返回绑定到另一 collection 的无状态 Adapter。"""
-
         collection_name = (name or "").strip()
         if not collection_name:
             raise ValueError("collection name must not be empty")
-        return MilvusStore(replace(self._settings, collection_name=collection_name))
+        return MilvusStore(
+            replace(self._settings, collection_name=collection_name),
+            _connection=self._connection,
+        )
 
-    def _run(self, operation: Callable[[MilvusClient], T]) -> T:
-        with self.session() as client:
-            return operation(client)
+    def client(self, *, deadline: float | None = None) -> MilvusClient:
+        connection = self._connection
+        cfg = self._settings
+        limit = monotonic() + cfg.timeout
+        if deadline is not None:
+            limit = min(limit, deadline)
+        if not connection.lock.acquire(timeout=_remaining(limit)):
+            raise TimeoutError("Milvus connection deadline exceeded")
+        try:
+            if connection.client is None:
+                # 同进程的独立 Store 也不能通过 SDK 的默认别名关掉彼此的连接。
+                connection.client = MilvusClient(
+                    uri=cfg.uri, timeout=_remaining(limit), alias=uuid4().hex
+                )
+            return connection.client
+        finally:
+            connection.lock.release()
 
-    @contextmanager
-    def session(self) -> Iterator[MilvusClient]:
-        """同一业务流（如整次上传）内复用一条连接，用毕即关。"""
-        with milvus_client_session(self._settings) as client:
-            yield client
+    def close(self) -> None:
+        """由应用在所有分支退出后关闭，下一次启动仍可延迟建连。"""
+        connection = self._connection
+        with connection.lock:
+            if connection.client is not None:
+                connection.client.close()
+                connection.client = None
 
     def hybrid_retrieve(
         self,
@@ -215,15 +237,16 @@ class MilvusStore:
             limit=top_k * 2,
             expr=filter_expr,
         )
-        with self.session() as client:
-            results = client.hybrid_search(
-                collection_name=self.collection_name,
-                reqs=[dense_search, sparse_search],
-                ranker=RRFRanker(k=rrf_k),
-                limit=top_k,
-                output_fields=RETRIEVAL_OUTPUT_FIELDS,
-                timeout=timeout,
-            )
+        deadline = monotonic() + timeout if timeout is not None else None
+        client = self.client(deadline=deadline)
+        results = client.hybrid_search(
+            collection_name=self.collection_name,
+            reqs=[dense_search, sparse_search],
+            ranker=RRFRanker(k=rrf_k),
+            limit=top_k,
+            output_fields=RETRIEVAL_OUTPUT_FIELDS,
+            timeout=_remaining(deadline) if deadline is not None else None,
+        )
         return [_format_retrieval_hit(hit) for hit in _single_query_hits(results)]
 
     @staticmethod
@@ -311,11 +334,10 @@ class MilvusStore:
         )
 
     def init_versioned_collection(self, dense_dim: int) -> None:
-        with self.session() as client:
-            self.ensure_collection(client, self.collection_name, dense_dim)
+        self.ensure_collection(self.client(), self.collection_name, dense_dim)
 
     def insert(self, data: list[dict]):
-        return self._run(lambda client: client.insert(self.collection_name, data))
+        return self.client().insert(self.collection_name, data)
 
     def query_all(
         self,
@@ -324,27 +346,25 @@ class MilvusStore:
         *,
         consistency_level: str,
     ) -> list:
-        def _query_all(client: MilvusClient) -> list:
-            out: list = []
-            offset = 0
-            while True:
-                batch = client.query(
-                    collection_name=self.collection_name,
-                    filter=filter_expr,
-                    output_fields=output_fields,
-                    limit=QUERY_MAX_LIMIT,
-                    offset=offset,
-                    consistency_level=consistency_level,
-                )
-                if not batch:
-                    break
-                out.extend(batch)
-                if len(batch) < QUERY_MAX_LIMIT:
-                    break
-                offset += len(batch)
-            return out
-
-        return self._run(_query_all)
+        client = self.client()
+        out: list = []
+        offset = 0
+        while True:
+            batch = client.query(
+                collection_name=self.collection_name,
+                filter=filter_expr,
+                output_fields=output_fields,
+                limit=QUERY_MAX_LIMIT,
+                offset=offset,
+                consistency_level=consistency_level,
+            )
+            if not batch:
+                break
+            out.extend(batch)
+            if len(batch) < QUERY_MAX_LIMIT:
+                break
+            offset += len(batch)
+        return out
 
     def query_version_chunk_ids(
         self,
@@ -462,25 +482,16 @@ class MilvusStore:
         return 0
 
     def delete(self, filter_expr: str):
-        return self._run(
-            lambda client: client.delete(
-                collection_name=self.collection_name, filter=filter_expr
-            )
+        return self.client().delete(
+            collection_name=self.collection_name, filter=filter_expr
         )
 
     def drop_collection(self) -> None:
-        def _drop(client: MilvusClient) -> None:
-            if client.has_collection(self.collection_name):
-                client.drop_collection(self.collection_name)
-
-        self._run(_drop)
+        client = self.client()
+        if client.has_collection(self.collection_name):
+            client.drop_collection(self.collection_name)
 
 
-_store: MilvusStore | None = None
-
-
+@cache
 def get_milvus_store() -> MilvusStore:
-    global _store
-    if _store is None:
-        _store = MilvusStore()
-    return _store
+    return MilvusStore()

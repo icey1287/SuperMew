@@ -1,7 +1,8 @@
 import json
 import unittest
-from contextlib import nullcontext
-from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import Mock, patch
 
 from pymilvus.exceptions import ParamError
 from pymilvus.grpc_gen import schema_pb2
@@ -36,7 +37,7 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
         client = Mock()
         client.hybrid_search.return_value = response
         store = milvus.MilvusStore().with_collection("test_collection")
-        store.session = lambda: nullcontext(client)
+        store.client = Mock(return_value=client)
         return store
 
     def _hybrid(self, store):
@@ -45,6 +46,73 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
             query="query",
             top_k=1,
         )
+
+    def test_parallel_collections_share_one_client_until_shutdown(self):
+        store = milvus.MilvusStore()
+        start = Barrier(4)
+        overlap = Barrier(4)
+
+        def query(name):
+            start.wait(timeout=3)
+            return self._hybrid(store.with_collection(name))
+
+        def search(**_):
+            overlap.wait(timeout=3)
+            return [[]]
+
+        with patch.object(milvus, "MilvusClient") as connect:
+            client = connect.return_value
+            client.hybrid_search.side_effect = search
+            names = ["first", "second", "third", "fourth"]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertEqual([[], [], [], []], list(pool.map(query, names)))
+            connect.assert_called_once()
+            self.assertCountEqual(
+                names,
+                [
+                    call.kwargs["collection_name"]
+                    for call in client.hybrid_search.call_args_list
+                ],
+            )
+            client.close.assert_not_called()
+            store.close()
+            store.close()
+            client.close.assert_called_once()
+
+    def test_failed_connection_is_not_cached_and_new_lifespan_reopens(self):
+        store = milvus.MilvusStore()
+        first, second = Mock(), Mock()
+        first.hybrid_search.return_value = second.hybrid_search.return_value = [[]]
+        with patch.object(
+            milvus, "MilvusClient", side_effect=[TimeoutError, first, second]
+        ):
+            with self.assertRaises(TimeoutError):
+                self._hybrid(store)
+            self.assertEqual([], self._hybrid(store))
+            store.close()
+            self.assertEqual([], self._hybrid(store))
+            store.close()
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    def test_connect_and_search_share_the_query_deadline(self):
+        store = milvus.MilvusStore()
+        client = Mock()
+        clock = Mock(return_value=10.0)
+
+        def connect(**kwargs):
+            self.assertLessEqual(kwargs["timeout"], 1.0)
+            clock.return_value = 11.1
+            return client
+
+        with (
+            patch.object(milvus, "MilvusClient", side_effect=connect),
+            patch.object(milvus, "monotonic", clock),
+            self.assertRaises(TimeoutError),
+        ):
+            store.hybrid_retrieve([0.1], "query", timeout=1.0)
+        client.hybrid_search.assert_not_called()
+        store.close()
 
     def test_healthy_empty_response_requires_one_empty_query_result(self):
         self.assertEqual([], self._hybrid(self._store([[]])))
@@ -108,10 +176,9 @@ class MilvusRetrievalShapeTests(unittest.TestCase):
 
     def test_invalid_hybrid_parameters_propagate(self):
         store = self._store([[]])
-        with store.session() as client:
-            client.hybrid_search.side_effect = ParamError(
-                message="invalid request parameters"
-            )
+        store.client().hybrid_search.side_effect = ParamError(
+            message="invalid request parameters"
+        )
         with self.assertRaises(ParamError):
             self._hybrid(store)
 

@@ -60,8 +60,8 @@ def main() -> int:
             timeout=30.0,
         )
     )
-    store.drop_collection()
     try:
+        store.drop_collection()
         store.init_versioned_collection(dense_dim=4)
         inserted = store.insert(
             [
@@ -103,15 +103,11 @@ def main() -> int:
         if not verification.exact:
             raise AssertionError(verification)
 
-        with store.session() as client:
-            client.flush(collection_name=collection)
-            # A shorter query must not close the in-flight writer's channel.
-            with store.session() as other:
-                if not other.has_collection(collection):
-                    raise AssertionError(
-                        "overlapping session cannot see the collection"
-                    )
-            client.load_collection(collection_name=collection)
+        client = store.client()
+        client.flush(collection_name=collection)
+        if store.with_collection(collection).client() is not client:
+            raise AssertionError("collection views must reuse the worker connection")
+        client.load_collection(collection_name=collection)
 
         retrieval_filter = and_filter(
             version_scope_filter(
@@ -148,10 +144,9 @@ def main() -> int:
             document_version_id="version-smoke",
             index_version="index-smoke",
         )
-        with store.session() as client:
-            client.flush(collection_name=collection)
-            client.release_collection(collection_name=collection)
-            client.load_collection(collection_name=collection)
+        client.flush(collection_name=collection)
+        client.release_collection(collection_name=collection)
+        client.load_collection(collection_name=collection)
         remaining = store.query_version_chunk_ids(
             tenant_id="default",
             knowledge_base_id="kb-smoke",
@@ -190,7 +185,10 @@ def main() -> int:
         )
         return 0
     finally:
-        store.drop_collection()
+        try:
+            store.drop_collection()
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from backend.capabilities.control_service import capability_control_service
 from backend.core.errors import install_exception_handlers
 from backend.core.settings import get_settings
 from backend.events.outbox import default_publisher
+from backend.indexing.milvus_client import get_milvus_store
 from backend.infra.database import init_db
 from backend.model_control import model_control_service
 from backend.providers.runtime import provider_runtime
@@ -118,6 +119,10 @@ def create_app() -> FastAPI:
                     await asyncio.to_thread(capability_runtime.close)
                 except BaseException as exc:
                     cleanup_errors.append(exc)
+            try:
+                await asyncio.to_thread(get_milvus_store().close)
+            except BaseException as exc:
+                cleanup_errors.append(exc)
             if provider_started:
                 try:
                     await provider_runtime.aclose()
