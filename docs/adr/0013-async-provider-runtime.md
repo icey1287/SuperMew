@@ -1,42 +1,32 @@
-# ADR-0013：异步 Provider Runtime 与同步图桥接策略
+# ADR-0013：向量编码和重排如何复用异步资源
 
 - 状态：已接受
 - 日期：2026-07-15
 
-## 背景
+## 请求路径
 
-RAG Module 以同步 LangGraph 节点运行，正式 HITL 状态由 `HitlCheckpointRepository` 持久化。持久 Run 的知识 Tool 会由 LangChain 放入 worker thread，HITL resume 也显式使用 `asyncio.to_thread()`；因此同步图本身不会直接占用 FastAPI 主 event loop。
+- [首次提问](../../backend/tools/knowledge.py)通过 `ToolRuntime` 获得请求上下文。同步知识库工具在工作线程里执行检索图，进度由 LangGraph 传给外层 Agent。
+- [澄清续跑](../../backend/rag/pipeline.py)由执行器直接消费同一张图的 `astream`。图通过 `Runtime.context` 读取原 Run 的租户、模型和检索快照。同步检索节点仍会调用 Milvus、Redis 和 PostgreSQL。
+- [上传和换版](../../backend/workers/indexing.py)由单独的索引进程完成。它需要批量编码文档，不能依赖 FastAPI 的主循环。
 
-旧 Embedding Implementation 在模块导入时加载 BGE-M3，查询错误地复用 `embed_documents()`，没有并发限制、微批或查询缓存。旧 Rerank Implementation 则在同步检索函数中逐次调用 `requests.post()`，无法复用异步连接池，也不能主动取消在途 HTTP。
+## 谁负责启动和关闭
 
-直接把同步图改为 `graph.ainvoke()` 并不能解决问题：没有 async Implementation 的 LangGraph 节点会在 event loop 上直接执行同步 `invoke()`，当前 Checkpoint Repository 也没有 async Interface。只替换调用方法会把模型、Milvus、父块读取和 checkpoint I/O 一起压到主 event loop。
+[ProviderRuntime](../../backend/providers/runtime.py) 持有自己的 [ProviderLoopBridge](../../backend/providers/loop_bridge.py)。API 和索引进程各自复用一个运行实例。导入模块不会启动后台线程、加载模型或建立 HTTP 连接。FastAPI 在执行 Run 前启动资源，等所有 Run 停止后再释放。测试中启动的独立实例可以分别关闭。
 
-## 决策
+每个后台线程只调用一次 `asyncio.run`。同步节点用 `run_coroutine_threadsafe` 投递工作，异步启停用 `wrap_future` 等待。调用方取消时停止等待，关闭线程时由 asyncio 取消剩余任务并等待清理。重复取消可能中断 `finally` 中的异步资源释放，[回归测试](../../tests/test_provider_loop_bridge.py)覆盖了这个场景。运行事件循环的线程禁止调用阻塞入口。
 
-建立 `ProviderRuntime` 深 Module，集中拥有 Provider 生命周期，并在内部放置以下 seam：
+将外层图换成 `astream` 仍需服务同步索引进程和并行检索线程。保留这一个跨线程入口，可以让每个进程的编码队列、合并请求和 HTTP 连接池始终属于同一个事件循环。
 
-1. `ProviderLoopBridge` 拥有进程级专用 event loop 和后台线程。异步 Provider Adapter、查询微批任务和 `httpx.AsyncClient` 只在该 loop 创建、调用和关闭。
-2. `EmbeddingRuntime` 提供 async query/document Interface。查询固定使用 `encode_query()` 语义，文档固定使用 `encode_document()`；Implementation 隐藏 lazy model load、专用有界 executor、并发 gate、10–30ms 可配置微批、LRU、同 key inflight 去重、向量形状校验、warmup 和 readiness。
-3. 未启用重排时不创建 HTTP 客户端，空候选和关闭状态在检索层直接返回。启用后，`HttpxRerankerAdapter` 复用一个 `AsyncClient`，HTTP 传输层重试为 0。`ProviderExecutor.acall()` 处理错误、截止时间、取消、`Retry-After` 和有限重试。
-4. 同步 checkpoint 图仅通过明确的 `ProviderLoopBridge` Adapter 调用 Provider Runtime。同步调用只能来自无 running event loop 的 worker thread，并通过 `run_coroutine_threadsafe()` 投递；禁止每次调用 `asyncio.run()`，禁止跨 loop 使用 AsyncClient。
-5. RAG 先合并父子块，再按候选数、单篇字数、总字数截取前缀。重排服务返回的索引对应这个前缀。HTTP 层一次校验空结果、条数、索引范围和唯一性、分数类型及有限性。检索层按原索引取回未截断正文，仅在重排成功时应用分数阈值。关闭或失败均按完整候选的召回顺序返回，追踪分别记录跳过原因或错误码。
-6. FastAPI lifespan 在 Run executor 之前启动 Provider Runtime，并在所有 Run 停止后关闭它。模块导入不得加载模型、启动线程或创建 AsyncClient。
-7. Document 的 Milvus、解析、文件校验、PostgreSQL/Redis 和向量写入全部由持久 indexing worker 执行；HTTP Adapter 只提交 durable Index Job。
+## 编码与取消
 
-## 不变量
+[EmbeddingRuntime](../../backend/providers/embedding.py) 区分问题和文档的编码方式。查询按模型、修订版本、规范化问题、命名空间、租户和索引标识复用向量。同一键的并发请求共用计算，短时间内的多个查询可组成微批。只有成功且维数正确的向量进入 LRU 缓存。
 
-- FastAPI 主 event loop 不执行本地 Embedding、同步 Milvus RPC、文档解析、文件 `fsync` 或同步 Rerank HTTP。
-- `httpx.AsyncClient` 只属于 Provider loop；多次调用复用同一 client，shutdown 必须关闭且不得遗留 task。
-- 每次外部调用只有一个重试所有者。HTTP transport、SDK、bridge 和 RAG caller 不得叠加重试。
-- Provider deadline 包含 semaphore/queue 等待时间；取消必须主动取消在途 coroutine 或 bridge future。
-- 已进入 PyTorch/CUDA 底层 encode 后无法保证硬中止。取消只停止等待与结果交付；有界 queue、executor 和并发 gate 必须限制尾部工作。
-- Query cache key 至少包含 model、revision、规范化 query、namespace、tenant 和 index version。只有成功且形状合法的向量可进入缓存。
-- Rerank malformed response、重复/越界 index、缺失或非有限 score 都是 typed Provider failure，不能表现为健康空检索。
-- `ProviderLoopBridge` Adapter 在 running event loop 中必须 fail fast，不能通过阻塞等待制造死锁。
-- 检索图同步返回。需要用户澄清时，Run 将问题、选项、令牌和恢复状态写入 PostgreSQL。重复暂停读取已保存的数据。用户补充后，执行器加载同一个 Run 的模型快照，先做针对性检索，再继续回答。
+等待队列、并发名额和实际请求共享截止时间。已经进入 PyTorch 底层推理的任务可能继续运行。通过有界队列、专用线程池和并发上限限制这些任务，避免占住 API 主循环。
 
-## 结果
+## 重排在合并后进行
 
-调用者跨越一个小的 Provider Runtime Interface，即获得连接池、查询语义、微批、缓存、并发限制、deadline、取消、重试和生命周期的 Leverage。模型与 HTTP 资源集中在一个 Module，提高 Locality；同步图只跨越一个明确的 bridge seam，不再决定 Provider 的运行方式。
+[检索器](../../backend/rag/utils.py)先召回 L3 叶子。达到命中数阈值的兄弟块才替换成 L2，再按同一规则尝试合并到 L1。用 Milvus 在搜索时直接重排只会看到 L3，无法比较合并后的父块。
 
-代价是进程内增加一个专用 loop 线程，且本地模型已经进入底层推理后仍不能硬取消。相比在每次调用创建 event loop，专用 owner loop 保持 AsyncClient 与微批状态稳定；相比当前立即迁移整张 async 图，它避免破坏持久化 HITL 的恢复语义。
+[重排阶段](../../backend/rag/reranking.py)按候选数、单篇字数和总字数截取候选前缀。[HTTP 客户端](../../backend/providers/rerank.py)用 Pydantic 一次检查结果非空、条数、索引范围和唯一性以及分数是否为有限数。按索引取回完整原文，成功时才应用重排阈值。空候选和关闭重排直接返回，服务异常保留合并后的顺序并记录降级原因。
+
+接口使用 `index` 和 `relevance_score`，与 [Cohere 重排](https://docs.langchain.com/oss/python/integrations/retrievers/cohere-reranker)的结果相似。这里还需把同一个 Run 的截止时间、主动取消、有限重试和失败冷却传给自定义服务。保留直接的 HTTP 调用，避免再引入一套 SDK 和重试设置。具体的错误和重试规则见 [ADR-0012](0012-provider-error-and-retry-semantics.md)。

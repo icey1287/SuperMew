@@ -3,54 +3,31 @@
 - 状态：已接受
 - 日期：2026-07-15
 
-## 背景
+## 谁决定能否重试
 
-旧 RAG Module 在 Embedding 或 Milvus 失败时返回空文档，调用者随后把空结果解释为“知识库无答案”。Rerank Module 则自行决定超时、降级和错误文本，并可能把上游响应正文与 endpoint 写入 trace。模型、天气、检索等调用也各自实现错误处理，调用者必须理解多个不一致的 Interface，缺少 Locality。
+[ProviderExecutor](../../backend/providers/core.py) 根据操作、异常类型、HTTP 状态和剩余时间决定是否重试。同步入口 `call` 和异步入口 `acall` 使用相同的错误码与退避策略。只重试可以安全重复且仍在预算内的请求。允许的重试会考虑 `Retry-After`。取消、认证失败、策略拒绝和确定性的参数错误直接返回。
 
-Provider 故障与健康检索后的领域结论具有不同语义：前者需要失败、重试或显式降级，后者才可以产生 `NO_KNOWLEDGE` 或 `INSUFFICIENT_EVIDENCE`。
+OpenAI 兼容客户端设置调用超时和 `max_retries=0`。HTTP 重排传输层也设置 `retries=0`。规划、评分和改写在发布结果前可以有限重试。答案片段可能已经通过事件发送，因此答案模型只尝试一次。失败后保留已发布正文，写入带错误码的终态。用户工具同样继承 Run 的截止时间和取消信号。
 
-## 决策
+[LangGraph 的重试和超时策略](https://docs.langchain.com/oss/python/langgraph/fault-tolerance)作用于节点。一个检索节点可能已完成编码、访问多个集合并推送进度。重新执行整个节点会重复这些工作，叠加外部调用重试。原生节点超时只适用于异步节点。这里把时间预算传到具体的 SDK、排队和退避环节，不为节点再加一层重试。
 
-建立 `backend.providers.ProviderExecutor` 作为统一 Provider 调用 seam。它的 Interface 接受操作、Provider 标识、绝对 deadline、取消探针和有限重试策略；Implementation 集中完成：
+## 如何区分故障和没有答案
 
-- 按异常类型与 HTTP 状态分类，不从原始正文猜测公开错误；
-- 使用稳定 code、安全消息、retryable 和 `Retry-After`；
-- 仅重试明确可重试且适合重复执行的调用；
-- 退避和下一次尝试不得越过 Run deadline；
-- 取消在重试与退避检查点优先传播；
-- checkpoint 只保存安全 Provider 错误快照，不保存异常对象、URL、正文或凭证。
+| 发生的情况 | 应当看到的结果 |
+| --- | --- |
+| 目录为空，或已发布集合都完成混合查询且均没有命中 | `NO_KNOWLEDGE` |
+| 检索成功但证据不足、仅部分覆盖或需要用户澄清 | `INSUFFICIENT_EVIDENCE`，保留证据缺口 |
+| 编码失败、向量库故障、集合或索引缺失、返回格式异常 | 传递 `ProviderError`。每个目标集合都必须成功完成向量和 BM25 混合召回 |
+| System One 请求失败 | 记录降级事件并交给 Grader。置信度不足也交给 Grader，澄清、改写和拒答由 Grader 决定 |
+| 重排超时或结果无效 | 保留合并后的候选顺序，记录 `rerank_error_code`、尝试次数和降级标记。跳过精排阈值 |
+| 长期记忆模型不可用 | 保留已持久化的笔记，记录错误码 |
 
-重试所有权遵循“每次外部调用只有一层”的不变量：OpenAI-compatible 模型 Adapter 显式设置原生 `timeout` 且 `max_retries=0`，由 `ProviderExecutor` 独占分类和重试。Planner、Grader、Rewrite 等结构化、未发布输出的模型调用可以有限重试；答案模型可能在失败前已经发布 delta，因此 Runtime middleware 固定 `max_attempts=1`，不得重试整个答案流。
+多 Agent 并行时，已有证据却未覆盖全部子问题，合成结果标注部分覆盖并列出 `coverage_gap_questions`。失败分支记录 `coverage_gap_codes`。健康空结果与故障同时出现且没有可用证据时，报告证据不足。全部子查询因服务故障失败时直接传播错误。
 
-RAG Module 采用下列语义：
+[检索结果解释](../../backend/rag/outcomes.py)同时用于知识库工具和澄清续跑。证据与覆盖信息只进入用户或工具消息，不能成为系统指令。
 
-1. Embedding 与向量检索耗尽重试后抛出 typed `ProviderError`，不得返回空文档。
-2. `NO_KNOWLEDGE` 只表示 Provider 调用成功且健康检索确实为空。
-3. `INSUFFICIENT_EVIDENCE` 表示检索成功但证据不足、部分覆盖或需要澄清。
-4. 每个已发布的集合都必须完成混合召回。集合或索引缺失、连接失败和超时统一进入向量存储错误处理，受同一阶段的时间预算约束。只有目录为空或所有集合均成功查询且没有命中，才可解释为空召回。
-5. Rerank 是可降级阶段。失败时保留召回排序，记录稳定 `rerank_error_code`、attempts 与 fallback 标志；不得记录 endpoint、响应正文或原始异常。
-6. 复杂问题允许部分子查询成功。成功证据与 Provider 故障并存时返回部分结果和 `coverage_gap_codes`；健康空结果与 Provider 故障并存且没有证据时返回 `INSUFFICIENT_EVIDENCE`，不能声称 `NO_KNOWLEDGE`；只有所有子查询均因 Provider 失败时才重抛 typed error。
-   只要已有证据但任一规划子问题未被覆盖（包括健康空结果），整体也必须是 partial，并记录 `coverage_gap_questions`。
-7. HTTP、Run、terminal Event 和前端 reducer 共用同一 `PublicError` 形状；`error` 是唯一权威错误投影。
-8. request-owned Tool Adapter 必须继承 Run deadline 与 cancellation probe。Runtime 路径的 Provider 故障必须抛出 typed error，使 `tool.failed` 与 Run terminal 保持一致。
-9. 已经发布的 partial answer 必须保留，并追加稳定 code 的安全终态说明。
-10. `RetrievalOutcome` Module 统一持久 Run resume 与 Tool renderer 对 `NO_KNOWLEDGE` / `INSUFFICIENT_EVIDENCE` 的解释。具体 coverage metadata 只能作为 untrusted data 进入 Human/Tool message，不能提升为 SystemMessage。
-11. Milvus 与 Rerank Adapter 在返回“健康空结果”前必须验证外层、hits、entity、index 与 score 形状；malformed response 必须成为 typed Provider failure。版本化集合必须同时具备向量索引和 BM25 索引。参数、集合或索引错误直接报告给调用方，禁止静默改用纯向量检索。
-12. FAST memory model 也跨越 Provider seam；其降级只保留当前已持久化笔记，并且日志只记录稳定 code。
+## 错误如何传到桌面
 
-## 不变量
+HTTP、Run、终态事件与前端共用 `PublicError`。工具失败和 Run 终态使用同一错误分类。公开信息、日志和检查点只记录必要的稳定字段，不保存异常对象、服务地址、上游响应正文或密钥。
 
-- 除“Provider 调用成功且结果确实为空”外，任何故障注入都不得表现为 `NO_KNOWLEDGE`。
-- `CancelledError`、认证失败、策略拒绝和确定性 4xx 不重试。
-- Provider 错误的公开字段只能来自固定 taxonomy 和安全数字/标识。
-- Rerank 降级不能把 Run 误终结为失败；Embedding、向量与最终模型不可用不能伪装成成功。
-- Run terminal 必须保留 typed code，不能再统一覆盖为 `RUN_EXECUTION_FAILED`。
-- 一旦答案 delta 对客户端或 Event log 可见，同一次答案调用不得从头重试。
-- 模型 SDK 内建重试必须关闭；不得与 `ProviderExecutor` 形成乘法重试或越过绝对 deadline。
-- 持久化 `CANCELLING` 是 durable cancellation source；完成、ProviderError 与取消竞态中取消必须胜出，且 cancellation reason 优先级为 `ownership_lost > user > shutdown`。
-
-## 结果
-
-Provider 统一处理错误分类、重试、截止时间、取消与脱敏。检索时，基础设施故障和确实没有相关知识对应不同的结果。
-
-同步 Adapter 仍不能可靠强制中止已经进入底层 C/C++、gRPC 或阻塞 HTTP 的调用。PR-13 将在此 seam 后提供 async-native Embedding/Rerank Adapter、连接池与主动超时；本 ADR 的公开错误和领域结果语义保持不变。
+持久化的 `CANCELLING` 状态优先于完成或服务故障。多个取消原因同时出现时按失去执行权、用户取消、应用关闭的顺序处理。异步请求主动取消在途操作，同步底层推理和已经发出的 gRPC 请求可能仍在完成。连接池与生命周期见 [ADR-0013](0013-async-provider-runtime.md)。
