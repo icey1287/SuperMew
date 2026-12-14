@@ -23,6 +23,9 @@ from backend.documents.publication import DocumentPublication
 
 logger = logging.getLogger(__name__)
 
+# 写任务时，租约失效或记录已被其他执行者清理，都意味着本次执行必须停止。
+_LOST_OWNERSHIP = frozenset({ErrorCode.CONFLICT, ErrorCode.NOT_FOUND})
+
 
 @dataclass(frozen=True, slots=True)
 class IndexingWorkerConfig:
@@ -156,7 +159,7 @@ class IndexingWorker:
                         current_job_kind="cleanup" if cleanup else "index",
                     )
                 except AppError as exc:
-                    if str(exc.public_error.code) == ErrorCode.CONFLICT.value:
+                    if exc.code in _LOST_OWNERSHIP:
                         ownership_lost.set()
                         return
                     logger.warning(
@@ -182,22 +185,6 @@ class IndexingWorker:
         stop_event.set()
         thread.join(timeout=5)
 
-    def _still_owns_index(
-        self,
-        build: VersionBuild,
-        execution: IndexJobExecution,
-    ) -> bool:
-        try:
-            self.catalog.assert_index_lease(
-                job_id=build.job.id,
-                execution=execution,
-            )
-            return True
-        except AppError as exc:
-            if str(exc.public_error.code) == ErrorCode.CONFLICT.value:
-                return False
-            raise
-
     def _run_index(self, build: VersionBuild) -> None:
         execution = IndexJobExecution(
             worker_id=self.worker_id,
@@ -217,7 +204,7 @@ class IndexingWorker:
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
-            if ownership_lost.is_set() or not self._still_owns_index(build, execution):
+            if ownership_lost.is_set():
                 logger.warning(
                     "indexing execution lost ownership",
                     extra={"job_id": build.job.id},
@@ -225,22 +212,28 @@ class IndexingWorker:
                 return
             code, retryable, stage = _public_error(exc)
             detail = f"stage={stage}" if stage else None
-            if retryable:
-                self.catalog.schedule_index_retry(
-                    job_id=build.job.id,
-                    execution=execution,
-                    retry_delay_seconds=self._retry_delay_seconds(build.job.attempts),
-                    error_code=code,
-                    error_detail_redacted=detail,
-                )
-            else:
-                self.catalog.fail(
-                    job_id=build.job.id,
-                    publication_fence=build.job.publication_fence,
-                    error_code=code,
-                    error_detail_redacted=detail,
-                    execution=execution,
-                )
+            try:
+                if retryable:
+                    self.catalog.schedule_index_retry(
+                        job_id=build.job.id,
+                        execution=execution,
+                        retry_delay_seconds=self._retry_delay_seconds(
+                            build.job.attempts
+                        ),
+                        error_code=code,
+                        error_detail_redacted=detail,
+                    )
+                else:
+                    self.catalog.fail(
+                        job_id=build.job.id,
+                        publication_fence=build.job.publication_fence,
+                        error_code=code,
+                        error_detail_redacted=detail,
+                        execution=execution,
+                    )
+            except AppError as transition_error:
+                if transition_error.code not in _LOST_OWNERSHIP:
+                    raise
         finally:
             self._stop_heartbeat(heartbeat_stop, heartbeat)
 
@@ -305,7 +298,7 @@ class IndexingWorker:
                         error_detail_redacted=detail,
                     )
             except AppError as transition_error:
-                if str(transition_error.public_error.code) != ErrorCode.CONFLICT.value:
+                if transition_error.code not in _LOST_OWNERSHIP:
                     raise
         finally:
             self._stop_heartbeat(heartbeat_stop, heartbeat)

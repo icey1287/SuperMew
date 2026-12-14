@@ -26,6 +26,7 @@ def _operation(
         tenant_id=tenant_id or documents.document_publication.config.tenant_id,
         canonical_name="guide.pdf",
         publication_fence=3,
+        cleanup_completed=0,
         cleanup_version_ids=tuple(version_ids),
         error_code=error_code,
         created_at=_NOW,
@@ -88,20 +89,9 @@ class _RetirementCatalog:
 
 @pytest.mark.asyncio
 async def test_delete_job_view_fails_closed_when_cleanup_ledger_is_missing():
-    operation = _operation("retire-missing", "version-present", "version-missing")
-    catalog = _RetirementCatalog(
-        [operation],
-        {
-            operation.cleanup_version_ids: [
-                _cleanup(
-                    "cleanup-present",
-                    "version-present",
-                    status=CleanupJobStatus.COMPLETED,
-                    current_step="completed",
-                )
-            ]
-        },
-    )
+    operation = _operation("retire-missing", "version-missing")
+    operation.cleanup_completed = 1
+    catalog = _RetirementCatalog([operation])
 
     with patch.object(documents, "document_catalog", catalog):
         response = await documents.get_delete_job(operation.id, None)
@@ -215,6 +205,7 @@ async def test_delete_job_route_hides_a_foreign_tenant_retirement_operation():
 @pytest.mark.asyncio
 async def test_repeated_completed_retirements_keep_distinct_terminal_job_ids():
     first = _operation("retire-completed-1")
+    first.cleanup_completed = 2
     second = _operation("retire-completed-2")
     catalog = _RetirementCatalog([first, second])
 
@@ -226,7 +217,7 @@ async def test_repeated_completed_retirements_keep_distinct_terminal_job_ids():
     assert all(response.status == "completed" for response in responses)
     assert all(response.cleanup_job_id is None for response in responses)
     assert all(response.dead_letter_job_ids == [] for response in responses)
-    assert all(response.processed_chunks == 0 for response in responses)
+    assert [(r.processed_chunks, r.total_chunks) for r in responses] == [(2, 2), (0, 0)]
     assert all(
         all(
             step.status == "completed" and step.percent == 100

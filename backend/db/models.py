@@ -707,7 +707,6 @@ class DocumentVersion(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_detail_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    index_cleaned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )
@@ -758,9 +757,13 @@ class IndexJob(Base):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    document_version_id: Mapped[str] = mapped_column(
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # 失败文件清理后，最近一次失败的任务仍可按文档查询。
+    document_version_id: Mapped[str | None] = mapped_column(
         ForeignKey("document_versions.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     status: Mapped[str] = mapped_column(
         String(32), default="pending", nullable=False, index=True
@@ -815,8 +818,7 @@ class DocumentCleanupJob(Base):
             "created_at",
         ),
         CheckConstraint(
-            "status IN ('pending', 'running', 'retry_wait', "
-            "'completed', 'dead_letter')",
+            "status IN ('pending', 'running', 'retry_wait', 'dead_letter')",
             name="ck_document_cleanup_jobs_status",
         ),
     )
@@ -901,6 +903,7 @@ class DocumentRetirementJob(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
     canonical_name: Mapped[str] = mapped_column(String(255), nullable=False)
     publication_fence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cleanup_completed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     cleanup_version_ids_json: Mapped[list] = mapped_column(
         JSON,
         default=list,

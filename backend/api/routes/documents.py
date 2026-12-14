@@ -125,9 +125,7 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
     view_failure_code = operation.error_code or (
         "CLEANUP_JOB_MISSING" if ledger_incomplete else None
     )
-    completed = not view_failure_code and all(
-        item.status == CleanupJobStatus.COMPLETED for item in jobs
-    )
+    completed = not view_failure_code and not jobs
     dead_letter_jobs = [
         item for item in jobs if item.status == CleanupJobStatus.DEAD_LETTER
     ]
@@ -148,13 +146,7 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
         status = "running"
         message = "文档已不可检索，持久化 worker 正在清理物理数据"
 
-    diagnostic = next(
-        iter(dead_letter_jobs),
-        next(
-            (item for item in jobs if item.status != CleanupJobStatus.COMPLETED),
-            jobs[-1] if jobs else None,
-        ),
-    )
+    diagnostic = next(iter(dead_letter_jobs or jobs), None)
     if operation_failed:
         current_step = "prepare"
     elif ledger_incomplete:
@@ -214,10 +206,9 @@ def _delete_job_view(operation: RetirementJobRecord) -> dict:
         "status": status,
         "current_step": current_step,
         "message": message,
-        "total_chunks": len(operation.cleanup_version_ids),
-        "processed_chunks": sum(
-            item.status == CleanupJobStatus.COMPLETED for item in jobs
-        ),
+        "total_chunks": operation.cleanup_completed
+        + len(operation.cleanup_version_ids),
+        "processed_chunks": operation.cleanup_completed,
         "error": view_failure_code or (diagnostic.error_code if diagnostic else None),
         "attempts": diagnostic.attempts if diagnostic else 0,
         "max_attempts": diagnostic.max_attempts if diagnostic else 0,

@@ -69,7 +69,6 @@ class CleanupJobStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     RETRY_WAIT = "retry_wait"
-    COMPLETED = "completed"
     DEAD_LETTER = "dead_letter"
 
 
@@ -175,7 +174,6 @@ class DocumentVersionRecord:
     parent_chunk_count: int
     error_code: str | None
     published_at: datetime | None
-    index_cleaned_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
@@ -184,7 +182,7 @@ class DocumentVersionRecord:
 class IndexJobRecord:
     id: str
     document_id: str
-    document_version_id: str
+    document_version_id: str | None
     canonical_name: str
     tenant_id: str
     status: str
@@ -322,6 +320,7 @@ class RetirementJobRecord:
     tenant_id: str
     canonical_name: str
     publication_fence: int
+    cleanup_completed: int
     cleanup_version_ids: tuple[str, ...]
     cleanup_jobs: tuple[CleanupJobRecord, ...]
     error_code: str | None
@@ -427,7 +426,6 @@ class DocumentCatalog:
             parent_chunk_count=row.parent_chunk_count,
             error_code=row.error_code,
             published_at=row.published_at,
-            index_cleaned_at=row.index_cleaned_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -496,6 +494,7 @@ class DocumentCatalog:
             tenant_id=row.tenant_id,
             canonical_name=row.canonical_name,
             publication_fence=row.publication_fence,
+            cleanup_completed=row.cleanup_completed,
             cleanup_version_ids=tuple(row.cleanup_version_ids_json),
             cleanup_jobs=tuple(
                 jobs[row.document_id, version_id]
@@ -832,7 +831,7 @@ class DocumentCatalog:
             )
             .join(Document, Document.id == DocumentVersion.document_id)
             .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-            .filter(IndexJob.id == job_id)
+            .filter(IndexJob.id == job_id, IndexJob.document_id == Document.id)
         )
         if tenant_id is not None:
             query = query.filter(Document.tenant_id == tenant_id)
@@ -898,6 +897,13 @@ class DocumentCatalog:
             finally:
                 db.close()
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _discard_failure_report(db: Session, document_id: str) -> None:
+        db.query(IndexJob).filter(
+            IndexJob.document_id == document_id,
+            IndexJob.document_version_id.is_(None),
+        ).delete(synchronize_session=False)
 
     def reserve_upload(
         self,
@@ -975,6 +981,8 @@ class DocumentCatalog:
                         )
                         db.add(document)
                         db.flush()
+                    else:
+                        self._discard_failure_report(db, document.id)
                     # 同一文档、内容和构建参数至多有一个当前或在建的索引。
                     match = (
                         db.query(DocumentVersion)
@@ -1059,6 +1067,7 @@ class DocumentCatalog:
                     document.updated_at = now
                     job = IndexJob(
                         id=_new_id("idxjob"),
+                        document_id=document.id,
                         document_version_id=candidate.id,
                         max_attempts=max_attempts,
                     )
@@ -1422,9 +1431,9 @@ class DocumentCatalog:
                     )
                 version.status = DocumentVersionStatus.READY
                 version.published_at = now
-                version.index_cleaned_at = None
                 version.updated_at = now
                 job.status = IndexJobStatus.COMPLETED
+                job.expected_current_version_id = None
                 job.current_step = "published"
                 job.progress = 100
                 job.owner_worker_id = None
@@ -1498,7 +1507,6 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.index_cleaned_at = None
             version.updated_at = now
             result = db.execute(
                 update(Document)
@@ -1526,7 +1534,6 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.index_cleaned_at = None
             version.updated_at = now
         self._ensure_cleanup_job(
             db,
@@ -1593,7 +1600,6 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.index_cleaned_at = None
             version.updated_at = clock
             result = db.execute(
                 update(Document)
@@ -1621,7 +1627,6 @@ class DocumentCatalog:
             version.status = DocumentVersionStatus.FAILED
             version.error_code = error_code
             version.error_detail_redacted = error_detail_redacted
-            version.index_cleaned_at = None
             version.updated_at = clock
         self._ensure_cleanup_job(
             db,
@@ -1804,7 +1809,6 @@ class DocumentCatalog:
                         version.error_detail_redacted = (
                             str(patch.get("error_detail_redacted", ""))[:2000] or None
                         )
-                        version.index_cleaned_at = None
                         version.updated_at = now
                     result = db.execute(
                         update(Document)
@@ -1852,17 +1856,19 @@ class DocumentCatalog:
         job_id: str,
         tenant_id: str | None = None,
     ) -> IndexJobRecord:
-        db = self._session_factory()
-        try:
-            job, _version, document, _knowledge_base = self._job_graph(
-                db,
-                job_id=job_id,
-                tenant_id=tenant_id,
-                lock=False,
+        with self._session_factory() as db:
+            query = (
+                db.query(IndexJob, Document)
+                .join(Document, Document.id == IndexJob.document_id)
+                .filter(IndexJob.id == job_id)
             )
+            if tenant_id is not None:
+                query = query.filter(Document.tenant_id == tenant_id)
+            row = query.one_or_none()
+            if row is None:
+                raise AppError(ErrorCode.NOT_FOUND, "索引任务不存在", status_code=404)
+            job, document = row
             return self._job_record(job, document=document)
-        finally:
-            db.close()
 
     def list_jobs(
         self,
@@ -1881,11 +1887,7 @@ class DocumentCatalog:
         try:
             rows = (
                 db.query(IndexJob, Document)
-                .join(
-                    DocumentVersion,
-                    DocumentVersion.id == IndexJob.document_version_id,
-                )
-                .join(Document, Document.id == DocumentVersion.document_id)
+                .join(Document, Document.id == IndexJob.document_id)
                 .filter(Document.tenant_id == tenant_id)
                 .order_by(IndexJob.created_at.desc(), IndexJob.id.asc())
                 .offset(offset)
@@ -2329,6 +2331,7 @@ class DocumentCatalog:
                         already_deleted=False,
                         cleanup_versions=(),
                     )
+                self._discard_failure_report(db, document.id)
                 current = self._version_by_pointer(
                     db, document, document.current_version_id
                 )
@@ -2347,7 +2350,6 @@ class DocumentCatalog:
                                     DocumentVersionStatus.SUPERSEDED,
                                 }
                             ),
-                            DocumentVersion.index_cleaned_at.is_(None),
                         )
                         .order_by(DocumentVersion.id)
                         .all()
@@ -2591,7 +2593,6 @@ class DocumentCatalog:
                     row = (
                         graph.filter(
                             ready,
-                            DocumentVersion.index_cleaned_at.is_(None),
                         )
                         .order_by(
                             priority.asc(),
@@ -2823,35 +2824,50 @@ class DocumentCatalog:
             db.close()
 
     @staticmethod
-    def _finalize_cleanup(
-        db: Session,
-        version: DocumentVersion,
-        job: DocumentCleanupJob | None,
-        now: datetime,
+    def _release_artifacts(
+        db: Session, document: Document, version: DocumentVersion, now: datetime
     ) -> None:
-        # 仅在物理清理成功后，随完成记录一起释放这个版本的逐块清单。
-        # 版本、任务和历史消息中的原文快照各自保留。
+        # 删除请求可以跨多个临时构建。只保存待清理的 ID 和已完成数。
+        operations = (
+            db.query(DocumentRetirementJob)
+            .filter(DocumentRetirementJob.document_id == document.id)
+            .with_for_update()
+            .all()
+        )
+        for operation in operations:
+            if version.id in operation.cleanup_version_ids_json:
+                operation.cleanup_version_ids_json = [
+                    value
+                    for value in operation.cleanup_version_ids_json
+                    if value != version.id
+                ]
+                operation.cleanup_completed += 1
+                operation.updated_at = now
+
+        # 只将最后一次失败的进度留给上传面板。新上传或显式删除会释放这条记录。
+        if version.status == DocumentVersionStatus.FAILED:
+            db.query(IndexJob).filter(
+                IndexJob.document_version_id == version.id,
+                IndexJob.publication_fence == document.publication_fence,
+            ).update(
+                {
+                    IndexJob.document_version_id: None,
+                    IndexJob.expected_current_version_id: None,
+                },
+                synchronize_session=False,
+            )
+        # 清单可能有数万行，批量删除，避免 ORM 逐个载入；其余关联任务随构建一起删除。
         db.query(IndexManifest).filter(
             IndexManifest.document_version_id == version.id
         ).delete(synchronize_session=False)
-        version.index_cleaned_at = now
-        if job is not None:
-            job.status = CleanupJobStatus.COMPLETED
-            job.current_step = "completed"
-            job.owner_worker_id = None
-            job.lease_expires_at = None
-            job.next_retry_at = None
-            job.error_code = None
-            job.error_detail_redacted = None
-            job.finished_at = job.finished_at or now
-            job.updated_at = now
+        db.delete(version)
 
     def complete_cleanup_job(
         self,
         *,
         job_id: str,
         execution: CleanupJobExecution,
-    ) -> CleanupBuild:
+    ) -> None:
         db = self._session_factory()
         try:
             with db.begin():
@@ -2874,15 +2890,8 @@ class DocumentCatalog:
                         "当前或候选版本不能确认物理清理完成",
                         status_code=409,
                     )
-                self._finalize_cleanup(db, version, job, clock)
+                self._release_artifacts(db, document, version, clock)
                 self._bump_revision(knowledge_base, clock)
-                db.flush()
-                return self._cleanup_build(
-                    db,
-                    job=job,
-                    version=version,
-                    document=document,
-                )
         finally:
             db.close()
 
@@ -2920,7 +2929,6 @@ class DocumentCatalog:
                         DocumentVersionStatus.FAILED,
                         DocumentVersionStatus.SUPERSEDED,
                     }
-                    or version.index_cleaned_at is not None
                     or document.current_version_id == version.id
                     or document.pending_version_id == version.id
                 ):
@@ -3250,7 +3258,6 @@ class DocumentCatalog:
                 )
                 .join(Document, Document.id == DocumentVersion.document_id)
                 .filter(
-                    DocumentVersion.index_cleaned_at.is_(None),
                     DocumentVersion.status.in_(
                         {
                             DocumentVersionStatus.FAILED,

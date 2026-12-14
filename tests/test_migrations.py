@@ -95,9 +95,12 @@ def _exercise_baseline(url):
             assert "version_counter" not in {
                 c["name"] for c in inspector.get_columns("documents")
             }
-            assert "version_number" not in {
-                c["name"] for c in inspector.get_columns("document_versions")
-            }
+            assert not {
+                "version_number",
+                "index_cleaned_at",
+                "cleanup_after",
+                "cleanup_error_code",
+            } & {c["name"] for c in inspector.get_columns("document_versions")}
             assert "uq_index_job_document_version" in {
                 c["name"] for c in inspector.get_unique_constraints("index_jobs")
             }

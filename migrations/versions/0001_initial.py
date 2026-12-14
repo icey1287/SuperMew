@@ -438,6 +438,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=64), nullable=False),
         sa.Column("canonical_name", sa.String(length=255), nullable=False),
         sa.Column("publication_fence", sa.BigInteger(), nullable=False),
+        sa.Column("cleanup_completed", sa.Integer(), nullable=False),
         sa.Column("cleanup_version_ids_json", sa.JSON(), nullable=False),
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
@@ -475,7 +476,6 @@ def upgrade() -> None:
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("error_detail_redacted", sa.Text(), nullable=True),
         sa.Column("published_at", sa.DateTime(), nullable=True),
-        sa.Column("index_cleaned_at", sa.DateTime(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint(
@@ -634,7 +634,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.CheckConstraint(
-            "status IN ('pending', 'running', 'retry_wait', 'completed', 'dead_letter')",
+            "status IN ('pending', 'running', 'retry_wait', 'dead_letter')",
             name="ck_document_cleanup_jobs_status",
         ),
         sa.ForeignKeyConstraint(
@@ -658,7 +658,8 @@ def upgrade() -> None:
     op.create_table(
         "index_jobs",
         sa.Column("id", sa.String(length=64), nullable=False),
-        sa.Column("document_version_id", sa.String(length=64), nullable=False),
+        sa.Column("document_id", sa.String(length=64), nullable=False),
+        sa.Column("document_version_id", sa.String(length=64), nullable=True),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("current_step", sa.String(length=64), nullable=False),
         sa.Column("progress", sa.Integer(), nullable=False),
@@ -682,6 +683,7 @@ def upgrade() -> None:
             "status IN ('pending', 'running', 'retry_wait', 'staged', 'completed', 'failed', 'cancelled', 'dead_letter')",
             name="ck_index_jobs_status",
         ),
+        sa.ForeignKeyConstraint(["document_id"], ["documents.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(
             ["document_version_id"], ["document_versions.id"], ondelete="CASCADE"
         ),
@@ -700,6 +702,7 @@ def upgrade() -> None:
         "index_jobs",
         ["status", "next_retry_at", "created_at"],
     )
+    op.create_index(op.f("ix_index_jobs_document_id"), "index_jobs", ["document_id"])
     op.create_index(op.f("ix_index_jobs_status"), "index_jobs", ["status"])
     op.create_table(
         "index_manifests",

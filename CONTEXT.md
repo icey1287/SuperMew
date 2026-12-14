@@ -43,7 +43,7 @@ _Avoid_: Collection、folder
 _Avoid_: Filename、uploaded file
 
 **Document Version**:
-一个 Document 的不可变内容版本；解析、切分、嵌入与索引完成后才可原子发布为当前版本。
+一次文件构建的不可变标识及其内容。解析、切分、嵌入与索引完成后才可原子发布。
 _Avoid_: Replacement file、latest upload
 
 **Index Job**:
@@ -127,7 +127,7 @@ _Avoid_: Workspace、organization（除非产品未来明确引入独立概念�
 - 一个 **Thread** 有多个有序 **Message** 和多个串行或排队的 **Run**；更新已有 assistant
   Message 的正文或终态不会推进 Thread append version。
 - 一个 **Run** 产生多个 **Event**，最多有一个当前 **Checkpoint**，并投影到一个 assistant Message。
-- 一个 **Document** 有多个 **Document Version**，但任一时刻最多发布一个当前版本。
+- 一个 **Document** 最多有一份已发布内容和一份在建内容。替换成功就清理旧内容，失败只清理临时数据。
 - 一个 **Model Assignment** 恰好把一个模型角色映射到零或一个 **Model Profile**；新 Run 创建时把所有当前 Assignment 冻结成同一个 **Model Snapshot**。
 - 一个 **Skill** 允许零到多个 **Tool**；每次 Tool 调用都必须先产生 **Guardrail Decision**。
 - **Evidence** 来自已发布 Document Version，并由 RAG Trace 记录其公开身份；Web Research 使用

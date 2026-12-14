@@ -881,16 +881,16 @@ def test_cleanup_job_reclaim_is_fenced_and_only_current_owner_can_complete(catal
     with catalog_env.Session() as db:
         assert db.query(IndexManifest).count() == 4
 
-    completed = catalog_env.catalog.complete_cleanup_job(
+    catalog_env.catalog.complete_cleanup_job(
         job_id=reclaimed.job.id,
         execution=_cleanup_execution(reclaimed),
     )
 
-    assert completed.job.status == "completed"
-    assert completed.job.execution_fence == reclaimed.job.execution_fence
     with catalog_env.Session() as db:
-        version = db.get(DocumentVersion, first.version.id)
-        assert version.index_cleaned_at is not None
+        assert db.get(DocumentVersion, first.version.id) is None
+        assert db.get(DocumentCleanupJob, reclaimed.job.id) is None
+        assert db.get(IndexJob, first.job.id) is None
+        assert db.get(DocumentVersion, second.version.id) is not None
         remaining = db.query(IndexManifest).all()
         assert [entry.document_version_id for entry in remaining] == [
             second.version.id
@@ -920,7 +920,7 @@ def test_other_worker_cannot_finalize_the_active_cleanup(catalog_env):
         cleanup_job = db.get(DocumentCleanupJob, claimed.job.id)
         version = db.get(DocumentVersion, reservation.version.id)
         assert cleanup_job.status == "running"
-        assert version.index_cleaned_at is None
+        assert version is not None
 
 
 def test_retirement_jobs_have_unique_operation_identity_across_reuploads(catalog_env):
@@ -1081,7 +1081,7 @@ def test_cleanup_retry_wait_and_attempt_exhaustion_are_durable(catalog_env):
     assert exhausted.owner_worker_id is None
     with catalog_env.Session() as db:
         version = db.get(DocumentVersion, first.version.id)
-        assert version.index_cleaned_at is None
+        assert version is not None
         assert exhausted.error_code == "VECTOR_STORE_UNAVAILABLE"
 
 
@@ -1134,7 +1134,6 @@ class _WorkerCatalog:
     ) -> None:
         self.index_build = index_build
         self.cleanup_build = cleanup_build
-        self.index_lease_assertions: list[dict] = []
         self.index_claims: list[dict] = []
         self.index_retries: list[dict] = []
         self.index_failures: list[dict] = []
@@ -1155,10 +1154,6 @@ class _WorkerCatalog:
     def claim_cleanup_job(self, **_kwargs):
         build, self.cleanup_build = self.cleanup_build, None
         return build
-
-    def assert_index_lease(self, **kwargs):
-        self.index_lease_assertions.append(kwargs)
-        return True
 
     def heartbeat_index_job(self, **_kwargs):
         return None
@@ -1218,6 +1213,30 @@ class _WorkerPublication:
             for step in ("milvus", "parent_store", "object_store", "finalize"):
                 callback(step)
         return 1
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_stale_worker_stops_when_another_worker_has_released_the_records(cleanup):
+    def released(**kwargs):
+        raise AppError(ErrorCode.NOT_FOUND, "任务不存在", status_code=404)
+
+    catalog = _WorkerCatalog(
+        index_build=None if cleanup else _worker_index_build(),
+        cleanup_build=_worker_cleanup_build() if cleanup else None,
+    )
+    catalog.schedule_index_retry = released
+    catalog.schedule_cleanup_retry = released
+    error = RuntimeError("同步写入结束时任务已被清理")
+    worker = IndexingWorker(
+        catalog=catalog,
+        publication=_WorkerPublication(index_error=error, cleanup_error=error),
+        worker_id="stale-worker",
+        config=_worker_config(),
+    )
+
+    assert worker.run_once() is True
+    assert catalog.index_failures == []
+    assert catalog.cleanup_dead_letters == []
 
 
 def test_worker_schedules_retry_for_retryable_index_failure():

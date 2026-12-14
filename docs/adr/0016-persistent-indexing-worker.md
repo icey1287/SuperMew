@@ -2,7 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-07-16
-- 更新：2026-07-17
+- 更新：2026-12-14
 
 ## 背景
 
@@ -20,10 +20,10 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 6. `worker_heartbeats` 在空闲时也持续写入。API readiness 只接受近期且 build fingerprint 匹配的 running heartbeat；backlog 与 dead-letter 只作为诊断数据。
 7. `backend.workers.indexing` 是独立进程入口，自行校验 migration、启动 Provider Runtime、响应 SIGTERM 停止领取新任务，并在当前同步阶段返回后退出。
 8. 上传与删除 HTTP Adapter 只执行短事务：保存 source、reserve candidate，或撤销 Catalog scope 并 enqueue cleanup；不解析、不生成 Embedding、不写 Milvus，也不保存进程内 job 状态。
-9. 每次用户删除生成独立 `document_retirement_jobs` operation ID，并冻结 exact version ID 集合。scope revoke、cleanup enqueue 与 retirement snapshot 必须原子提交；查询进度逐项核对 cleanup ledger，缺失任务 fail-closed。
+9. 每次删除独立记录待清理的构建 ID。撤销检索范围、提交清理任务和记录删除请求在同一事务中完成。每清理一项，将它从待办列表中移除并增加完成数。若待办项缺失对应任务，接口报告错误。
 10. retry delay 由 worker 计算，绝对 `next_retry_at` 由 Catalog 使用数据库时钟写入；worker 本机时钟不参与 lease、retry 或 readiness 判定。
 11. worker identity 强制包含 host、PID 与随机后缀。API 与 worker 必须共享同一 `UPLOAD_DIR`，相对路径统一锚定项目根目录。
-12. cleanup dead-letter 只能通过 worker CLI 的受控 requeue Interface 恢复；该 Interface 再次核验 exact version 非 current/pending、尚未 cleaned，并记录 operator requeue。
+12. 清理重试耗尽后，通过 worker CLI 重新排队。命令会确认清理对象仍然存在且没有用于发布或构建，并记录操作。
 13. 替换成功、用户删除、失败、取消和候选覆盖都立即提交清理任务。只有失败重试需要按 `next_retry_at` 等待。
 14. worker capability 由 Document Version `build_fingerprint` 表示。非 STAGED job 只分配给 fingerprint 匹配的 worker；STAGED 可由其它 profile 执行 publish-only，但 stored profile 自身 hash 必须一致。
 15. 生产 ledger 固定使用 PostgreSQL；SQLite 只作为单元测试 Adapter。
@@ -34,10 +34,10 @@ Index Job 与物理清理必须跨 API 重启、多进程和 worker 故障保持
 - progress、manifest、publish、retry、fail、dead-letter、cleanup step 和 finalize 必须拒绝 stale execution。
 - STAGED transient failure 不得重复解析和向量化。
 - ownership loss 后只能停止交付结果，不能改写终态或删除候选产物。
-- cleanup 只作用于任务创建时的 exact Document Version scope；current/pending 永远不能 finalize cleaned。
+- 只清理任务指定的数据。当前和在建文件都不能被清理。
 - 外部删除成功而 finalize 前进程崩溃时，下一次 exact-version cleanup 必须可安全重放。
 - 队列为空不能等价于 worker 存活；readiness 只依据 heartbeat。
-- retirement snapshot 引用的每个 version 都必须存在且只存在一个 cleanup ledger。
+- 每个待清理的构建恰好有一条清理任务。确认外部数据已删除后，清单、构建记录与清理任务一起删除。
 - `next_retry_at` 必须从数据库时钟加相对 delay 生成。
 - SIGTERM 后 worker 在每次 claim 前检查 drain gate。
 - 只有 heartbeat capability 与当前 API submit profile 匹配的 worker 才能满足 readiness。

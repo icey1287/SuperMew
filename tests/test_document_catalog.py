@@ -235,6 +235,20 @@ class DocumentCatalogTests(unittest.TestCase):
         self.catalog.complete_cleanup_job(**self.claim_cleanup(candidate.version.id))
         job = self.catalog.get_job(job_id=candidate.job.id, tenant_id="tenant-a")
         self.assertEqual("EMBEDDING_UNAVAILABLE", job.error_code)
+        self.assertIsNone(job.document_version_id)
+        self.assertEqual(IndexJobStatus.FAILED, job.status)
+        self.assertEqual(job, self.catalog.list_jobs(tenant_id="tenant-a")[0])
+        with self.assertRaises(AppError) as hidden:
+            self.catalog.get_job(job_id=job.id, tenant_id="another-tenant")
+        self.assertEqual(ErrorCode.NOT_FOUND, hidden.exception.code)
+        with self.Session() as db:
+            self.assertIsNone(db.get(DocumentVersion, candidate.version.id))
+            self.assertEqual(0, db.query(DocumentCleanupJob).count())
+            self.assertEqual(1, db.query(DocumentVersion).count())
+            self.assertIsNotNone(db.get(DocumentVersion, first.version.id))
+        self.reserve("version-three")
+        with self.Session() as db:
+            self.assertIsNone(db.get(IndexJob, candidate.job.id))
         with self.assertRaises(AppError):
             self.catalog.schedule_cleanup_retry(
                 **first_claim,
@@ -254,7 +268,10 @@ class DocumentCatalogTests(unittest.TestCase):
         self.assertEqual(
             DocumentVersionStatus.SUPERSEDED, result.previous_version.status
         )
-        self.claim_cleanup(first.version.id)
+        self.catalog.complete_cleanup_job(**self.claim_cleanup(first.version.id))
+        job = self.catalog.get_job(job_id=second.job.id, tenant_id="tenant-a")
+        self.assertIsNone(job.expected_current_version_id)
+        self.assertEqual([job], self.catalog.list_jobs(tenant_id="tenant-a"))
         self.assertGreater(result.document.catalog_revision, 0)
 
         repeated = self.catalog.publish(
@@ -518,13 +535,48 @@ class DocumentCatalogTests(unittest.TestCase):
         with self.Session() as db:
             old = db.get(DocumentVersion, stale_cleanup_version.id)
             new = db.get(DocumentVersion, replacement.version.id)
-            self.assertEqual(DocumentVersionStatus.SUPERSEDED, old.status)
-            self.assertIsNotNone(old.index_cleaned_at)
+            self.assertIsNone(old)
+            self.assertIsNone(db.get(IndexJob, first.job.id))
             self.assertEqual(DocumentVersionStatus.READY, new.status)
             self.assertEqual(
                 [new.id, new.id],
                 [entry.document_version_id for entry in db.query(IndexManifest)],
             )
+
+    def test_retirement_counts_only_confirmed_deletions_without_historical_versions(
+        self,
+    ):
+        current = self.reserve("published")
+        self.publish(current)
+        pending = self.reserve("pending")
+        for request_id in ("delete-1", "delete-2"):
+            self.catalog.retire(
+                tenant_id="tenant-a",
+                knowledge_base_id=self.knowledge_base.id,
+                canonical_name="guide.pdf",
+                retirement_job_id=request_id,
+            )
+        ids = {current.version.id, pending.version.id}
+        for done in (1, 2):
+            build = self.catalog.claim_cleanup_job(
+                worker_id="cleaner", lease_seconds=30
+            )
+            ids.remove(build.version.id)
+            self.catalog.complete_cleanup_job(
+                job_id=build.job.id,
+                execution=CleanupJobExecution("cleaner", build.job.execution_fence),
+            )
+            operations = self.catalog.list_retirement_jobs(tenant_id="tenant-a")
+            self.assertEqual(2, len(operations))
+            for operation in operations:
+                self.assertEqual(done, operation.cleanup_completed)
+                self.assertEqual(ids, set(operation.cleanup_version_ids))
+                self.assertEqual(
+                    ids, {job.document_version_id for job in operation.cleanup_jobs}
+                )
+        with self.Session() as db:
+            for table in (DocumentVersion, IndexJob, DocumentCleanupJob, IndexManifest):
+                self.assertEqual(0, db.query(table).count(), table.__tablename__)
 
     def test_delete_progress_loads_all_outstanding_cleanups_in_two_queries(self):
         for i in range(4):
